@@ -5,6 +5,7 @@ import SwiftUI
 private enum PanelTab: String, CaseIterable, Identifiable {
     case overview = "Overview"
     case jobs = "Jobs"
+    case debug = "Debug"
     case clusters = "Clusters"
 
     var id: String { rawValue }
@@ -24,7 +25,7 @@ private enum PanelSheet: Identifiable {
     }
 }
 
-/// Floating menu-bar panel hosting Overview, Jobs, and Clusters tabs plus settings and quit controls.
+/// Floating menu-bar panel hosting Overview, Jobs, Debug, and Clusters tabs plus settings and quit controls.
 struct PanelView: View {
     @EnvironmentObject private var env: AppEnvironment
 
@@ -48,7 +49,7 @@ struct PanelView: View {
                 } else {
                     Picker("Section", selection: $selectedTab) {
                         ForEach(PanelTab.allCases) { tab in
-                            Text(tab.rawValue).tag(tab)
+                            Text(tabLabel(for: tab)).tag(tab)
                         }
                     }
                     .pickerStyle(.segmented)
@@ -132,14 +133,28 @@ struct PanelView: View {
     private func tabContent(now: Date) -> some View {
         switch selectedTab {
         case .overview:
-            OverviewTab(now: now) {
-                selectedTab = .jobs
-            }
+            OverviewTab(
+                now: now,
+                onSelectJobsTab: { selectedTab = .jobs },
+                onSelectDebugTab: { selectedTab = .debug },
+                onSelectClustersTab: { selectedTab = .clusters }
+            )
         case .jobs:
             JobsTab(now: now)
+        case .debug:
+            DebugTab(now: now) {
+                selectedTab = .clusters
+            }
         case .clusters:
             ClustersTab(now: now)
         }
+    }
+
+    private func tabLabel(for tab: PanelTab) -> String {
+        if tab == .debug, env.autoDebug.attentionCount > 0 {
+            return "Debug (\(env.autoDebug.attentionCount))"
+        }
+        return tab.rawValue
     }
 
     private var footer: some View {

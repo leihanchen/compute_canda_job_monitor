@@ -50,6 +50,7 @@ struct AppPaths: Sendable {
     let cache: URL
     let sshConfig: URL
     let userSSHConfig: URL
+    let debugSessions: URL
     let socketTemplate: String
 
     static let `default`: AppPaths = AppPaths()
@@ -69,14 +70,21 @@ struct AppPaths: Sendable {
         self.clusters = root.appendingPathComponent("clusters.json", isDirectory: false)
         self.cache = root.appendingPathComponent("cache", isDirectory: true)
         self.sshConfig = root.appendingPathComponent("ssh_config", isDirectory: false)
+        self.debugSessions = root.appendingPathComponent("debug-sessions.json", isDirectory: false)
         self.socketTemplate = socketTemplate
     }
 }
 
-/// Main-actor coordinator binding `MonitorModel`, generated SSH config, timers, and UI presentation hooks.
+private enum AutoDebugLoopMode: Equatable {
+    case countdown1s
+    case remotePoll10s
+}
+
+/// Main-actor coordinator binding `MonitorModel`, `AutoDebugCoordinator`, generated SSH config, timers, and UI presentation hooks.
 @MainActor
 final class AppEnvironment: ObservableObject {
     let model: MonitorModel
+    let autoDebug: AutoDebugCoordinator
     let paths: AppPaths
     let runner: CommandRunner
 
@@ -93,10 +101,24 @@ final class AppEnvironment: ObservableObject {
             if settings.showInDock != oldValue.showInDock {
                 DockPresence.apply(showInDock: settings.showInDock)
             }
+            if settings.autoDebugEnabled && !oldValue.autoDebugEnabled {
+                UserNotificationPresenter.requestAuthorizationIfBundled()
+            }
+            if settings.autoDebugEnabled != oldValue.autoDebugEnabled {
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    await self.autoDebug.reconcile(clusters: self.model.clusters, settings: self.settings)
+                    self.countdownNow = Date()
+                    self.updateAutoDebugLoop()
+                }
+            }
         }
     }
 
     @Published private(set) var isRefreshing = false
+    @Published private(set) var countdownNow = Date()
+    @Published private(set) var inspectingManualJobKeys: Set<String> = []
+    @Published private(set) var busyAutoDebugSessionIDs: Set<UUID> = []
 
     // Presentation hooks for WelcomeView / LoginSheet.
     @Published var isAddingCluster = false
@@ -113,6 +135,7 @@ final class AppEnvironment: ObservableObject {
     private let stayAwake: StayAwakeController
     private let systemEventsLock = OSAllocatedUnfairLock<SystemEventsMonitor?>(initialState: nil)
     private let timerTaskLock = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
+    private let autoDebugTaskLock = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
     private let terminationObserver: NotificationObserverToken
     private var cancellables: Set<AnyCancellable> = []
     private var loginTask: Task<Void, Never>?
@@ -124,6 +147,7 @@ final class AppEnvironment: ObservableObject {
     private var lastUserSSHConfigMTime: Date?
     private var activeRefreshCount = 0
     private var didBootstrap = false
+    private var autoDebugLoopMode: AutoDebugLoopMode?
     private var pendingLoginAfterAddSheet: [UUID] = []
     private var resolvedControlPaths: [UUID: String] = [:]
 
@@ -132,6 +156,8 @@ final class AppEnvironment: ObservableObject {
         runner: CommandRunner = ProcessCommandRunner(),
         userDefaults: UserDefaults = .standard,
         loginExecutable: String = "/usr/bin/ssh",
+        autoDebugMailer: SummaryMailer? = nil,
+        autoDebugNotifier: (@Sendable (AutoDebugNotification) -> Void)? = nil,
         autoStart: Bool = true
     ) {
         self.paths = paths
@@ -145,10 +171,23 @@ final class AppEnvironment: ObservableObject {
 
         let store = ClusterStore(fileURL: paths.clusters)
         let cache = SnapshotCache(directory: paths.cache)
+        let transportFactory = Self.makeTransportFactory(paths: paths, runner: runner)
         self.model = MonitorModel(
             store: store,
             cache: cache,
-            transports: Self.makeTransportFactory(paths: paths, runner: runner)
+            transports: transportFactory
+        )
+
+        let debugStore = DebugSessionStore(fileURL: paths.debugSessions)
+        let mailer = autoDebugMailer ?? HimalayaMailer(runner: runner)
+        let notifier = autoDebugNotifier ?? { notification in
+            UserNotificationPresenter.post(notification)
+        }
+        self.autoDebug = AutoDebugCoordinator(
+            store: debugStore,
+            mailer: mailer,
+            transports: transportFactory,
+            notifier: notifier
         )
 
         let stayAwake = StayAwakeController(observePowerSource: false)
@@ -173,6 +212,20 @@ final class AppEnvironment: ObservableObject {
             }
             .store(in: &cancellables)
 
+        self.autoDebug.objectWillChange
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+            .store(in: &cancellables)
+
+        self.autoDebug.$sessions
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.updateAutoDebugLoop()
+                }
+            }
+            .store(in: &cancellables)
+
         if autoStart {
             bootstrap()
         }
@@ -185,6 +238,13 @@ final class AppEnvironment: ObservableObject {
             return existing
         }
         timerTask?.cancel()
+
+        let autoDebugTask = autoDebugTaskLock.withLock { current -> Task<Void, Never>? in
+            let existing = current
+            current = nil
+            return existing
+        }
+        autoDebugTask?.cancel()
 
         let monitor = systemEventsLock.withLock { current -> SystemEventsMonitor? in
             let existing = current
@@ -199,6 +259,9 @@ final class AppEnvironment: ObservableObject {
         guard !didBootstrap else { return }
         didBootstrap = true
         stayAwake.startObservingPowerSource()
+        if settings.autoDebugEnabled {
+            UserNotificationPresenter.requestAuthorizationIfBundled()
+        }
 
         let monitor = SystemEventsMonitor(autoStart: true) { [weak self] in
             Task { @MainActor [weak self] in
@@ -215,6 +278,10 @@ final class AppEnvironment: ObservableObject {
         startTimers()
         Task { [weak self] in
             guard let self else { return }
+            // Reconcile cached snapshots immediately to seed baseline IDs and resume persisted timers.
+            await self.autoDebug.reconcile(clusters: self.model.clusters, settings: self.settings)
+            self.countdownNow = Date()
+            self.updateAutoDebugLoop()
             await self.regenerateSSHConfig()
             await self.refreshAll(.background)
         }
@@ -275,6 +342,7 @@ final class AppEnvironment: ObservableObject {
         await regenerateSSHConfigIfUserConfigChanged()
         await model.refreshAll(reason)
         clearResolvedLoginErrors()
+        await reconcileAutoDebugAndUpdateLoop()
     }
 
     /// Persists updated cluster definitions, regenerates the app SSH config, and refreshes non-interactively.
@@ -288,7 +356,120 @@ final class AppEnvironment: ObservableObject {
             await model.refresh(refreshTargetID, .manual)
             syncLoginError(for: refreshTargetID)
         }
+        await reconcileAutoDebugAndUpdateLoop()
         notifyStateChanged()
+    }
+
+    // MARK: - Auto-Debug Actions
+
+    func isClusterLive(_ clusterID: UUID) -> Bool {
+        model.clusters.first(where: { $0.config.id == clusterID })?.status == .live
+    }
+
+    func isManualDebugInspecting(clusterID: UUID, jobID: String) -> Bool {
+        inspectingManualJobKeys.contains(Self.manualJobKey(clusterID: clusterID, jobID: jobID))
+    }
+
+    func isAutoDebugSessionBusy(_ sessionID: UUID) -> Bool {
+        busyAutoDebugSessionIDs.contains(sessionID)
+    }
+
+    func chooseAutoDebugAgent(_ sessionID: UUID, agent: CodingAgentKind) {
+        runBusyAutoDebugAction(sessionID) { [weak self] in
+            guard let self else { return }
+            await self.autoDebug.chooseAgent(
+                sessionID,
+                agent: agent,
+                clusters: self.model.clusters,
+                settings: self.settings
+            )
+        }
+    }
+
+    func skipAutoDebug(_ sessionID: UUID) {
+        autoDebug.skip(sessionID)
+        countdownNow = Date()
+        updateAutoDebugLoop()
+    }
+
+    func cancelAutoDebug(_ sessionID: UUID) {
+        runBusyAutoDebugAction(sessionID) { [weak self] in
+            guard let self else { return }
+            await self.autoDebug.cancelRun(sessionID, clusters: self.model.clusters)
+        }
+    }
+
+    func approveAutoDebugBatchResubmit(_ sessionID: UUID) {
+        runBusyAutoDebugAction(sessionID) { [weak self] in
+            guard let self else { return }
+            await self.autoDebug.approveBatchResubmit(
+                sessionID,
+                clusters: self.model.clusters,
+                settings: self.settings
+            )
+        }
+    }
+
+    func revertAutoDebugFix(_ sessionID: UUID) {
+        runBusyAutoDebugAction(sessionID) { [weak self] in
+            guard let self else { return }
+            await self.autoDebug.revertFix(sessionID, clusters: self.model.clusters)
+        }
+    }
+
+    func resendAutoDebugEmail(_ sessionID: UUID) {
+        runBusyAutoDebugAction(sessionID) { [weak self] in
+            guard let self else { return }
+            await self.autoDebug.resendEmail(sessionID, settings: self.settings)
+        }
+    }
+
+    func dismissAutoDebug(_ sessionID: UUID) {
+        autoDebug.dismiss(sessionID)
+        countdownNow = Date()
+        updateAutoDebugLoop()
+    }
+
+    func startManualAutoDebug(cluster: ClusterConfig, job: EndedJob) {
+        let key = Self.manualJobKey(clusterID: cluster.id, jobID: job.id)
+        guard job.isManualDebugEligible,
+              isClusterLive(cluster.id),
+              !inspectingManualJobKeys.contains(key)
+        else {
+            return
+        }
+
+        inspectingManualJobKeys.insert(key)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.inspectingManualJobKeys.remove(key) }
+            await self.autoDebug.startManualDebug(
+                cluster: cluster,
+                job: job,
+                clusters: self.model.clusters,
+                settings: self.settings
+            )
+            self.countdownNow = Date()
+            self.updateAutoDebugLoop()
+        }
+    }
+
+    private func runBusyAutoDebugAction(_ sessionID: UUID, operation: @escaping @MainActor () async -> Void) {
+        guard !busyAutoDebugSessionIDs.contains(sessionID) else { return }
+        busyAutoDebugSessionIDs.insert(sessionID)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.busyAutoDebugSessionIDs.remove(sessionID)
+                self.countdownNow = Date()
+                self.updateAutoDebugLoop()
+            }
+            await operation()
+        }
+    }
+
+    private static func manualJobKey(clusterID: UUID, jobID: String) -> String {
+        "\(clusterID.uuidString)-\(jobID)"
     }
 
     /// Saves added clusters, regenerates `ssh_config`, and transitions out of onboarding or the add-cluster sheet.
@@ -641,8 +822,76 @@ final class AppEnvironment: ObservableObject {
             guard let self else { return }
             await self.model.refresh(id, .afterLogin)
             self.syncLoginError(for: id)
+            await self.reconcileAutoDebugAndUpdateLoop()
             self.notifyStateChanged()
         }
+    }
+
+    private func reconcileAutoDebugAndUpdateLoop() async {
+        await autoDebug.reconcile(clusters: model.clusters, settings: settings)
+        countdownNow = Date()
+        updateAutoDebugLoop()
+    }
+
+    private func updateAutoDebugLoop() {
+        guard didBootstrap else { return }
+
+        let desiredMode: AutoDebugLoopMode?
+        if autoDebug.hasPendingCountdowns {
+            desiredMode = .countdown1s
+        } else if autoDebug.hasActiveRemoteRuns {
+            desiredMode = .remotePoll10s
+        } else {
+            desiredMode = nil
+        }
+
+        guard desiredMode != autoDebugLoopMode else { return }
+        autoDebugLoopMode = desiredMode
+
+        guard let desiredMode else {
+            let previous = autoDebugTaskLock.withLock { current -> Task<Void, Never>? in
+                let old = current
+                current = nil
+                return old
+            }
+            previous?.cancel()
+            return
+        }
+
+        let nextTask = Task { [weak self] in
+            var tickCount = 0
+            while !Task.isCancelled {
+                let sleepSeconds: Int = (desiredMode == .countdown1s) ? 1 : 10
+                try? await Task.sleep(for: .seconds(sleepSeconds))
+                guard !Task.isCancelled, let self else { break }
+
+                tickCount += 1
+                switch desiredMode {
+                case .countdown1s:
+                    self.countdownNow = Date()
+                    await self.autoDebug.tick(clusters: self.model.clusters, settings: self.settings)
+                    if tickCount % 10 == 0, self.autoDebug.hasActiveRemoteRuns {
+                        await self.autoDebug.pollActiveRuns(clusters: self.model.clusters, settings: self.settings)
+                    }
+                case .remotePoll10s:
+                    if self.autoDebug.hasActiveRemoteRuns {
+                        await self.autoDebug.pollActiveRuns(clusters: self.model.clusters, settings: self.settings)
+                    }
+                    await self.autoDebug.tick(clusters: self.model.clusters, settings: self.settings)
+                }
+
+                guard !Task.isCancelled else { break }
+                self.countdownNow = Date()
+                self.updateAutoDebugLoop()
+            }
+        }
+
+        let previous = autoDebugTaskLock.withLock { current -> Task<Void, Never>? in
+            let old = current
+            current = nextTask
+            return old
+        }
+        previous?.cancel()
     }
 
     private func notifyStateChanged() {
