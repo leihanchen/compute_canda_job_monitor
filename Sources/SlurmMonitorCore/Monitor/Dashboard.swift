@@ -47,6 +47,7 @@ public struct Dashboard: Equatable, Sendable {
     public let endingSoon: [JobRef<ActiveJob>]
     public let waiting: [JobRef<ActiveJob>]
     public let recentlyEnded: [JobRef<EndedJob>]
+    public let recentFailures: [JobRef<EndedJob>]
     public let liveCount: Int
     public let enabledCount: Int
     public let hasStale: Bool
@@ -103,10 +104,12 @@ public struct Dashboard: Equatable, Sendable {
         self.waiting = pendingJobs.sorted {
             Self.compareOptional($0.job.estimatedStart, $1.job.estimatedStart, ascending: true)
         }
-        self.recentlyEnded = Array(
-            endedJobs.sorted {
-                Self.compareOptional($0.job.endTime, $1.job.endTime, ascending: false)
-            }.prefix(3)
+        let sortedEnded = endedJobs.sorted {
+            Self.compareOptional($0.job.endTime, $1.job.endTime, ascending: false)
+        }
+        self.recentlyEnded = Array(sortedEnded.prefix(3))
+        self.recentFailures = Array(
+            sortedEnded.filter { $0.job.isManualDebugEligible }.prefix(30)
         )
         self.liveCount = liveClusters
         self.enabledCount = enabledClusters.count

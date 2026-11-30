@@ -1,0 +1,345 @@
+import CryptoKit
+import Foundation
+
+/// Identifies a unique debug session ownership scope per cluster and canonical job script.
+public struct SessionKey: Codable, Hashable, Sendable {
+    public var clusterID: UUID
+    public var canonicalScriptPath: String
+
+    public init(clusterID: UUID, canonicalScriptPath: String) {
+        self.clusterID = clusterID
+        self.canonicalScriptPath = canonicalScriptPath
+    }
+
+    /// Lowercase 32-character SHA-256 hex prefix of `canonicalScriptPath` used for remote directory naming.
+    public var scriptHash: String {
+        let digest = SHA256.hash(data: Data(canonicalScriptPath.utf8))
+        let hex = digest.prefix(16).map { byte in
+            let str = String(byte, radix: 16, uppercase: false)
+            return str.count == 1 ? "0" + str : str
+        }.joined()
+        return hex
+    }
+
+    /// Filename component of `canonicalScriptPath` for display in UI and notifications.
+    public var scriptDisplayName: String {
+        let name = (canonicalScriptPath as NSString).lastPathComponent
+        return name.isEmpty ? canonicalScriptPath : name
+    }
+}
+
+/// Inspected metadata and log tail for a single failed Slurm job or array task.
+public struct FailedTaskSpec: Codable, Identifiable, Hashable, Sendable {
+    public var id: String { jobID }
+
+    public var jobID: String
+    public var jobName: String
+    public var rawState: String
+    public var exitCode: String
+    public var submitTime: Date?
+    public var startTime: Date?
+    public var endTime: Date?
+    public var workDir: String
+    public var canonicalScriptPath: String
+    public var editRoot: String
+    public var submitLine: String?
+    public var scriptArgs: [String]
+    public var logPaths: [String]
+    public var logTail: String
+    public var arrayMasterID: String?
+    public var arrayTaskIndex: String?
+
+    public init(
+        jobID: String,
+        jobName: String,
+        rawState: String,
+        exitCode: String,
+        submitTime: Date? = nil,
+        startTime: Date? = nil,
+        endTime: Date? = nil,
+        workDir: String,
+        canonicalScriptPath: String,
+        editRoot: String,
+        submitLine: String? = nil,
+        scriptArgs: [String] = [],
+        logPaths: [String] = [],
+        logTail: String = "",
+        arrayMasterID: String? = nil,
+        arrayTaskIndex: String? = nil
+    ) {
+        self.jobID = jobID
+        self.jobName = jobName
+        self.rawState = rawState
+        self.exitCode = exitCode
+        self.submitTime = submitTime
+        self.startTime = startTime
+        self.endTime = endTime
+        self.workDir = workDir
+        self.canonicalScriptPath = canonicalScriptPath
+        self.editRoot = editRoot
+        self.submitLine = submitLine
+        self.scriptArgs = scriptArgs
+        self.logPaths = logPaths
+        self.logTail = logTail
+        self.arrayMasterID = arrayMasterID
+        self.arrayTaskIndex = arrayTaskIndex
+    }
+}
+
+/// Delivery state of the summary notification email sent via local `himalaya`.
+public enum EmailDeliveryState: Codable, Hashable, Sendable {
+    case pending
+    case sent(Date)
+    case failed(String)
+    case skippedNoEmail
+}
+
+/// Details explaining why a remote coding agent failed preflight or runtime checks.
+public struct AgentUnavailableInfo: Error, Codable, Hashable, Sendable {
+    public var agent: CodingAgentKind
+    public var clusterName: String
+    public var reason: String
+    public var remediation: String
+    public var isSandboxRestriction: Bool
+
+    public init(
+        agent: CodingAgentKind,
+        clusterName: String,
+        reason: String,
+        remediation: String,
+        isSandboxRestriction: Bool = false
+    ) {
+        self.agent = agent
+        self.clusterName = clusterName
+        self.reason = reason
+        self.remediation = remediation
+        self.isSandboxRestriction = isSandboxRestriction
+    }
+}
+
+/// Structured outcome summary produced by a completed or failed debugging round.
+public struct DebugRoundSummary: Codable, Hashable, Sendable {
+    public var round: Int
+    public var agent: CodingAgentKind
+    public var verdict: String
+    public var rootCause: String
+    public var summary: String
+    public var filesModified: [String]
+    public var verificationNotes: String
+    public var diffStat: String?
+    public var diffExcerpt: String?
+    public var remoteRoundDir: String?
+    public var completedAt: Date
+
+    public init(
+        round: Int,
+        agent: CodingAgentKind,
+        verdict: String,
+        rootCause: String,
+        summary: String,
+        filesModified: [String] = [],
+        verificationNotes: String = "",
+        diffStat: String? = nil,
+        diffExcerpt: String? = nil,
+        remoteRoundDir: String? = nil,
+        completedAt: Date = Date()
+    ) {
+        self.round = round
+        self.agent = agent
+        self.verdict = verdict
+        self.rootCause = rootCause
+        self.summary = summary
+        self.filesModified = filesModified
+        self.verificationNotes = verificationNotes
+        self.diffStat = diffStat
+        self.diffExcerpt = diffExcerpt
+        self.remoteRoundDir = remoteRoundDir
+        self.completedAt = completedAt
+    }
+}
+
+/// Lifecycle phase of a per-script `DebugSession`.
+public enum DebugSessionPhase: Codable, Hashable, Sendable {
+    case awaitingUserChoice(deadline: Date?, isManual: Bool)
+    case waitingForClusterLogin(selectedAgent: CodingAgentKind)
+    case preflightChecking(agent: CodingAgentKind)
+    case agentUnavailable(AgentUnavailableInfo)
+    case debugging(agent: CodingAgentKind, round: Int, remoteRoundDir: String, pid: Int?, progress: String?)
+    case awaitingBatchApproval(agent: CodingAgentKind, round: Int, remoteRoundDir: String, summary: DebugRoundSummary)
+    case watchingResubmitted
+    case completed
+    case skipped(reason: String)
+    case needsHumanAttention(reason: String)
+
+    /// `true` only for terminal resolved/skipped states eligible for history pruning.
+    public var isTerminal: Bool {
+        switch self {
+        case .completed, .skipped:
+            return true
+        case .awaitingUserChoice,
+             .waitingForClusterLogin,
+             .preflightChecking,
+             .agentUnavailable,
+             .debugging,
+             .awaitingBatchApproval,
+             .watchingResubmitted,
+             .needsHumanAttention:
+            return false
+        }
+    }
+}
+
+/// Persistent auto-debug session grouping all failed tasks sharing `(clusterID, canonicalScriptPath)`.
+public struct DebugSession: Codable, Identifiable, Hashable, Sendable {
+    public var id: UUID
+    public var key: SessionKey
+    public var clusterName: String
+    public var clusterUsername: String
+    public var workDir: String
+    public var editRoot: String
+    public var currentRound: Int
+    public var maxRounds: Int
+    public var phase: DebugSessionPhase
+    public var attachedTasks: [FailedTaskSpec]
+    public var agentSessionID: String?
+    public var resubmittedJobIDs: [String]
+    public var fixCompletedAt: Date?
+    public var scriptModified: Bool
+    public var rounds: [DebugRoundSummary]
+    public var emailState: EmailDeliveryState
+    public var suppressedBeforeSubmitTime: Date?
+    public var suppressedArrayMasterIDs: [String]
+    public var suppressedCount: Int
+    public var createdAt: Date
+    public var updatedAt: Date
+    public var isArchived: Bool
+
+    public init(
+        id: UUID = UUID(),
+        key: SessionKey,
+        clusterName: String,
+        clusterUsername: String,
+        workDir: String,
+        editRoot: String,
+        currentRound: Int = 1,
+        maxRounds: Int = 2,
+        phase: DebugSessionPhase,
+        attachedTasks: [FailedTaskSpec] = [],
+        agentSessionID: String? = nil,
+        resubmittedJobIDs: [String] = [],
+        fixCompletedAt: Date? = nil,
+        scriptModified: Bool = false,
+        rounds: [DebugRoundSummary] = [],
+        emailState: EmailDeliveryState = .pending,
+        suppressedBeforeSubmitTime: Date? = nil,
+        suppressedArrayMasterIDs: [String] = [],
+        suppressedCount: Int = 0,
+        createdAt: Date = Date(),
+        updatedAt: Date = Date(),
+        isArchived: Bool = false
+    ) {
+        self.id = id
+        self.key = key
+        self.clusterName = clusterName
+        self.clusterUsername = clusterUsername
+        self.workDir = workDir
+        self.editRoot = editRoot
+        self.currentRound = currentRound
+        self.maxRounds = maxRounds
+        self.phase = phase
+        self.attachedTasks = attachedTasks
+        self.agentSessionID = agentSessionID
+        self.resubmittedJobIDs = resubmittedJobIDs
+        self.fixCompletedAt = fixCompletedAt
+        self.scriptModified = scriptModified
+        self.rounds = rounds
+        self.emailState = emailState
+        self.suppressedBeforeSubmitTime = suppressedBeforeSubmitTime
+        self.suppressedArrayMasterIDs = suppressedArrayMasterIDs
+        self.suppressedCount = suppressedCount
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+        self.isArchived = isArchived
+    }
+}
+
+/// On-disk snapshot of seen ended job IDs and auto-debug sessions.
+public struct PersistedDebugState: Codable, Equatable, Sendable {
+    public var seenEndedJobIDs: [UUID: [String]]
+    public var sessions: [DebugSession]
+
+    public init(
+        seenEndedJobIDs: [UUID: [String]] = [:],
+        sessions: [DebugSession] = []
+    ) {
+        self.seenEndedJobIDs = seenEndedJobIDs
+        self.sessions = sessions
+    }
+}
+
+/// Atomic JSON store for `PersistedDebugState` with bounded history retention.
+public final class DebugSessionStore: Sendable {
+    public static let maxSeenIDsPerCluster = 1_000
+    public static let maxTerminalSessions = 30
+    public static let terminalRetentionDays: TimeInterval = 14 * 86_400
+
+    private let fileURL: URL
+
+    public init(fileURL: URL) {
+        self.fileURL = fileURL
+    }
+
+    /// Loads persisted debug state from disk, returning empty state when absent.
+    public func load() throws -> PersistedDebugState {
+        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+            return PersistedDebugState()
+        }
+        let data = try Data(contentsOf: fileURL)
+        return try JSONDecoder().decode(PersistedDebugState.self, from: data)
+    }
+
+    /// Prunes stale terminal/archived sessions and caps per-cluster seen IDs before atomically saving.
+    public func save(_ state: PersistedDebugState, now: Date = Date()) throws {
+        let pruned = Self.prunedState(state, now: now)
+        let parentDirectory = fileURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(
+            at: parentDirectory,
+            withIntermediateDirectories: true
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let data = try encoder.encode(pruned)
+        try data.write(to: fileURL, options: .atomic)
+    }
+
+    private static func prunedState(_ state: PersistedDebugState, now: Date) -> PersistedDebugState {
+        let cappedSeen = state.seenEndedJobIDs.mapValues { ids in
+            ids.count > maxSeenIDsPerCluster ? Array(ids.suffix(maxSeenIDsPerCluster)) : ids
+        }
+
+        let cutoff = now.addingTimeInterval(-terminalRetentionDays)
+        var keptUnprunableIDs = Set<UUID>()
+        var prunable: [DebugSession] = []
+
+        for session in state.sessions {
+            if !session.isArchived && !session.phase.isTerminal {
+                keptUnprunableIDs.insert(session.id)
+            } else if session.updatedAt >= cutoff {
+                prunable.append(session)
+            }
+        }
+
+        let keptTerminalIDs = Set(
+            prunable
+                .sorted { $0.updatedAt > $1.updatedAt }
+                .prefix(maxTerminalSessions)
+                .map(\.id)
+        )
+
+        let keptSessions = state.sessions.filter {
+            keptUnprunableIDs.contains($0.id) || keptTerminalIDs.contains($0.id)
+        }
+
+        return PersistedDebugState(seenEndedJobIDs: cappedSeen, sessions: keptSessions)
+    }
+}
