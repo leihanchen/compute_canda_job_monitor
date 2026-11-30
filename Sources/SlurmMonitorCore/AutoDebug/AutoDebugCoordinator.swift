@@ -1,0 +1,1807 @@
+import Combine
+import Foundation
+
+/// User-facing notification payload emitted by `AutoDebugCoordinator` for macOS alert presentation.
+public struct AutoDebugNotification: Equatable, Sendable {
+    public var title: String
+    public var body: String
+    public var sessionID: UUID
+
+    public init(title: String, body: String, sessionID: UUID) {
+        self.title = title
+        self.body = body
+        self.sessionID = sessionID
+    }
+}
+
+/// `@MainActor` orchestrator driving failed-job detection, 3-minute choice timers,
+/// remote coding agent runs, Slurm `.sbatch` lineage tracking, `[Skip]` suppression, and `himalaya` emails.
+@MainActor
+public final class AutoDebugCoordinator: ObservableObject {
+    private static let remoteCommandTimeout: TimeInterval = 20
+    private static let batchApproveTimeout: TimeInterval = 30
+
+    @Published public private(set) var sessions: [DebugSession] = []
+    @Published public private(set) var testEmailStatus: String?
+
+    public let mailer: SummaryMailer
+
+    private let store: DebugSessionStore
+    private let transports: @Sendable (ClusterConfig) -> [ClusterTransport]
+    private let notifier: @Sendable (AutoDebugNotification) -> Void
+    private let now: @Sendable () -> Date
+    private let maxResubmitsPerRound: Int
+
+    private var seenEndedJobIDs: [UUID: [String]] = [:]
+    private var previousAutoDebugEnabled: Bool?
+    private var inFlightInspectionJobIDs: [UUID: Set<String>] = [:]
+    private var inFlightSessionIDs: Set<UUID> = []
+    private var inFlightEmailSessionIDs: Set<UUID> = []
+    private var sessionGenerations: [UUID: UInt64] = [:]
+    private var launchedTaskIDsBySession: [UUID: Set<String>] = [:]
+    private var resubmittedSourceJobIDsBySession: [UUID: Set<String>] = [:]
+    private var isPollingActiveRuns = false
+
+    /// Active (non-archived, non-terminal) debug sessions ordered most recently updated first.
+    public var activeSessions: [DebugSession] {
+        sessions
+            .filter { !$0.isArchived && !$0.phase.isTerminal }
+            .sorted(by: Self.compareSessionsNewestFirst)
+    }
+
+    /// Completed or skipped un-archived sessions displayed in history, ordered most recently updated first.
+    public var historySessions: [DebugSession] {
+        sessions
+            .filter { !$0.isArchived && $0.phase.isTerminal }
+            .sorted(by: Self.compareSessionsNewestFirst)
+    }
+
+    /// Active sessions surfaced in the `Overview` top banner (excludes passive `.watchingResubmitted`).
+    public var bannerSessions: [DebugSession] {
+        activeSessions.filter { session in
+            if case .watchingResubmitted = session.phase {
+                return false
+            }
+            return true
+        }
+    }
+
+    /// Count of un-archived sessions requiring attention or actively running.
+    public var attentionCount: Int {
+        bannerSessions.count
+    }
+
+    /// `true` when at least one un-archived session has an active countdown deadline.
+    public var hasPendingCountdowns: Bool {
+        sessions.contains { session in
+            guard !session.isArchived else { return false }
+            if case .awaitingUserChoice(let deadline, _) = session.phase {
+                return deadline != nil
+            }
+            return false
+        }
+    }
+
+    /// `true` when at least one un-archived session has a detached remote debugging round running.
+    public var hasActiveRemoteRuns: Bool {
+        sessions.contains { session in
+            guard !session.isArchived else { return false }
+            if case .debugging = session.phase {
+                return true
+            }
+            return false
+        }
+    }
+
+    public init(
+        store: DebugSessionStore,
+        mailer: SummaryMailer,
+        transports: @escaping @Sendable (ClusterConfig) -> [ClusterTransport],
+        notifier: @escaping @Sendable (AutoDebugNotification) -> Void = { _ in },
+        now: @escaping @Sendable () -> Date = { Date() },
+        maxResubmitsPerRound: Int = 50
+    ) {
+        self.store = store
+        self.mailer = mailer
+        self.transports = transports
+        self.notifier = notifier
+        self.now = now
+        self.maxResubmitsPerRound = max(1, maxResubmitsPerRound)
+
+        let loaded = (try? store.load()) ?? PersistedDebugState()
+        self.seenEndedJobIDs = loaded.seenEndedJobIDs
+        // Recover any transient `.preflightChecking` interrupted by an app restart.
+        self.sessions = loaded.sessions.map { session in
+            guard !session.isArchived, case .preflightChecking(let agent) = session.phase else {
+                return session
+            }
+            var recovered = session
+            recovered.phase = .waitingForClusterLogin(selectedAgent: agent)
+            return recovered
+        }
+    }
+
+    // MARK: - Polling & Lifecycle Entry Points
+
+    /// Reconciles cluster snapshots with baseline seeding, failure inspection, lineage routing, and completions.
+    public func reconcile(clusters: [ClusterView], settings: AppSettings) async {
+        var didMutate = false
+
+        if await processExpiredCountdowns(clusters: clusters, settings: settings) {
+            didMutate = true
+        }
+
+        let wasEnabled = previousAutoDebugEnabled
+        let flippedOn = (wasEnabled == false && settings.autoDebugEnabled == true)
+        previousAutoDebugEnabled = settings.autoDebugEnabled
+
+        for view in clusters where view.config.enabled {
+            guard let snapshot = view.snapshot else { continue }
+            let clusterID = view.config.id
+            let isFirstSnapshot = (seenEndedJobIDs[clusterID] == nil)
+            let isStartupStaleSeed = (wasEnabled == nil && view.status != .live)
+
+            if isFirstSnapshot || !settings.autoDebugEnabled || flippedOn || isStartupStaleSeed {
+                if !isFirstSnapshot && !flippedOn && !isStartupStaleSeed && view.status == .live {
+                    if await inspectWatchingFailuresOnly(in: snapshot, clusterView: view, settings: settings) {
+                        didMutate = true
+                    }
+                }
+                if seedSeenEndedIDs(snapshot.ended.map(\.id), for: clusterID) {
+                    didMutate = true
+                }
+            } else if view.status == .live {
+                if await inspectNewLiveFailures(in: snapshot, clusterView: view, settings: settings) {
+                    didMutate = true
+                }
+            }
+
+            if checkWatchingCompletions(for: clusterID, snapshot: snapshot) {
+                didMutate = true
+            }
+        }
+
+        if await resumeWaitingForClusterLogin(clusters: clusters, settings: settings) {
+            didMutate = true
+        }
+
+        if didMutate {
+            persistState()
+        }
+    }
+
+    /// Evaluates expired `awaitingUserChoice` timers and launches waiting sessions when clusters become `.live`.
+    public func tick(clusters: [ClusterView], settings: AppSettings) async {
+        var didMutate = false
+        if await processExpiredCountdowns(clusters: clusters, settings: settings) {
+            didMutate = true
+        }
+        if await resumeWaitingForClusterLogin(clusters: clusters, settings: settings) {
+            didMutate = true
+        }
+        if didMutate {
+            persistState()
+        }
+    }
+
+    /// Polls all `.debugging` sessions on `.live` clusters for completion, approval, failure, or progress updates.
+    public func pollActiveRuns(clusters: [ClusterView], settings: AppSettings) async {
+        guard !isPollingActiveRuns else { return }
+        isPollingActiveRuns = true
+        defer { isPollingActiveRuns = false }
+
+        let clustersByID = Dictionary(
+            clusters.filter(\.config.enabled).map { ($0.config.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+
+        var groupedRoundDirs: [UUID: [UUID: String]] = [:]
+        for session in sessions where !session.isArchived {
+            guard case .debugging(_, _, let remoteRoundDir, _, _) = session.phase else { continue }
+            groupedRoundDirs[session.key.clusterID, default: [:]][session.id] = remoteRoundDir
+        }
+
+        var didMutate = false
+
+        for (clusterID, roundDirsBySessionID) in groupedRoundDirs {
+            guard let clusterView = clustersByID[clusterID], clusterView.status == .live else {
+                continue
+            }
+            guard let transport = await usableTransport(for: clusterView) else {
+                continue
+            }
+
+            var expectedGenerations: [UUID: UInt64] = [:]
+            for sessionID in roundDirsBySessionID.keys {
+                expectedGenerations[sessionID] = sessionGenerations[sessionID, default: 0]
+            }
+
+            let script = RemoteDebugRunner.pollScript(roundDirsBySessionID: roundDirsBySessionID)
+            let output: String
+            do {
+                output = try await transport.run(script, timeout: Self.remoteCommandTimeout)
+            } catch {
+                // Transient poll failure/timeout must preserve existing `.debugging` state.
+                continue
+            }
+
+            let statuses = RemoteDebugRunner.parsePollOutput(output)
+            let metadataBySession = Self.parsePollMetadata(output)
+
+            for (sessionID, pollStatus) in statuses {
+                guard let index = sessions.firstIndex(where: { $0.id == sessionID }),
+                      !sessions[index].isArchived,
+                      sessionGenerations[sessionID, default: 0] == expectedGenerations[sessionID]
+                else {
+                    continue
+                }
+
+                if await applyPollStatus(
+                    pollStatus,
+                    metadata: metadataBySession[sessionID],
+                    toSessionAt: index,
+                    expectedGeneration: expectedGenerations[sessionID] ?? 0,
+                    transport: transport,
+                    settings: settings
+                ) {
+                    didMutate = true
+                }
+            }
+        }
+
+        if didMutate {
+            persistState()
+        }
+    }
+
+    // MARK: - User Actions
+
+    /// Starts preflight and launch for `sessionID` using `agent`, or queues `.waitingForClusterLogin` if not `.live`.
+    public func chooseAgent(
+        _ sessionID: UUID,
+        agent: CodingAgentKind,
+        clusters: [ClusterView],
+        settings: AppSettings
+    ) async {
+        guard let index = sessions.firstIndex(where: { $0.id == sessionID }),
+              !sessions[index].isArchived,
+              !inFlightSessionIDs.contains(sessionID)
+        else {
+            return
+        }
+
+        switch sessions[index].phase {
+        case .awaitingUserChoice, .waitingForClusterLogin, .agentUnavailable:
+            break
+        default:
+            return
+        }
+
+        guard let clusterView = enabledLiveCluster(for: sessions[index].key.clusterID, in: clusters) else {
+            transitionToWaitingForClusterLogin(at: index, agent: agent)
+            persistState()
+            return
+        }
+
+        await startAgent(sessionID: sessionID, agent: agent, clusterView: clusterView, settings: settings)
+    }
+
+    /// Skips auto-debugging for `sessionID`, keeping it unarchived with batch suppression metadata.
+    public func skip(_ sessionID: UUID) {
+        guard let index = sessions.firstIndex(where: { $0.id == sessionID }),
+              !sessions[index].isArchived
+        else {
+            return
+        }
+        bumpGeneration(for: sessionID)
+        applySuppressionAndPhase(at: index, phase: .skipped(reason: "Skipped by user"))
+        persistState()
+    }
+
+    /// Cancels an active or pending debug session and kills any detached remote runner when `.live`.
+    public func cancelRun(_ sessionID: UUID, clusters: [ClusterView]) async {
+        guard let index = sessions.firstIndex(where: { $0.id == sessionID }),
+              !sessions[index].isArchived
+        else {
+            return
+        }
+
+        switch sessions[index].phase {
+        case .awaitingUserChoice, .waitingForClusterLogin, .preflightChecking, .agentUnavailable:
+            bumpGeneration(for: sessionID)
+            applySuppressionAndPhase(at: index, phase: .skipped(reason: "Cancelled by user"))
+            persistState()
+
+        case .debugging(_, _, let remoteRoundDir, _, _):
+            guard !inFlightSessionIDs.contains(sessionID),
+                  let clusterView = enabledLiveCluster(for: sessions[index].key.clusterID, in: clusters),
+                  let transport = await usableTransport(for: clusterView)
+            else {
+                return
+            }
+
+            let expectedGeneration = sessionGenerations[sessionID, default: 0]
+            inFlightSessionIDs.insert(sessionID)
+            defer { inFlightSessionIDs.remove(sessionID) }
+
+            let script = RemoteDebugRunner.cancelScript(remoteRoundDir: remoteRoundDir)
+            do {
+                _ = try await transport.run(script, timeout: Self.remoteCommandTimeout)
+            } catch {
+                return
+            }
+
+            guard let currentIndex = sessions.firstIndex(where: { $0.id == sessionID }),
+                  !sessions[currentIndex].isArchived,
+                  sessionGenerations[sessionID, default: 0] == expectedGeneration
+            else {
+                return
+            }
+            bumpGeneration(for: sessionID)
+            applySuppressionAndPhase(at: currentIndex, phase: .skipped(reason: "Cancelled by user"))
+            persistState()
+
+        case .awaitingBatchApproval, .watchingResubmitted, .completed, .skipped, .needsHumanAttention:
+            return
+        }
+    }
+
+    /// Approves queued batch resubmission (`> maxResubmitsPerRound` tasks), mails summary once, and watches jobs.
+    public func approveBatchResubmit(
+        _ sessionID: UUID,
+        clusters: [ClusterView],
+        settings: AppSettings
+    ) async {
+        guard let index = sessions.firstIndex(where: { $0.id == sessionID }),
+              !sessions[index].isArchived,
+              !inFlightSessionIDs.contains(sessionID),
+              case .awaitingBatchApproval(_, _, let remoteRoundDir, let summary) = sessions[index].phase,
+              let clusterView = enabledLiveCluster(for: sessions[index].key.clusterID, in: clusters),
+              let transport = await usableTransport(for: clusterView)
+        else {
+            return
+        }
+
+        let expectedGeneration = sessionGenerations[sessionID, default: 0]
+        inFlightSessionIDs.insert(sessionID)
+        defer { inFlightSessionIDs.remove(sessionID) }
+
+        let approveScript = RemoteDebugRunner.approveBatchScript(remoteRoundDir: remoteRoundDir)
+        var submittedIDs: [String]
+        do {
+            let output = try await transport.run(approveScript, timeout: Self.batchApproveTimeout)
+            submittedIDs = try RemoteDebugRunner.parseBatchSubmitOutput(output)
+        } catch is ClusterError {
+            return
+        } catch {
+            guard let currentIndex = validSessionIndex(sessionID, expectedGeneration: expectedGeneration) else {
+                return
+            }
+            let reason = "Batch resubmission failed: \(error.localizedDescription)"
+            applySuppressionAndPhase(at: currentIndex, phase: .needsHumanAttention(reason: reason))
+            await deliverOutcomeEmail(for: currentIndex, summary: summary, outcomeLabel: "failed", settings: settings)
+            persistState()
+            return
+        }
+
+        guard var currentIndex = validSessionIndex(sessionID, expectedGeneration: expectedGeneration) else {
+            return
+        }
+
+        let launchedSet = launchedTaskIDsBySession[sessionID] ?? Set(sessions[currentIndex].attachedTasks.map(\.jobID))
+        let alreadySubmittedSources = resubmittedSourceJobIDsBySession[sessionID] ?? []
+        let lateTasks = sessions[currentIndex].attachedTasks.filter {
+            !launchedSet.contains($0.jobID) && !alreadySubmittedSources.contains($0.jobID)
+        }
+
+        if !lateTasks.isEmpty {
+            let latePlan = SbatchCommandBuilder.buildResubmitPlan(for: lateTasks, maxTasksPerRound: Int.max)
+            if !latePlan.commands.isEmpty {
+                do {
+                    let lateOut = try await transport.run(
+                        RemoteDebugRunner.submitCommandsScript(latePlan.commands),
+                        timeout: Self.batchApproveTimeout
+                    )
+                    let lateIDs = try RemoteDebugRunner.parseBatchSubmitOutput(lateOut)
+                    submittedIDs.append(contentsOf: lateIDs)
+                } catch is ClusterError {
+                    return
+                } catch {
+                    guard let refreshedIndex = validSessionIndex(sessionID, expectedGeneration: expectedGeneration) else {
+                        return
+                    }
+                    appendResubmittedJobIDs(submittedIDs, at: refreshedIndex)
+                    let reason = "Partial batch resubmission failed on late tasks: \(error.localizedDescription)"
+                    applySuppressionAndPhase(at: refreshedIndex, phase: .needsHumanAttention(reason: reason))
+                    await deliverOutcomeEmail(for: refreshedIndex, summary: summary, outcomeLabel: "failed", settings: settings)
+                    persistState()
+                    return
+                }
+            }
+        }
+
+        guard let refreshedIndex = validSessionIndex(sessionID, expectedGeneration: expectedGeneration) else {
+            return
+        }
+        currentIndex = refreshedIndex
+
+        appendResubmittedJobIDs(submittedIDs, at: currentIndex)
+        recordResubmittedSourceJobIDs(sessions[currentIndex].attachedTasks.map(\.jobID), for: sessionID)
+        sessions[currentIndex].phase = .watchingResubmitted
+        sessions[currentIndex].updatedAt = now()
+
+        await deliverOutcomeEmail(for: currentIndex, summary: summary, outcomeLabel: "fixed", settings: settings)
+        persistState()
+    }
+
+    /// Restores the remote backup from the last completed round and moves the session to `.skipped`.
+    public func revertFix(_ sessionID: UUID, clusters: [ClusterView]) async {
+        guard let index = sessions.firstIndex(where: { $0.id == sessionID }),
+              !sessions[index].isArchived,
+              !inFlightSessionIDs.contains(sessionID)
+        else {
+            return
+        }
+
+        let roundDir: String?
+        if case .awaitingBatchApproval(_, _, let dir, _) = sessions[index].phase {
+            roundDir = dir
+        } else {
+            roundDir = sessions[index].rounds.last(where: { $0.remoteRoundDir?.isEmpty == false })?.remoteRoundDir
+        }
+
+        guard let remoteRoundDir = roundDir,
+              let clusterView = enabledLiveCluster(for: sessions[index].key.clusterID, in: clusters),
+              let transport = await usableTransport(for: clusterView)
+        else {
+            return
+        }
+
+        let expectedGeneration = sessionGenerations[sessionID, default: 0]
+        inFlightSessionIDs.insert(sessionID)
+        defer { inFlightSessionIDs.remove(sessionID) }
+
+        do {
+            _ = try await transport.run(
+                RemoteDebugRunner.revertFixScript(remoteRoundDir: remoteRoundDir),
+                timeout: Self.remoteCommandTimeout
+            )
+        } catch {
+            return
+        }
+
+        guard let currentIndex = validSessionIndex(sessionID, expectedGeneration: expectedGeneration) else {
+            return
+        }
+        bumpGeneration(for: sessionID)
+        applySuppressionAndPhase(at: currentIndex, phase: .skipped(reason: "Fix reverted by user"))
+        persistState()
+    }
+
+    /// Re-attempts summary email delivery for `sessionID`.
+    public func resendEmail(_ sessionID: UUID, settings: AppSettings) async {
+        guard let index = sessions.firstIndex(where: { $0.id == sessionID }),
+              !inFlightEmailSessionIDs.contains(sessionID)
+        else {
+            return
+        }
+
+        let summary = sessions[index].rounds.last
+        let outcomeLabel = summary?.verdict ?? Self.fallbackOutcomeLabel(for: sessions[index].phase)
+        await deliverOutcomeEmail(
+            for: index,
+            summary: summary,
+            outcomeLabel: outcomeLabel,
+            settings: settings,
+            allowResendAfterSent: true
+        )
+        persistState()
+    }
+
+    /// Hides `sessionID` from `activeSessions`/`historySessions` while retaining `< 14d` suppression metadata.
+    public func dismiss(_ sessionID: UUID) {
+        guard let index = sessions.firstIndex(where: { $0.id == sessionID }) else { return }
+        bumpGeneration(for: sessionID)
+        sessions[index].isArchived = true
+        sessions[index].updatedAt = now()
+        persistState()
+    }
+
+    /// Opens a manual no-countdown debug prompt for any `.failed`, `.timeout`, or `.outOfMemory` job.
+    public func startManualDebug(
+        cluster: ClusterConfig,
+        job: EndedJob,
+        clusters: [ClusterView],
+        settings: AppSettings
+    ) async {
+        guard job.isManualDebugEligible,
+              let clusterView = enabledLiveCluster(for: cluster.id, in: clusters),
+              let transport = await usableTransport(for: clusterView)
+        else {
+            return
+        }
+
+        let inspected: [InspectedJobResult]
+        do {
+            inspected = try await SlurmJobInspector.inspect(
+                jobs: [job],
+                username: cluster.username,
+                transport: transport,
+                timeout: Self.remoteCommandTimeout
+            )
+        } catch {
+            return
+        }
+
+        _ = seedSeenEndedIDs([job.id], for: cluster.id)
+
+        guard let result = inspected.first else { return }
+        switch result {
+        case .ineligible(_, let reason):
+            let ineligibleKey = SessionKey(clusterID: cluster.id, canonicalScriptPath: "(ineligible:\(job.id))")
+            let currentNow = now()
+            let session = DebugSession(
+                key: ineligibleKey,
+                clusterName: cluster.name,
+                clusterUsername: cluster.username,
+                workDir: "",
+                editRoot: "",
+                currentRound: 1,
+                maxRounds: max(1, settings.maxAutoDebugRounds),
+                phase: .needsHumanAttention(reason: reason),
+                createdAt: currentNow,
+                updatedAt: currentNow
+            )
+            sessions.append(session)
+            persistState()
+
+        case .eligible(let task):
+            let key = SessionKey(clusterID: cluster.id, canonicalScriptPath: task.canonicalScriptPath)
+            clearMatchingSuppression(for: task, key: key)
+
+            if let openIndex = openSessionIndex(for: key) {
+                attachTask(task, toSessionAt: openIndex)
+                sessions[openIndex].updatedAt = now()
+                persistState()
+                return
+            }
+
+            archivePriorStoppedOrTerminalSessions(for: key)
+
+            let currentNow = now()
+            let newSession = DebugSession(
+                key: key,
+                clusterName: cluster.name,
+                clusterUsername: cluster.username,
+                workDir: task.workDir,
+                editRoot: task.editRoot,
+                currentRound: 1,
+                maxRounds: max(1, settings.maxAutoDebugRounds),
+                phase: .awaitingUserChoice(deadline: nil, isManual: true),
+                attachedTasks: [task],
+                emailState: .pending,
+                createdAt: currentNow,
+                updatedAt: currentNow
+            )
+            sessions.append(newSession)
+            persistState()
+        }
+    }
+
+    /// Sends a test summary email to verify local `himalaya` configuration from `SettingsView`.
+    public func sendTestEmail(settings: AppSettings) async {
+        let recipient = settings.notificationEmail.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !recipient.isEmpty else {
+            testEmailStatus = "Enter a notification email address first."
+            return
+        }
+
+        testEmailStatus = "Sending test email..."
+        let body = """
+        This is a test notification from Slurm Monitor Auto-Debug.
+        Timestamp: \(now().formatted(.iso8601))
+        """
+        let result = await mailer.send(
+            to: recipient,
+            account: settings.himalayaAccount,
+            subject: "[Slurm Monitor] Test notification email",
+            body: body
+        )
+
+        switch result {
+        case .success:
+            testEmailStatus = "Test email sent to \(recipient)."
+        case .failure(let error):
+            testEmailStatus = "Failed: \(Self.describeMailerError(error))"
+        }
+    }
+
+    // MARK: - Private Inspection & Routing
+
+    private func inspectNewLiveFailures(
+        in snapshot: ClusterSnapshot,
+        clusterView: ClusterView,
+        settings: AppSettings
+    ) async -> Bool {
+        let clusterID = clusterView.config.id
+        let seenSet = Set(seenEndedJobIDs[clusterID] ?? [])
+        let inFlightSet = inFlightInspectionJobIDs[clusterID] ?? []
+        let unseen = snapshot.ended.filter { !seenSet.contains($0.id) && !inFlightSet.contains($0.id) }
+        guard !unseen.isEmpty else { return false }
+
+        let eligibleJobs = unseen.filter(\.isAutoDebugEligibleBugFailure)
+        let nonEligibleIDs = unseen.filter { !$0.isAutoDebugEligibleBugFailure }.map(\.id)
+        var didMutate = seedSeenEndedIDs(nonEligibleIDs, for: clusterID)
+
+        guard !eligibleJobs.isEmpty else { return didMutate }
+
+        if await inspectAndRoute(jobs: eligibleJobs, clusterView: clusterView, settings: settings) {
+            didMutate = true
+        }
+        return didMutate
+    }
+
+    private func inspectWatchingFailuresOnly(
+        in snapshot: ClusterSnapshot,
+        clusterView: ClusterView,
+        settings: AppSettings
+    ) async -> Bool {
+        let clusterID = clusterView.config.id
+        let watchedIDs = Set(
+            sessions
+                .filter { !$0.isArchived && $0.key.clusterID == clusterID }
+                .compactMap { session -> [String]? in
+                    guard case .watchingResubmitted = session.phase else { return nil }
+                    return session.resubmittedJobIDs
+                }
+                .flatMap { $0 }
+        )
+        guard !watchedIDs.isEmpty else { return false }
+
+        let seenSet = Set(seenEndedJobIDs[clusterID] ?? [])
+        let inFlightSet = inFlightInspectionJobIDs[clusterID] ?? []
+        let matchingFailures = snapshot.ended.filter { job in
+            !seenSet.contains(job.id)
+                && !inFlightSet.contains(job.id)
+                && job.isAutoDebugEligibleBugFailure
+                && Self.jobMatchesAnyResubmittedID(job.id, resubmittedIDs: watchedIDs)
+        }
+        guard !matchingFailures.isEmpty else { return false }
+
+        return await inspectAndRoute(jobs: matchingFailures, clusterView: clusterView, settings: settings)
+    }
+
+    private func inspectAndRoute(
+        jobs: [EndedJob],
+        clusterView: ClusterView,
+        settings: AppSettings
+    ) async -> Bool {
+        guard !jobs.isEmpty,
+              let transport = await usableTransport(for: clusterView)
+        else {
+            return false
+        }
+
+        let clusterID = clusterView.config.id
+        let jobIDs = jobs.map(\.id)
+        inFlightInspectionJobIDs[clusterID, default: []].formUnion(jobIDs)
+        defer {
+            inFlightInspectionJobIDs[clusterID]?.subtract(jobIDs)
+        }
+
+        let inspected: [InspectedJobResult]
+        do {
+            inspected = try await SlurmJobInspector.inspect(
+                jobs: jobs,
+                username: clusterView.config.username,
+                transport: transport,
+                timeout: Self.remoteCommandTimeout
+            )
+        } catch {
+            // Preserve unseen IDs for retry on the next `.live` refresh without touching existing sessions.
+            return false
+        }
+
+        var didMutate = seedSeenEndedIDs(jobIDs, for: clusterID)
+        let eligibleSpecs = inspected.compactMap { result -> FailedTaskSpec? in
+            if case .eligible(let spec) = result {
+                return spec
+            }
+            return nil
+        }
+
+        if !eligibleSpecs.isEmpty {
+            if await routeFailedTasks(eligibleSpecs, clusterView: clusterView, transport: transport, settings: settings) {
+                didMutate = true
+            }
+        }
+        return didMutate
+    }
+
+    private func routeFailedTasks(
+        _ tasks: [FailedTaskSpec],
+        clusterView: ClusterView,
+        transport: ClusterTransport,
+        settings: AppSettings
+    ) async -> Bool {
+        var didMutate = false
+        var pendingDirectResubmitsBySession: [UUID: [FailedTaskSpec]] = [:]
+        var pendingNeedsHumanAttentionEmails: [(sessionID: UUID, reason: String)] = []
+
+        for task in tasks {
+            let key = SessionKey(clusterID: clusterView.config.id, canonicalScriptPath: task.canonicalScriptPath)
+
+            let matchesOpenResubmitted: Bool
+            if let openIndex = openSessionIndex(for: key) {
+                matchesOpenResubmitted = Self.taskMatchesResubmittedIDs(task, session: sessions[openIndex])
+            } else {
+                matchesOpenResubmitted = false
+            }
+
+            if !matchesOpenResubmitted, let suppressedIndex = matchingSuppressedSessionIndex(for: task, key: key) {
+                sessions[suppressedIndex].suppressedCount += 1
+                sessions[suppressedIndex].updatedAt = now()
+                didMutate = true
+                continue
+            }
+
+            if let openIndex = openSessionIndex(for: key) {
+                attachTask(task, toSessionAt: openIndex)
+                sessions[openIndex].updatedAt = now()
+                didMutate = true
+
+                switch sessions[openIndex].phase {
+                case .watchingResubmitted:
+                    if isPostFix(task, in: sessions[openIndex]) {
+                        if handlePostFixFailure(task, at: openIndex, settings: settings) {
+                            let reason: String
+                            if case .needsHumanAttention(let r) = sessions[openIndex].phase {
+                                reason = r
+                            } else {
+                                reason = "Needs human attention"
+                            }
+                            pendingNeedsHumanAttentionEmails.append((sessions[openIndex].id, reason))
+                        }
+                    } else {
+                        pendingDirectResubmitsBySession[sessions[openIndex].id, default: []].append(task)
+                    }
+
+                case .awaitingBatchApproval:
+                    if isPostFix(task, in: sessions[openIndex]) {
+                        if handlePostFixFailure(task, at: openIndex, settings: settings) {
+                            let reason: String
+                            if case .needsHumanAttention(let r) = sessions[openIndex].phase {
+                                reason = r
+                            } else {
+                                reason = "Needs human attention"
+                            }
+                            pendingNeedsHumanAttentionEmails.append((sessions[openIndex].id, reason))
+                        }
+                    }
+
+                case .awaitingUserChoice, .waitingForClusterLogin, .preflightChecking, .agentUnavailable, .debugging:
+                    break
+
+                case .completed, .skipped, .needsHumanAttention:
+                    break
+                }
+                continue
+            }
+
+            archivePriorStoppedOrTerminalSessions(for: key)
+
+            let currentNow = now()
+            let delay = TimeInterval(max(0, settings.autoStartDelaySeconds))
+            let newSession = DebugSession(
+                key: key,
+                clusterName: clusterView.config.name,
+                clusterUsername: clusterView.config.username,
+                workDir: task.workDir,
+                editRoot: task.editRoot,
+                currentRound: 1,
+                maxRounds: max(1, settings.maxAutoDebugRounds),
+                phase: .awaitingUserChoice(deadline: currentNow.addingTimeInterval(delay), isManual: false),
+                attachedTasks: [task],
+                emailState: .pending,
+                createdAt: currentNow,
+                updatedAt: currentNow
+            )
+            sessions.append(newSession)
+            notifier(
+                AutoDebugNotification(
+                    title: "Job failed on \(clusterView.config.name)",
+                    body: "\(key.scriptDisplayName) (\(task.jobID), exit \(task.exitCode)) — choose Codex or Grok Build",
+                    sessionID: newSession.id
+                )
+            )
+            didMutate = true
+        }
+
+        for (sessionID, preFixTasks) in pendingDirectResubmitsBySession {
+            guard let index = sessions.firstIndex(where: { $0.id == sessionID }),
+                  !sessions[index].isArchived,
+                  case .watchingResubmitted = sessions[index].phase
+            else {
+                continue
+            }
+
+            let plan = SbatchCommandBuilder.buildResubmitPlan(
+                for: preFixTasks,
+                maxTasksPerRound: maxResubmitsPerRound
+            )
+
+            if plan.requiresManualApproval {
+                let fallbackSummary = sessions[index].rounds.last ?? DebugRoundSummary(
+                    round: sessions[index].currentRound,
+                    agent: .codex,
+                    verdict: "fixed",
+                    rootCause: "Pre-fix batch requires manual approval",
+                    summary: "Additional pre-fix tasks exceed automatic resubmission threshold.",
+                    completedAt: now()
+                )
+                let roundDir = fallbackSummary.remoteRoundDir ?? ""
+                sessions[index].phase = .awaitingBatchApproval(
+                    agent: fallbackSummary.agent,
+                    round: sessions[index].currentRound,
+                    remoteRoundDir: roundDir,
+                    summary: fallbackSummary
+                )
+                sessions[index].updatedAt = now()
+                didMutate = true
+                continue
+            }
+
+            guard !plan.commands.isEmpty else { continue }
+
+            let expectedGeneration = sessionGenerations[sessionID, default: 0]
+            do {
+                let script = RemoteDebugRunner.submitCommandsScript(plan.commands)
+                let output = try await transport.run(script, timeout: Self.remoteCommandTimeout)
+                let newJobIDs = try RemoteDebugRunner.parseBatchSubmitOutput(output)
+
+                guard let currentIndex = validSessionIndex(sessionID, expectedGeneration: expectedGeneration),
+                      case .watchingResubmitted = sessions[currentIndex].phase
+                else {
+                    continue
+                }
+                appendResubmittedJobIDs(newJobIDs, at: currentIndex)
+                recordResubmittedSourceJobIDs(preFixTasks.map(\.jobID), for: sessionID)
+                sessions[currentIndex].updatedAt = now()
+                didMutate = true
+            } catch is ClusterError {
+                // Transient SSH error leaves `.watchingResubmitted` intact.
+                continue
+            } catch {
+                guard let currentIndex = validSessionIndex(sessionID, expectedGeneration: expectedGeneration) else {
+                    continue
+                }
+                let reason = "Pre-fix sibling resubmission failed: \(error.localizedDescription)"
+                applySuppressionAndPhase(at: currentIndex, phase: .needsHumanAttention(reason: reason))
+                await deliverOutcomeEmail(
+                    for: currentIndex,
+                    summary: sessions[currentIndex].rounds.last,
+                    outcomeLabel: "failed",
+                    settings: settings
+                )
+                didMutate = true
+            }
+        }
+
+        for item in pendingNeedsHumanAttentionEmails {
+            guard let index = sessions.firstIndex(where: { $0.id == item.sessionID }),
+                  !sessions[index].isArchived,
+                  case .needsHumanAttention = sessions[index].phase
+            else {
+                continue
+            }
+            await deliverOutcomeEmail(
+                for: index,
+                summary: sessions[index].rounds.last,
+                outcomeLabel: "needs human attention",
+                settings: settings
+            )
+            didMutate = true
+        }
+
+        return didMutate
+    }
+
+    /// Handles a post-fix failure for `watchingResubmitted` / `awaitingBatchApproval`. Returns `true` if transitioned to `.needsHumanAttention`.
+    private func handlePostFixFailure(
+        _ task: FailedTaskSpec,
+        at index: Int,
+        settings: AppSettings
+    ) -> Bool {
+        let sessionID = sessions[index].id
+        if sessions[index].currentRound < sessions[index].maxRounds {
+            sessions[index].currentRound += 1
+            sessions[index].emailState = .pending
+            let deadline: Date? = settings.autoDebugEnabled
+                ? now().addingTimeInterval(TimeInterval(max(0, settings.autoStartDelaySeconds)))
+                : nil
+            sessions[index].phase = .awaitingUserChoice(
+                deadline: deadline,
+                isManual: !settings.autoDebugEnabled
+            )
+            sessions[index].updatedAt = now()
+            notifier(
+                AutoDebugNotification(
+                    title: "Resubmitted job failed on \(sessions[index].clusterName)",
+                    body: "\(sessions[index].key.scriptDisplayName) (\(task.jobID), exit \(task.exitCode)) — Round \(sessions[index].currentRound) of \(sessions[index].maxRounds)",
+                    sessionID: sessionID
+                )
+            )
+            return false
+        }
+
+        let reason = "Failed again after Round \(sessions[index].currentRound) of \(sessions[index].maxRounds) (job \(task.jobID), exit \(task.exitCode))"
+        applySuppressionAndPhase(at: index, phase: .needsHumanAttention(reason: reason))
+        notifier(
+            AutoDebugNotification(
+                title: "Needs attention on \(sessions[index].clusterName)",
+                body: "\(sessions[index].key.scriptDisplayName): \(reason)",
+                sessionID: sessionID
+            )
+        )
+        return true
+    }
+
+    private func checkWatchingCompletions(for clusterID: UUID, snapshot: ClusterSnapshot) -> Bool {
+        var didMutate = false
+
+        for index in sessions.indices {
+            guard !sessions[index].isArchived,
+                  sessions[index].key.clusterID == clusterID,
+                  case .watchingResubmitted = sessions[index].phase
+            else {
+                continue
+            }
+
+            let resubmittedIDs = sessions[index].resubmittedJobIDs
+            guard !resubmittedIDs.isEmpty else { continue }
+
+            let hasActiveMatch = snapshot.active.contains { activeJob in
+                Self.jobMatchesAnyResubmittedID(activeJob.id, resubmittedIDs: Set(resubmittedIDs))
+            }
+            if hasActiveMatch { continue }
+
+            var allIDsHaveCompletedMatch = true
+            var nonCompletedEndedMatch: EndedJob?
+
+            for rid in resubmittedIDs {
+                let matchingEnded = snapshot.ended.filter {
+                    Self.jobMatchesSingleResubmittedID($0.id, resubmittedID: rid)
+                }
+                if matchingEnded.isEmpty {
+                    allIDsHaveCompletedMatch = false
+                    break
+                }
+                if let failedOrAbnormal = matchingEnded.first(where: { $0.state != .completed }) {
+                    nonCompletedEndedMatch = failedOrAbnormal
+                    break
+                }
+            }
+
+            if let abnormal = nonCompletedEndedMatch {
+                let stateLabel = abnormal.rawState ?? abnormal.state.rawValue.uppercased()
+                let reason = "Resubmitted job \(abnormal.id) ended with \(stateLabel)"
+                applySuppressionAndPhase(at: index, phase: .needsHumanAttention(reason: reason))
+                didMutate = true
+                continue
+            }
+
+            if allIDsHaveCompletedMatch {
+                sessions[index].phase = .completed
+                sessions[index].updatedAt = now()
+                didMutate = true
+            }
+        }
+
+        return didMutate
+    }
+
+    // MARK: - Countdown & Launch Helpers
+
+    private func processExpiredCountdowns(clusters: [ClusterView], settings: AppSettings) async -> Bool {
+        let currentNow = now()
+        let expiredIDs = sessions.compactMap { session -> UUID? in
+            guard !session.isArchived,
+                  !inFlightSessionIDs.contains(session.id),
+                  case .awaitingUserChoice(let deadline?, false) = session.phase,
+                  deadline <= currentNow
+            else {
+                return nil
+            }
+            return session.id
+        }
+
+        var didMutate = false
+        for sessionID in expiredIDs {
+            guard let index = sessions.firstIndex(where: { $0.id == sessionID }),
+                  !sessions[index].isArchived,
+                  case .awaitingUserChoice(let deadline?, false) = sessions[index].phase,
+                  deadline <= now()
+            else {
+                continue
+            }
+
+            let agent = settings.defaultCodingAgent
+            if let clusterView = enabledLiveCluster(for: sessions[index].key.clusterID, in: clusters) {
+                await startAgent(sessionID: sessionID, agent: agent, clusterView: clusterView, settings: settings)
+                didMutate = true
+            } else {
+                transitionToWaitingForClusterLogin(at: index, agent: agent)
+                didMutate = true
+            }
+        }
+        return didMutate
+    }
+
+    private func resumeWaitingForClusterLogin(clusters: [ClusterView], settings: AppSettings) async -> Bool {
+        let waitingTargets = sessions.compactMap { session -> (UUID, CodingAgentKind)? in
+            guard !session.isArchived,
+                  !inFlightSessionIDs.contains(session.id),
+                  case .waitingForClusterLogin(let agent) = session.phase
+            else {
+                return nil
+            }
+            return (session.id, agent)
+        }
+
+        var didMutate = false
+        for (sessionID, agent) in waitingTargets {
+            guard let index = sessions.firstIndex(where: { $0.id == sessionID }),
+                  !sessions[index].isArchived,
+                  case .waitingForClusterLogin = sessions[index].phase,
+                  let clusterView = enabledLiveCluster(for: sessions[index].key.clusterID, in: clusters)
+            else {
+                continue
+            }
+            await startAgent(sessionID: sessionID, agent: agent, clusterView: clusterView, settings: settings)
+            didMutate = true
+        }
+        return didMutate
+    }
+
+    private func startAgent(
+        sessionID: UUID,
+        agent: CodingAgentKind,
+        clusterView: ClusterView,
+        settings: AppSettings
+    ) async {
+        guard let initialIndex = sessions.firstIndex(where: { $0.id == sessionID }),
+              !sessions[initialIndex].isArchived,
+              !inFlightSessionIDs.contains(sessionID)
+        else {
+            return
+        }
+
+        let expectedGeneration = sessionGenerations[sessionID, default: 0]
+        inFlightSessionIDs.insert(sessionID)
+        defer { inFlightSessionIDs.remove(sessionID) }
+
+        sessions[initialIndex].phase = .preflightChecking(agent: agent)
+        sessions[initialIndex].updatedAt = now()
+        persistState()
+
+        guard let transport = await usableTransport(for: clusterView) else {
+            guard let index = validSessionIndex(sessionID, expectedGeneration: expectedGeneration) else { return }
+            transitionToWaitingForClusterLogin(at: index, agent: agent)
+            persistState()
+            return
+        }
+
+        guard let postProbeIndex = validSessionIndex(sessionID, expectedGeneration: expectedGeneration) else { return }
+
+        let preflightScript = RemoteDebugRunner.preflightScript(
+            agent: agent,
+            workDir: sessions[postProbeIndex].workDir,
+            allowUnsandboxedCodex: settings.allowUnsandboxedCodex
+        )
+
+        let preflightOutput: String
+        do {
+            preflightOutput = try await transport.run(preflightScript, timeout: Self.remoteCommandTimeout)
+        } catch {
+            guard let index = validSessionIndex(sessionID, expectedGeneration: expectedGeneration) else { return }
+            transitionToWaitingForClusterLogin(at: index, agent: agent)
+            persistState()
+            return
+        }
+
+        guard let postPreflightIndex = validSessionIndex(sessionID, expectedGeneration: expectedGeneration) else { return }
+
+        switch RemoteDebugRunner.parsePreflight(preflightOutput, agent: agent, clusterName: clusterView.config.name) {
+        case .failure(let unavailableInfo):
+            sessions[postPreflightIndex].phase = .agentUnavailable(unavailableInfo)
+            sessions[postPreflightIndex].updatedAt = now()
+            notifier(
+                AutoDebugNotification(
+                    title: "Coding agent unavailable on \(clusterView.config.name)",
+                    body: unavailableInfo.reason,
+                    sessionID: sessionID
+                )
+            )
+            persistState()
+            return
+
+        case .success:
+            break
+        }
+
+        let currentSession = sessions[postPreflightIndex]
+        let tasksForPlan = tasksToResubmit(for: currentSession)
+        let plan = SbatchCommandBuilder.buildResubmitPlan(
+            for: tasksForPlan,
+            maxTasksPerRound: maxResubmitsPerRound
+        )
+        let previousSummary = currentSession.currentRound > 1 ? currentSession.rounds.last : nil
+        let launchScript = RemoteDebugRunner.launchRoundScript(
+            session: currentSession,
+            agent: agent,
+            round: currentSession.currentRound,
+            plan: plan,
+            allowUnsandboxedCodex: settings.allowUnsandboxedCodex,
+            previousSummary: previousSummary
+        )
+
+        let launchOutput: String
+        do {
+            launchOutput = try await transport.run(launchScript, timeout: Self.remoteCommandTimeout)
+        } catch is ClusterError {
+            guard let index = validSessionIndex(sessionID, expectedGeneration: expectedGeneration) else { return }
+            transitionToWaitingForClusterLogin(at: index, agent: agent)
+            persistState()
+            return
+        } catch {
+            guard let index = validSessionIndex(sessionID, expectedGeneration: expectedGeneration) else { return }
+            let reason = "Failed to launch remote debug runner: \(error.localizedDescription)"
+            applySuppressionAndPhase(at: index, phase: .needsHumanAttention(reason: reason))
+            persistState()
+            return
+        }
+
+        guard let postLaunchIndex = validSessionIndex(sessionID, expectedGeneration: expectedGeneration) else { return }
+
+        do {
+            let (pid, remoteRoundDir) = try RemoteDebugRunner.parseLaunchOutput(launchOutput)
+            launchedTaskIDsBySession[sessionID] = Set(tasksForPlan.map(\.jobID))
+            sessions[postLaunchIndex].phase = .debugging(
+                agent: agent,
+                round: sessions[postLaunchIndex].currentRound,
+                remoteRoundDir: remoteRoundDir,
+                pid: pid,
+                progress: "Starting detached runner"
+            )
+            sessions[postLaunchIndex].updatedAt = now()
+            persistState()
+        } catch {
+            let reason = "Malformed remote launch output from \(clusterView.config.name)"
+            applySuppressionAndPhase(at: postLaunchIndex, phase: .needsHumanAttention(reason: reason))
+            persistState()
+        }
+    }
+
+    private func applyPollStatus(
+        _ pollStatus: RemotePollStatus,
+        metadata: PollStatusMetadata?,
+        toSessionAt initialIndex: Int,
+        expectedGeneration: UInt64,
+        transport: ClusterTransport,
+        settings: AppSettings
+    ) async -> Bool {
+        let sessionID = sessions[initialIndex].id
+        guard case .debugging(let agent, let round, let remoteRoundDir, let pid, let oldProgress) = sessions[initialIndex].phase else {
+            return false
+        }
+
+        if let discoveredAgentSessionID = metadata?.agentSessionID, !discoveredAgentSessionID.isEmpty {
+            sessions[initialIndex].agentSessionID = discoveredAgentSessionID
+        }
+        if let modified = metadata?.scriptModified {
+            sessions[initialIndex].scriptModified = sessions[initialIndex].scriptModified || modified
+        }
+
+        switch pollStatus {
+        case .running(let progress):
+            guard progress != oldProgress else { return false }
+            sessions[initialIndex].phase = .debugging(
+                agent: agent,
+                round: round,
+                remoteRoundDir: remoteRoundDir,
+                pid: pid,
+                progress: progress
+            )
+            sessions[initialIndex].updatedAt = now()
+            return true
+
+        case .fixed(var summary, let resubmittedJobIDs):
+            enrichSummary(&summary, metadata: metadata, remoteRoundDir: remoteRoundDir)
+            sessions[initialIndex].rounds.append(summary)
+            sessions[initialIndex].fixCompletedAt = summary.completedAt
+            appendResubmittedJobIDs(resubmittedJobIDs, at: initialIndex)
+
+            let launchedSet = launchedTaskIDsBySession[sessionID] ?? Set(sessions[initialIndex].attachedTasks.map(\.jobID))
+            recordResubmittedSourceJobIDs(Array(launchedSet), for: sessionID)
+
+            let alreadySubmittedSources = resubmittedSourceJobIDsBySession[sessionID] ?? []
+            let latePreFixTasks = sessions[initialIndex].attachedTasks.filter {
+                !launchedSet.contains($0.jobID) && !alreadySubmittedSources.contains($0.jobID)
+            }
+
+            if !latePreFixTasks.isEmpty {
+                let latePlan = SbatchCommandBuilder.buildResubmitPlan(
+                    for: latePreFixTasks,
+                    maxTasksPerRound: maxResubmitsPerRound
+                )
+                let combinedTaskCount = launchedSet.count + latePlan.totalTaskCount
+                if latePlan.requiresManualApproval || combinedTaskCount > maxResubmitsPerRound {
+                    sessions[initialIndex].phase = .awaitingBatchApproval(
+                        agent: agent,
+                        round: round,
+                        remoteRoundDir: remoteRoundDir,
+                        summary: summary
+                    )
+                    sessions[initialIndex].updatedAt = now()
+                    notifier(
+                        AutoDebugNotification(
+                            title: "Approval needed on \(sessions[initialIndex].clusterName)",
+                            body: "\(sessions[initialIndex].key.scriptDisplayName) fix ready — approve resubmitting \(combinedTaskCount) tasks",
+                            sessionID: sessionID
+                        )
+                    )
+                    return true
+                }
+
+                if !latePlan.commands.isEmpty {
+                    do {
+                        let submitOut = try await transport.run(
+                            RemoteDebugRunner.submitCommandsScript(latePlan.commands),
+                            timeout: Self.remoteCommandTimeout
+                        )
+                        let lateIDs = try RemoteDebugRunner.parseBatchSubmitOutput(submitOut)
+                        guard let refreshedIndex = validSessionIndex(sessionID, expectedGeneration: expectedGeneration) else {
+                            return false
+                        }
+                        appendResubmittedJobIDs(lateIDs, at: refreshedIndex)
+                        recordResubmittedSourceJobIDs(latePreFixTasks.map(\.jobID), for: sessionID)
+                    } catch {
+                        guard let refreshedIndex = validSessionIndex(sessionID, expectedGeneration: expectedGeneration) else {
+                            return false
+                        }
+                        let reason = "Late pre-fix task resubmission failed: \(error.localizedDescription)"
+                        applySuppressionAndPhase(at: refreshedIndex, phase: .needsHumanAttention(reason: reason))
+                        await deliverOutcomeEmail(for: refreshedIndex, summary: summary, outcomeLabel: "failed", settings: settings)
+                        return true
+                    }
+                }
+            }
+
+            guard let refreshedIndex = validSessionIndex(sessionID, expectedGeneration: expectedGeneration) else {
+                return false
+            }
+            sessions[refreshedIndex].phase = .watchingResubmitted
+            sessions[refreshedIndex].updatedAt = now()
+            await deliverOutcomeEmail(for: refreshedIndex, summary: summary, outcomeLabel: "fixed", settings: settings)
+            return true
+
+        case .awaitingBatchApproval(var summary):
+            enrichSummary(&summary, metadata: metadata, remoteRoundDir: remoteRoundDir)
+            sessions[initialIndex].rounds.append(summary)
+            sessions[initialIndex].fixCompletedAt = summary.completedAt
+            sessions[initialIndex].phase = .awaitingBatchApproval(
+                agent: agent,
+                round: round,
+                remoteRoundDir: remoteRoundDir,
+                summary: summary
+            )
+            sessions[initialIndex].updatedAt = now()
+            notifier(
+                AutoDebugNotification(
+                    title: "Approval needed on \(sessions[initialIndex].clusterName)",
+                    body: "\(sessions[initialIndex].key.scriptDisplayName) fix ready — approve resubmitting \(sessions[initialIndex].attachedTasks.count) tasks",
+                    sessionID: sessionID
+                )
+            )
+            return true
+
+        case .unfixable(var summary):
+            enrichSummary(&summary, metadata: metadata, remoteRoundDir: remoteRoundDir)
+            sessions[initialIndex].rounds.append(summary)
+            let reason = summary.rootCause.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? "Agent marked failure as unfixable"
+                : summary.rootCause
+            applySuppressionAndPhase(at: initialIndex, phase: .needsHumanAttention(reason: reason))
+            await deliverOutcomeEmail(for: initialIndex, summary: summary, outcomeLabel: "unfixable", settings: settings)
+            notifier(
+                AutoDebugNotification(
+                    title: "Needs attention on \(sessions[initialIndex].clusterName)",
+                    body: "\(sessions[initialIndex].key.scriptDisplayName): \(reason)",
+                    sessionID: sessionID
+                )
+            )
+            return true
+
+        case .failed(let error):
+            if agent == .codex, !settings.allowUnsandboxedCodex, Self.isSandboxErrorMessage(error) {
+                let info = AgentUnavailableInfo(
+                    agent: .codex,
+                    clusterName: sessions[initialIndex].clusterName,
+                    reason: error,
+                    remediation: "Switch to Grok Build for this session, or enable 'Allow unsandboxed Codex on restricted clusters' in Settings.",
+                    isSandboxRestriction: true
+                )
+                sessions[initialIndex].phase = .agentUnavailable(info)
+                sessions[initialIndex].updatedAt = now()
+                notifier(
+                    AutoDebugNotification(
+                        title: "Coding agent unavailable on \(sessions[initialIndex].clusterName)",
+                        body: error,
+                        sessionID: sessionID
+                    )
+                )
+                return true
+            }
+
+            let summary = DebugRoundSummary(
+                round: round,
+                agent: agent,
+                verdict: "failed",
+                rootCause: error,
+                summary: error,
+                remoteRoundDir: remoteRoundDir,
+                completedAt: now()
+            )
+            sessions[initialIndex].rounds.append(summary)
+            applySuppressionAndPhase(at: initialIndex, phase: .needsHumanAttention(reason: error))
+            await deliverOutcomeEmail(for: initialIndex, summary: summary, outcomeLabel: "failed", settings: settings)
+            notifier(
+                AutoDebugNotification(
+                    title: "Needs attention on \(sessions[initialIndex].clusterName)",
+                    body: "\(sessions[initialIndex].key.scriptDisplayName): \(error)",
+                    sessionID: sessionID
+                )
+            )
+            return true
+
+        case .timedOut:
+            let reason = "Debugging round timed out after \(RemoteDebugRunner.roundTimeoutSeconds)s (edits rolled back)"
+            let summary = DebugRoundSummary(
+                round: round,
+                agent: agent,
+                verdict: "timed_out",
+                rootCause: reason,
+                summary: reason,
+                remoteRoundDir: remoteRoundDir,
+                completedAt: now()
+            )
+            sessions[initialIndex].rounds.append(summary)
+            applySuppressionAndPhase(at: initialIndex, phase: .needsHumanAttention(reason: reason))
+            await deliverOutcomeEmail(for: initialIndex, summary: summary, outcomeLabel: "timed out", settings: settings)
+            notifier(
+                AutoDebugNotification(
+                    title: "Needs attention on \(sessions[initialIndex].clusterName)",
+                    body: "\(sessions[initialIndex].key.scriptDisplayName): \(reason)",
+                    sessionID: sessionID
+                )
+            )
+            return true
+
+        case .cancelled:
+            applySuppressionAndPhase(at: initialIndex, phase: .skipped(reason: "Cancelled"))
+            return true
+
+        case .missing:
+            let reason = "Remote debug round state is missing on \(sessions[initialIndex].clusterName)"
+            applySuppressionAndPhase(at: initialIndex, phase: .needsHumanAttention(reason: reason))
+            return true
+        }
+    }
+
+    // MARK: - Lineage, Suppression, Email, & State Helpers
+
+    private func tasksToResubmit(for session: DebugSession) -> [FailedTaskSpec] {
+        if let alreadyResubmitted = resubmittedSourceJobIDsBySession[session.id], !alreadyResubmitted.isEmpty {
+            let pending = session.attachedTasks.filter { !alreadyResubmitted.contains($0.jobID) }
+            if !pending.isEmpty {
+                return pending
+            }
+        }
+        if session.currentRound > 1, session.fixCompletedAt != nil {
+            let postFixTasks = session.attachedTasks.filter { isPostFix($0, in: session) }
+            if !postFixTasks.isEmpty {
+                return postFixTasks
+            }
+        }
+        return session.attachedTasks
+    }
+
+    /// Post-fix lineage predicate accounting for Slurm `.sbatch` spooling at submit time.
+    private func isPostFix(_ task: FailedTaskSpec, in session: DebugSession) -> Bool {
+        if session.resubmittedJobIDs.contains(task.jobID) {
+            return true
+        }
+        if let masterID = task.arrayMasterID, session.resubmittedJobIDs.contains(masterID) {
+            return true
+        }
+        guard let fixCompletedAt = session.fixCompletedAt else {
+            return false
+        }
+        if let submitTime = task.submitTime, submitTime >= fixCompletedAt {
+            return true
+        }
+        if !session.scriptModified, let startTime = task.startTime, startTime >= fixCompletedAt {
+            return true
+        }
+        return false
+    }
+
+    private func matchingSuppressedSessionIndex(for task: FailedTaskSpec, key: SessionKey) -> Int? {
+        sessions.indices
+            .filter { sessions[$0].key == key }
+            .sorted { Self.compareSessionsNewestFirst(sessions[$0], sessions[$1]) }
+            .first { matchesSuppression(task, session: sessions[$0]) }
+    }
+
+    private func matchesSuppression(_ task: FailedTaskSpec, session: DebugSession) -> Bool {
+        switch session.phase {
+        case .skipped, .needsHumanAttention:
+            break
+        default:
+            return false
+        }
+
+        if let masterID = task.arrayMasterID, session.suppressedArrayMasterIDs.contains(masterID) {
+            return true
+        }
+        if let submitTime = task.submitTime,
+           let suppressedBefore = session.suppressedBeforeSubmitTime,
+           submitTime <= suppressedBefore {
+            return true
+        }
+        return false
+    }
+
+    private func clearMatchingSuppression(for task: FailedTaskSpec, key: SessionKey) {
+        for index in sessions.indices where sessions[index].key == key {
+            guard matchesSuppression(task, session: sessions[index]) else { continue }
+            if let masterID = task.arrayMasterID {
+                sessions[index].suppressedArrayMasterIDs.removeAll { $0 == masterID }
+            }
+            if let submitTime = task.submitTime,
+               let suppressedBefore = sessions[index].suppressedBeforeSubmitTime,
+               submitTime <= suppressedBefore {
+                sessions[index].suppressedBeforeSubmitTime = nil
+            }
+            sessions[index].isArchived = true
+            sessions[index].updatedAt = now()
+        }
+    }
+
+    private func applySuppressionAndPhase(at index: Int, phase: DebugSessionPhase) {
+        let currentNow = now()
+        let maxSubmit = ([currentNow] + sessions[index].attachedTasks.compactMap(\.submitTime)).max()
+        if let existing = sessions[index].suppressedBeforeSubmitTime, let maxSubmit {
+            sessions[index].suppressedBeforeSubmitTime = max(existing, maxSubmit)
+        } else {
+            sessions[index].suppressedBeforeSubmitTime = maxSubmit
+        }
+
+        var masterIDs = Set(sessions[index].suppressedArrayMasterIDs)
+        for task in sessions[index].attachedTasks {
+            if let masterID = task.arrayMasterID, !masterID.isEmpty {
+                masterIDs.insert(masterID)
+            }
+        }
+        for rid in sessions[index].resubmittedJobIDs {
+            if let masterPart = rid.split(separator: "_", maxSplits: 1, omittingEmptySubsequences: false).first,
+               !masterPart.isEmpty {
+                masterIDs.insert(String(masterPart))
+            }
+        }
+        sessions[index].suppressedArrayMasterIDs = masterIDs.sorted()
+        sessions[index].phase = phase
+        sessions[index].updatedAt = currentNow
+    }
+
+    private func transitionToWaitingForClusterLogin(at index: Int, agent: CodingAgentKind) {
+        let alreadyWaitingSameAgent: Bool
+        if case .waitingForClusterLogin(let existingAgent) = sessions[index].phase, existingAgent == agent {
+            alreadyWaitingSameAgent = true
+        } else {
+            alreadyWaitingSameAgent = false
+        }
+
+        sessions[index].phase = .waitingForClusterLogin(selectedAgent: agent)
+        sessions[index].updatedAt = now()
+
+        if !alreadyWaitingSameAgent {
+            notifier(
+                AutoDebugNotification(
+                    title: "Auto-debug queued",
+                    body: "Auto-debug queued for \(sessions[index].key.scriptDisplayName) — log in to \(sessions[index].clusterName) to start",
+                    sessionID: sessions[index].id
+                )
+            )
+        }
+    }
+
+    private func deliverOutcomeEmail(
+        for index: Int,
+        summary: DebugRoundSummary?,
+        outcomeLabel: String,
+        settings: AppSettings,
+        allowResendAfterSent: Bool = false
+    ) async {
+        let sessionID = sessions[index].id
+        guard !inFlightEmailSessionIDs.contains(sessionID) else { return }
+
+        if !allowResendAfterSent, case .sent = sessions[index].emailState {
+            return
+        }
+
+        let recipient = settings.notificationEmail.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !recipient.isEmpty else {
+            sessions[index].emailState = .skippedNoEmail
+            sessions[index].updatedAt = now()
+            return
+        }
+
+        inFlightEmailSessionIDs.insert(sessionID)
+        defer { inFlightEmailSessionIDs.remove(sessionID) }
+
+        let (subject, body) = HimalayaMailer.formatNotificationEmail(
+            session: sessions[index],
+            summary: summary,
+            outcomeLabel: outcomeLabel
+        )
+        let result = await mailer.send(
+            to: recipient,
+            account: settings.himalayaAccount,
+            subject: subject,
+            body: body
+        )
+
+        guard let refreshedIndex = sessions.firstIndex(where: { $0.id == sessionID }) else { return }
+        switch result {
+        case .success:
+            sessions[refreshedIndex].emailState = .sent(now())
+        case .failure(let error):
+            sessions[refreshedIndex].emailState = .failed(Self.describeMailerError(error))
+        }
+        sessions[refreshedIndex].updatedAt = now()
+    }
+
+    private func openSessionIndex(for key: SessionKey) -> Int? {
+        sessions.firstIndex { session in
+            guard !session.isArchived, session.key == key else { return false }
+            switch session.phase {
+            case .completed, .skipped, .needsHumanAttention:
+                return false
+            case .awaitingUserChoice,
+                 .waitingForClusterLogin,
+                 .preflightChecking,
+                 .agentUnavailable,
+                 .debugging,
+                 .awaitingBatchApproval,
+                 .watchingResubmitted:
+                return true
+            }
+        }
+    }
+
+    private func archivePriorStoppedOrTerminalSessions(for key: SessionKey) {
+        let currentNow = now()
+        for index in sessions.indices where sessions[index].key == key && !sessions[index].isArchived {
+            switch sessions[index].phase {
+            case .completed, .skipped, .needsHumanAttention:
+                sessions[index].isArchived = true
+                sessions[index].updatedAt = currentNow
+            default:
+                break
+            }
+        }
+    }
+
+    private func attachTask(_ task: FailedTaskSpec, toSessionAt index: Int) {
+        guard !sessions[index].attachedTasks.contains(where: { $0.jobID == task.jobID }) else {
+            return
+        }
+        sessions[index].attachedTasks.append(task)
+    }
+
+    private func appendResubmittedJobIDs(_ newIDs: [String], at index: Int) {
+        for jobID in newIDs where !jobID.isEmpty && !sessions[index].resubmittedJobIDs.contains(jobID) {
+            sessions[index].resubmittedJobIDs.append(jobID)
+        }
+    }
+
+    private func recordResubmittedSourceJobIDs(_ jobIDs: [String], for sessionID: UUID) {
+        resubmittedSourceJobIDsBySession[sessionID, default: []].formUnion(jobIDs)
+    }
+
+    private func seedSeenEndedIDs(_ newIDs: [String], for clusterID: UUID) -> Bool {
+        var existing = seenEndedJobIDs[clusterID] ?? []
+        let hadEntry = (seenEndedJobIDs[clusterID] != nil)
+        var existingSet = Set(existing)
+        var changed = !hadEntry
+
+        for id in newIDs where !id.isEmpty && !existingSet.contains(id) {
+            existing.append(id)
+            existingSet.insert(id)
+            changed = true
+        }
+
+        if existing.count > DebugSessionStore.maxSeenIDsPerCluster {
+            existing = Array(existing.suffix(DebugSessionStore.maxSeenIDsPerCluster))
+        }
+        seenEndedJobIDs[clusterID] = existing
+        return changed
+    }
+
+    private func enabledLiveCluster(for clusterID: UUID, in clusters: [ClusterView]) -> ClusterView? {
+        clusters.first { $0.config.id == clusterID && $0.config.enabled && $0.status == .live }
+    }
+
+    private func usableTransport(for clusterView: ClusterView) async -> ClusterTransport? {
+        guard clusterView.config.enabled, clusterView.status == .live else {
+            return nil
+        }
+        switch await ConnectionChain(transports(clusterView.config)).firstUsable() {
+        case .success(let transport):
+            return transport
+        case .failure:
+            return nil
+        }
+    }
+
+    private func validSessionIndex(_ sessionID: UUID, expectedGeneration: UInt64) -> Int? {
+        guard sessionGenerations[sessionID, default: 0] == expectedGeneration,
+              let index = sessions.firstIndex(where: { $0.id == sessionID }),
+              !sessions[index].isArchived
+        else {
+            return nil
+        }
+        return index
+    }
+
+    private func bumpGeneration(for sessionID: UUID) {
+        sessionGenerations[sessionID, default: 0] &+= 1
+    }
+
+    private func enrichSummary(
+        _ summary: inout DebugRoundSummary,
+        metadata: PollStatusMetadata?,
+        remoteRoundDir: String
+    ) {
+        if summary.remoteRoundDir == nil {
+            summary.remoteRoundDir = remoteRoundDir
+        }
+        if metadata?.completedAt?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true {
+            summary.completedAt = now()
+        }
+    }
+
+    private func persistState() {
+        let state = PersistedDebugState(seenEndedJobIDs: seenEndedJobIDs, sessions: sessions)
+        try? store.save(state, now: now())
+    }
+
+    // MARK: - Static Helpers
+
+    private static func compareSessionsNewestFirst(_ lhs: DebugSession, _ rhs: DebugSession) -> Bool {
+        if lhs.updatedAt != rhs.updatedAt {
+            return lhs.updatedAt > rhs.updatedAt
+        }
+        if lhs.createdAt != rhs.createdAt {
+            return lhs.createdAt > rhs.createdAt
+        }
+        return lhs.id.uuidString < rhs.id.uuidString
+    }
+
+    private static func taskMatchesResubmittedIDs(_ task: FailedTaskSpec, session: DebugSession) -> Bool {
+        if session.resubmittedJobIDs.contains(task.jobID) {
+            return true
+        }
+        if let masterID = task.arrayMasterID, session.resubmittedJobIDs.contains(masterID) {
+            return true
+        }
+        return false
+    }
+
+    private static func jobMatchesAnyResubmittedID(_ jobID: String, resubmittedIDs: Set<String>) -> Bool {
+        resubmittedIDs.contains { jobMatchesSingleResubmittedID(jobID, resubmittedID: $0) }
+    }
+
+    private static func jobMatchesSingleResubmittedID(_ jobID: String, resubmittedID: String) -> Bool {
+        jobID == resubmittedID || jobID.hasPrefix(resubmittedID + "_")
+    }
+
+    private static func isSandboxErrorMessage(_ message: String) -> Bool {
+        let lowered = message.lowercased()
+        return lowered.contains("sandbox")
+            || lowered.contains("landlock")
+            || lowered.contains("userns")
+            || lowered.contains("bwrap")
+            || lowered.contains("bubblewrap")
+    }
+
+    private static func describeMailerError(_ error: MailerError) -> String {
+        switch error {
+        case .binaryNotFound:
+            return "himalaya CLI not found"
+        case .invalidRecipient:
+            return "Invalid notification email address"
+        case .commandFailed(let message):
+            return message
+        }
+    }
+
+    private static func fallbackOutcomeLabel(for phase: DebugSessionPhase) -> String {
+        switch phase {
+        case .watchingResubmitted, .completed:
+            return "fixed"
+        case .awaitingBatchApproval(_, _, _, let summary):
+            return summary.verdict
+        case .needsHumanAttention:
+            return "needs human attention"
+        case .skipped:
+            return "skipped"
+        case .agentUnavailable:
+            return "unavailable"
+        case .awaitingUserChoice, .waitingForClusterLogin, .preflightChecking, .debugging:
+            return "update"
+        }
+    }
+
+    private static func parsePollMetadata(_ output: String) -> [UUID: PollStatusMetadata] {
+        var metadataByID: [UUID: PollStatusMetadata] = [:]
+        var activeID: UUID?
+        var statusB64 = ""
+
+        func flush() {
+            guard let id = activeID else { return }
+            let cleaned = statusB64.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleaned.isEmpty,
+               let data = Data(base64Encoded: cleaned, options: .ignoreUnknownCharacters),
+               let meta = try? JSONDecoder().decode(PollStatusMetadata.self, from: data)
+            {
+                metadataByID[id] = meta
+            }
+            activeID = nil
+            statusB64 = ""
+        }
+
+        for rawLine in output.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
+            let line = rawLine.last == "\r" ? String(rawLine.dropLast()) : String(rawLine)
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty { continue }
+
+            if trimmed == "@@POLL_END" {
+                activeID = nil
+                statusB64 = ""
+                break
+            }
+            if trimmed.hasPrefix("@@POLL_ITEM ") {
+                activeID = UUID(uuidString: String(trimmed.dropFirst("@@POLL_ITEM ".count)).trimmingCharacters(in: .whitespaces))
+                statusB64 = ""
+                continue
+            }
+            if trimmed == "@@POLL_ITEM_END" {
+                flush()
+                continue
+            }
+            if activeID != nil, trimmed.hasPrefix("STATUS_B64=") {
+                statusB64 = String(trimmed.dropFirst("STATUS_B64=".count))
+            }
+        }
+
+        return metadataByID
+    }
+}
+
+private struct PollStatusMetadata: Decodable, Sendable {
+    let scriptModified: Bool?
+    let agentSessionID: String?
+    let completedAt: String?
+}
