@@ -393,9 +393,25 @@ final class AppEnvironment: ObservableObject {
     }
 
     func cancelAutoDebug(_ sessionID: UUID) {
-        runBusyAutoDebugAction(sessionID) { [weak self] in
-            guard let self else { return }
-            await self.autoDebug.cancelRun(sessionID, clusters: self.model.clusters)
+        guard let session = autoDebug.sessions.first(where: { $0.id == sessionID }) else { return }
+        switch session.phase {
+        case .awaitingUserChoice, .waitingForClusterLogin, .preflightChecking, .agentUnavailable:
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.autoDebug.cancelRun(sessionID, clusters: self.model.clusters)
+                self.countdownNow = Date()
+                self.updateAutoDebugLoop()
+                self.notifyStateChanged()
+            }
+
+        case .debugging:
+            runBusyAutoDebugAction(sessionID) { [weak self] in
+                guard let self else { return }
+                await self.autoDebug.cancelRun(sessionID, clusters: self.model.clusters)
+            }
+
+        case .awaitingBatchApproval, .watchingResubmitted, .completed, .skipped, .needsHumanAttention:
+            return
         }
     }
 
