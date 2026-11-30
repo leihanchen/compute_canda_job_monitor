@@ -522,9 +522,3 @@ private struct AutoDebugOverviewBanner: View {
         }
     }
 }
-
-private extension JobRef where J: Identifiable, J.ID == String {
-    var uniqueKey: String {
-        "\(cluster.id.uuidString)-\(job.id)"
-    }
-}

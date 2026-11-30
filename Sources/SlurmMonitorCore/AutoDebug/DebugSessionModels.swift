@@ -237,6 +237,9 @@ public struct DebugSession: Codable, Identifiable, Hashable, Sendable {
     public var phase: DebugSessionPhase
     public var attachedTasks: [FailedTaskSpec]
     public var agentSessionID: String?
+    public var agentSessionIDsByAgent: [CodingAgentKind: String]
+    public var launchedTaskIDs: [String]
+    public var resubmittedSourceJobIDs: [String]
     public var resubmittedJobIDs: [String]
     public var fixCompletedAt: Date?
     public var scriptModified: Bool
@@ -261,6 +264,9 @@ public struct DebugSession: Codable, Identifiable, Hashable, Sendable {
         phase: DebugSessionPhase,
         attachedTasks: [FailedTaskSpec] = [],
         agentSessionID: String? = nil,
+        agentSessionIDsByAgent: [CodingAgentKind: String] = [:],
+        launchedTaskIDs: [String] = [],
+        resubmittedSourceJobIDs: [String] = [],
         resubmittedJobIDs: [String] = [],
         fixCompletedAt: Date? = nil,
         scriptModified: Bool = false,
@@ -284,6 +290,16 @@ public struct DebugSession: Codable, Identifiable, Hashable, Sendable {
         self.phase = phase
         self.attachedTasks = attachedTasks
         self.agentSessionID = agentSessionID
+        var seededIDsByAgent = agentSessionIDsByAgent
+        if seededIDsByAgent.isEmpty,
+           let legacy = agentSessionID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !legacy.isEmpty,
+           let lastAgent = rounds.last?.agent {
+            seededIDsByAgent[lastAgent] = legacy
+        }
+        self.agentSessionIDsByAgent = seededIDsByAgent
+        self.launchedTaskIDs = launchedTaskIDs
+        self.resubmittedSourceJobIDs = resubmittedSourceJobIDs
         self.resubmittedJobIDs = resubmittedJobIDs
         self.fixCompletedAt = fixCompletedAt
         self.scriptModified = scriptModified
@@ -295,6 +311,92 @@ public struct DebugSession: Codable, Identifiable, Hashable, Sendable {
         self.createdAt = createdAt
         self.updatedAt = updatedAt
         self.isArchived = isArchived
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case key
+        case clusterName
+        case clusterUsername
+        case workDir
+        case editRoot
+        case currentRound
+        case maxRounds
+        case phase
+        case attachedTasks
+        case agentSessionID
+        case agentSessionIDsByAgent
+        case launchedTaskIDs
+        case resubmittedSourceJobIDs
+        case resubmittedJobIDs
+        case fixCompletedAt
+        case scriptModified
+        case rounds
+        case emailState
+        case suppressedBeforeSubmitTime
+        case suppressedArrayMasterIDs
+        case suppressedCount
+        case createdAt
+        case updatedAt
+        case isArchived
+    }
+
+    /// Decodes `DebugSession` while keeping backward compatibility with older persisted snapshots.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        key = try c.decode(SessionKey.self, forKey: .key)
+        clusterName = try c.decode(String.self, forKey: .clusterName)
+        clusterUsername = try c.decode(String.self, forKey: .clusterUsername)
+        workDir = try c.decodeIfPresent(String.self, forKey: .workDir) ?? ""
+        editRoot = try c.decodeIfPresent(String.self, forKey: .editRoot) ?? ""
+        currentRound = try c.decodeIfPresent(Int.self, forKey: .currentRound) ?? 1
+        maxRounds = try c.decodeIfPresent(Int.self, forKey: .maxRounds) ?? 2
+        phase = try c.decode(DebugSessionPhase.self, forKey: .phase)
+        attachedTasks = try c.decodeIfPresent([FailedTaskSpec].self, forKey: .attachedTasks) ?? []
+        agentSessionID = try c.decodeIfPresent(String.self, forKey: .agentSessionID)
+        var decodedIDsByAgent = try c.decodeIfPresent([CodingAgentKind: String].self, forKey: .agentSessionIDsByAgent) ?? [:]
+        launchedTaskIDs = try c.decodeIfPresent([String].self, forKey: .launchedTaskIDs) ?? []
+        resubmittedSourceJobIDs = try c.decodeIfPresent([String].self, forKey: .resubmittedSourceJobIDs) ?? []
+        resubmittedJobIDs = try c.decodeIfPresent([String].self, forKey: .resubmittedJobIDs) ?? []
+        fixCompletedAt = try c.decodeIfPresent(Date.self, forKey: .fixCompletedAt)
+        scriptModified = try c.decodeIfPresent(Bool.self, forKey: .scriptModified) ?? false
+        rounds = try c.decodeIfPresent([DebugRoundSummary].self, forKey: .rounds) ?? []
+        emailState = try c.decodeIfPresent(EmailDeliveryState.self, forKey: .emailState) ?? .pending
+        suppressedBeforeSubmitTime = try c.decodeIfPresent(Date.self, forKey: .suppressedBeforeSubmitTime)
+        suppressedArrayMasterIDs = try c.decodeIfPresent([String].self, forKey: .suppressedArrayMasterIDs) ?? []
+        suppressedCount = try c.decodeIfPresent(Int.self, forKey: .suppressedCount) ?? 0
+        createdAt = try c.decode(Date.self, forKey: .createdAt)
+        updatedAt = try c.decode(Date.self, forKey: .updatedAt)
+        isArchived = try c.decodeIfPresent(Bool.self, forKey: .isArchived) ?? false
+
+        if decodedIDsByAgent.isEmpty,
+           let legacy = agentSessionID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !legacy.isEmpty,
+           let lastAgent = rounds.last?.agent {
+            decodedIDsByAgent[lastAgent] = legacy
+        }
+        agentSessionIDsByAgent = decodedIDsByAgent
+    }
+
+    /// Returns the stored conversation/thread ID scoped to `agent`, falling back to legacy `agentSessionID` when safe.
+    public func agentSessionID(for agent: CodingAgentKind) -> String? {
+        if let specific = agentSessionIDsByAgent[agent]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !specific.isEmpty {
+            return specific
+        }
+        if agentSessionIDsByAgent.isEmpty,
+           let legacy = agentSessionID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !legacy.isEmpty {
+            if let lastAgent = rounds.last?.agent {
+                return lastAgent == agent ? legacy : nil
+            }
+            if agent == .codex && legacy.hasPrefix("smon-") {
+                return nil
+            }
+            return legacy
+        }
+        return nil
     }
 }
 
@@ -324,6 +426,50 @@ public final class DebugSessionStore: Sendable {
         self.fileURL = fileURL
     }
 
+    /// Merges `additionalIDs` into `existing` while preserving all `activeSnapshotIDs` and capping only historical IDs.
+    public static func mergeAndCapSeenIDs(
+        existing: [String],
+        activeSnapshotIDs: Set<String>,
+        additionalIDs: [String],
+        maxHistoricalNonSnapshot: Int = maxSeenIDsPerCluster
+    ) -> [String] {
+        var merged: [String] = []
+        merged.reserveCapacity(existing.count + additionalIDs.count)
+        var seen = Set<String>()
+        seen.reserveCapacity(existing.count + additionalIDs.count)
+
+        for id in existing where !id.isEmpty && !seen.contains(id) {
+            seen.insert(id)
+            merged.append(id)
+        }
+        for id in additionalIDs where !id.isEmpty && !seen.contains(id) {
+            seen.insert(id)
+            merged.append(id)
+        }
+
+        let limit = max(0, maxHistoricalNonSnapshot)
+        let nonSnapshotCount = merged.reduce(0) { count, id in
+            activeSnapshotIDs.contains(id) ? count : count + 1
+        }
+        guard nonSnapshotCount > limit else {
+            return merged
+        }
+
+        var toDrop = nonSnapshotCount - limit
+        var result: [String] = []
+        result.reserveCapacity(merged.count - toDrop)
+        for id in merged {
+            if activeSnapshotIDs.contains(id) {
+                result.append(id)
+            } else if toDrop > 0 {
+                toDrop -= 1
+            } else {
+                result.append(id)
+            }
+        }
+        return result
+    }
+
     /// Loads persisted debug state from disk, returning empty state when absent.
     public func load() throws -> PersistedDebugState {
         guard FileManager.default.fileExists(atPath: fileURL.path) else {
@@ -333,9 +479,13 @@ public final class DebugSessionStore: Sendable {
         return try JSONDecoder().decode(PersistedDebugState.self, from: data)
     }
 
-    /// Prunes stale terminal/archived sessions and caps per-cluster seen IDs before atomically saving.
-    public func save(_ state: PersistedDebugState, now: Date = Date()) throws {
-        let pruned = Self.prunedState(state, now: now)
+    /// Prunes stale terminal/archived sessions and caps non-active seen IDs before atomically saving.
+    public func save(
+        _ state: PersistedDebugState,
+        now: Date = Date(),
+        protectedEndedIDs: [UUID: Set<String>] = [:]
+    ) throws {
+        let pruned = Self.prunedState(state, now: now, protectedEndedIDs: protectedEndedIDs)
         let parentDirectory = fileURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(
             at: parentDirectory,
@@ -347,10 +497,21 @@ public final class DebugSessionStore: Sendable {
         try data.write(to: fileURL, options: .atomic)
     }
 
-    private static func prunedState(_ state: PersistedDebugState, now: Date) -> PersistedDebugState {
-        let cappedSeen = state.seenEndedJobIDs.mapValues { ids in
-            ids.count > maxSeenIDsPerCluster ? Array(ids.suffix(maxSeenIDsPerCluster)) : ids
-        }
+    private static func prunedState(
+        _ state: PersistedDebugState,
+        now: Date,
+        protectedEndedIDs: [UUID: Set<String>] = [:]
+    ) -> PersistedDebugState {
+        let cappedSeen = Dictionary(uniqueKeysWithValues: state.seenEndedJobIDs.map { clusterID, ids in
+            let protected = protectedEndedIDs[clusterID] ?? []
+            let merged = mergeAndCapSeenIDs(
+                existing: ids,
+                activeSnapshotIDs: protected,
+                additionalIDs: [],
+                maxHistoricalNonSnapshot: maxSeenIDsPerCluster
+            )
+            return (clusterID, merged)
+        })
 
         let cutoff = now.addingTimeInterval(-terminalRetentionDays)
         var keptUnprunableIDs = Set<UUID>()

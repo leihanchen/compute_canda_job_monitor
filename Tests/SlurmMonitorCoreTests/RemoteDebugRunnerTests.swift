@@ -732,3 +732,267 @@ import Testing
     #expect(parsed2[id1] == .running(progress: nil))
     #expect(parsed2[id3] == nil)
 }
+
+@Test func pollScriptTreatsForeignLoginNodeAsRunningWithinGraceAndFailsPastGrace() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let roundDir = root.appendingPathComponent("foreign-round")
+    try FileManager.default.createDirectory(at: roundDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let sessionID = UUID()
+    let statusFile = roundDir.appendingPathComponent("status.json")
+    let pidFile = roundDir.appendingPathComponent("runner.pid")
+    let hostFile = roundDir.appendingPathComponent("runner.host")
+    let heartbeatFile = roundDir.appendingPathComponent("heartbeat")
+
+    try #"{"state":"running","round":1,"agent":"codex"}"#.write(to: statusFile, atomically: true, encoding: .utf8)
+    try "999999\n".write(to: pidFile, atomically: true, encoding: .utf8)
+    try "other-login-node\n".write(to: hostFile, atomically: true, encoding: .utf8)
+    try "".write(to: heartbeatFile, atomically: true, encoding: .utf8)
+
+    let pollScript = RemoteDebugRunner.pollScript(roundDirsBySessionID: [sessionID: roundDir.path])
+    let freshResult = await ProcessCommandRunner().run("/bin/bash", ["-c", pollScript], stdin: nil, timeout: 5)
+    #expect(freshResult.exitCode == 0)
+    #expect(freshResult.stderr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+    let freshParsed = RemoteDebugRunner.parsePollOutput(freshResult.stdout)
+    #expect(freshParsed[sessionID] == .running(progress: nil))
+
+    // Backdate mtimes past 900s + 180s = 1,080s grace -> must synthesize unexpected exit failure.
+    let staleDate = Date().addingTimeInterval(-1_200)
+    for file in [statusFile, pidFile, heartbeatFile] {
+        try FileManager.default.setAttributes([.modificationDate: staleDate], ofItemAtPath: file.path)
+    }
+    let staleResult = await ProcessCommandRunner().run("/bin/bash", ["-c", pollScript], stdin: nil, timeout: 5)
+    #expect(staleResult.exitCode == 0)
+    let staleParsed = RemoteDebugRunner.parsePollOutput(staleResult.stdout)
+    #expect(staleParsed[sessionID] == .failed(error: "Detached runner process exited unexpectedly"))
+}
+
+@Test func acquireLocksPreservesActiveForeignHostLockAndEvictsStaleForeignLock() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let home = root.appendingPathComponent("home")
+    let bin = root.appendingPathComponent("bin")
+    let work = root.appendingPathComponent("work")
+    try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let scriptFile = work.appendingPathComponent("run.sh")
+    try "#!/bin/bash\necho ok\n".write(to: scriptFile, atomically: true, encoding: .utf8)
+    let invokedMarker = root.appendingPathComponent("codex-invoked")
+
+    let mockCodex = bin.appendingPathComponent("codex")
+    let codexBody = """
+    #!/bin/bash
+    touch "\(invokedMarker.path)"
+    OUT=""
+    while [ $# -gt 0 ]; do
+      if [ "$1" = "-o" ]; then OUT="$2"; shift 2; else shift; fi
+    done
+    echo '{"type":"thread.started","thread_id":"t-lock"}'
+    cat > "$OUT" <<'JSON'
+    {"verdict":"fixed","rootCause":"fixed","summary":"ok","filesModified":[],"verificationNotes":"ok"}
+    JSON
+    """
+    try codexBody.write(to: mockCodex, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockCodex.path)
+
+    let session = DebugSession(
+        key: SessionKey(clusterID: UUID(), canonicalScriptPath: scriptFile.path),
+        clusterName: "rorqual",
+        clusterUsername: "tester",
+        workDir: work.path,
+        editRoot: work.path,
+        phase: .preflightChecking(agent: .codex)
+    )
+    let plan = ResubmitPlan(commands: [], totalTaskCount: 1, requiresManualApproval: false)
+    let launchScript = RemoteDebugRunner.launchRoundScript(
+        session: session,
+        agent: .codex,
+        round: 1,
+        plan: plan,
+        allowUnsandboxedCodex: false,
+        previousSummary: nil
+    )
+
+    let lockLine = try #require(launchScript.split(separator: "\n").first(where: { $0.contains("LOCK_NAMES=(") }))
+    let start = try #require(lockLine.range(of: "workdir-locks/"))
+    let end = try #require(lockLine.range(of: ".lock"))
+    let lockSubpath = String(lockLine[start.lowerBound..<end.upperBound])
+    let lockDir = home.appendingPathComponent(".slurm-monitor-agent/\(lockSubpath)")
+    try FileManager.default.createDirectory(at: lockDir, withIntermediateDirectories: true)
+    try "999999\n".write(to: lockDir.appendingPathComponent("pid"), atomically: true, encoding: .utf8)
+    try "other-login-node\n".write(to: lockDir.appendingPathComponent("host"), atomically: true, encoding: .utf8)
+    try "".write(to: lockDir.appendingPathComponent("heartbeat"), atomically: true, encoding: .utf8)
+
+    let wrapper = "export HOME=\(ShellQuoting.singleQuote(home.path)); export PATH=\(ShellQuoting.singleQuote(bin.path)):\"$PATH\";\n\(launchScript)"
+    let launchRes = await ProcessCommandRunner().run("/bin/bash", ["-c", wrapper], stdin: nil, timeout: 10)
+    #expect(launchRes.exitCode == 0)
+    let (_, roundDir) = try RemoteDebugRunner.parseLaunchOutput(launchRes.stdout)
+
+    // Foreign lock with fresh heartbeat must NOT be evicted even though PID 999999 is absent locally.
+    try await Task.sleep(for: .milliseconds(450))
+    #expect(FileManager.default.fileExists(atPath: lockDir.path))
+    #expect(!FileManager.default.fileExists(atPath: invokedMarker.path))
+
+    // Once foreign lock releases, runner acquires lock and finishes round 1.
+    try FileManager.default.removeItem(at: lockDir)
+
+    var finalStatus: RemotePollStatus = .missing
+    for _ in 0..<50 {
+        let pollOut = await ProcessCommandRunner().run("/bin/bash", ["-c", RemoteDebugRunner.pollScript(roundDirsBySessionID: [session.id: roundDir])], stdin: nil, timeout: 5)
+        if let parsed = RemoteDebugRunner.parsePollOutput(pollOut.stdout)[session.id], case .fixed = parsed {
+            finalStatus = parsed
+            break
+        }
+        try await Task.sleep(for: .milliseconds(100))
+    }
+    guard case .fixed = finalStatus else {
+        Issue.record("Expected .fixed after releasing foreign lock, got \(finalStatus)")
+        return
+    }
+    #expect(FileManager.default.fileExists(atPath: invokedMarker.path))
+    #expect(FileManager.default.fileExists(atPath: "\(roundDir)/runner.host"))
+
+    // Now test a stale foreign lock (> 1,080s) IS evicted immediately on Round 2.
+    try FileManager.default.createDirectory(at: lockDir, withIntermediateDirectories: true)
+    let pidFile = lockDir.appendingPathComponent("pid")
+    let hostFile = lockDir.appendingPathComponent("host")
+    let hbFile = lockDir.appendingPathComponent("heartbeat")
+    try "999999\n".write(to: pidFile, atomically: true, encoding: .utf8)
+    try "other-login-node\n".write(to: hostFile, atomically: true, encoding: .utf8)
+    try "".write(to: hbFile, atomically: true, encoding: .utf8)
+    let staleDate = Date().addingTimeInterval(-1_200)
+    for item in [pidFile, hostFile, hbFile, lockDir] {
+        try FileManager.default.setAttributes([.modificationDate: staleDate], ofItemAtPath: item.path)
+    }
+
+    let round2Launch = RemoteDebugRunner.launchRoundScript(
+        session: session,
+        agent: .codex,
+        round: 2,
+        plan: plan,
+        allowUnsandboxedCodex: false,
+        previousSummary: nil
+    )
+    let r2Res = await ProcessCommandRunner().run("/bin/bash", ["-c", "export HOME=\(ShellQuoting.singleQuote(home.path)); export PATH=\(ShellQuoting.singleQuote(bin.path)):\"$PATH\";\n\(round2Launch)"], stdin: nil, timeout: 10)
+    #expect(r2Res.exitCode == 0)
+    let (_, r2Dir) = try RemoteDebugRunner.parseLaunchOutput(r2Res.stdout)
+    var r2Status: RemotePollStatus = .missing
+    for _ in 0..<50 {
+        let pollOut = await ProcessCommandRunner().run("/bin/bash", ["-c", RemoteDebugRunner.pollScript(roundDirsBySessionID: [session.id: r2Dir])], stdin: nil, timeout: 5)
+        if let parsed = RemoteDebugRunner.parsePollOutput(pollOut.stdout)[session.id], case .fixed = parsed {
+            r2Status = parsed
+            break
+        }
+        try await Task.sleep(for: .milliseconds(100))
+    }
+    guard case .fixed = r2Status else {
+        Issue.record("Expected stale foreign lock eviction and .fixed, got \(r2Status)")
+        return
+    }
+}
+
+@Test func crossAgentGrokThenCodexDoesNotPassGrokIDToCodexResumeAndRollbackPreservesAttemptedPatch() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let home = root.appendingPathComponent("home")
+    let bin = root.appendingPathComponent("bin")
+    let work = root.appendingPathComponent("work")
+    try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let scriptFile = work.appendingPathComponent("run.sh")
+    try "#!/bin/bash\necho original\n".write(to: scriptFile, atomically: true, encoding: .utf8)
+
+    let codexArgsLog = root.appendingPathComponent("codex-args.txt")
+    let mockGrok = bin.appendingPathComponent("grok")
+    let grokBody = """
+    #!/bin/bash
+    echo '{"sessionId":"smon-grok-r1","verdict":"fixed","rootCause":"r1","summary":"ok","filesModified":["run.sh"],"verificationNotes":"ok"}'
+    """
+    try grokBody.write(to: mockGrok, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockGrok.path)
+
+    let mockCodex = bin.appendingPathComponent("codex")
+    let codexBody = """
+    #!/bin/bash
+    printf '%s\n' "$*" >> "\(codexArgsLog.path)"
+    echo "mutated by codex" > "\(scriptFile.path)"
+    OUT=""
+    while [ $# -gt 0 ]; do
+      if [ "$1" = "-o" ]; then OUT="$2"; shift 2; else shift; fi
+    done
+    echo '{"type":"thread.started","thread_id":"thread-codex-r2"}'
+    cat > "$OUT" <<'JSON'
+    {"verdict":"unfixable","rootCause":"cannot fix","summary":"rolled back","filesModified":["run.sh"],"verificationNotes":"checked"}
+    JSON
+    """
+    try codexBody.write(to: mockCodex, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockCodex.path)
+
+    let session = DebugSession(
+        key: SessionKey(clusterID: UUID(), canonicalScriptPath: scriptFile.path),
+        clusterName: "rorqual",
+        clusterUsername: "tester",
+        workDir: work.path,
+        editRoot: work.path,
+        phase: .preflightChecking(agent: .grokBuild)
+    )
+    let plan = ResubmitPlan(commands: [], totalTaskCount: 1, requiresManualApproval: false)
+    let envPrefix = "export HOME=\(ShellQuoting.singleQuote(home.path)); export PATH=\(ShellQuoting.singleQuote(bin.path)):\"$PATH\";\n"
+
+    // 1. Round 1 runs Grok -> stores agentSessionIds["grokBuild"] = "smon-grok-r1" in session.json.
+    let r1Launch = RemoteDebugRunner.launchRoundScript(session: session, agent: .grokBuild, round: 1, plan: plan, allowUnsandboxedCodex: false, previousSummary: nil)
+    let r1Res = await ProcessCommandRunner().run("/bin/bash", ["-c", envPrefix + r1Launch], stdin: nil, timeout: 10)
+    #expect(r1Res.exitCode == 0)
+    let (_, r1Dir) = try RemoteDebugRunner.parseLaunchOutput(r1Res.stdout)
+    var r1Done = false
+    for _ in 0..<50 {
+        let p = await ProcessCommandRunner().run("/bin/bash", ["-c", RemoteDebugRunner.pollScript(roundDirsBySessionID: [session.id: r1Dir])], stdin: nil, timeout: 5)
+        if let st = RemoteDebugRunner.parsePollOutput(p.stdout)[session.id], case .fixed = st {
+            r1Done = true
+            break
+        }
+        try await Task.sleep(for: .milliseconds(100))
+    }
+    #expect(r1Done)
+
+    // 2. Round 2 launches Codex with Grok's legacy session ID cleared via agentSessionIDsByAgent -> must NOT resume smon-grok-r1.
+    var r2Session = session
+    r2Session.currentRound = 2
+    r2Session.agentSessionID = "smon-grok-r1"
+    r2Session.agentSessionIDsByAgent = [.grokBuild: "smon-grok-r1"]
+    let r2Launch = RemoteDebugRunner.launchRoundScript(session: r2Session, agent: .codex, round: 2, plan: plan, allowUnsandboxedCodex: false, previousSummary: nil)
+    let r2Res = await ProcessCommandRunner().run("/bin/bash", ["-c", envPrefix + r2Launch], stdin: nil, timeout: 10)
+    #expect(r2Res.exitCode == 0)
+    let (_, r2Dir) = try RemoteDebugRunner.parseLaunchOutput(r2Res.stdout)
+
+    var r2Done = false
+    for _ in 0..<50 {
+        let p = await ProcessCommandRunner().run("/bin/bash", ["-c", RemoteDebugRunner.pollScript(roundDirsBySessionID: [session.id: r2Dir])], stdin: nil, timeout: 5)
+        if let st = RemoteDebugRunner.parsePollOutput(p.stdout)[session.id], case .unfixable = st {
+            r2Done = true
+            break
+        }
+        try await Task.sleep(for: .milliseconds(100))
+    }
+    #expect(r2Done)
+
+    let codexArgs = try String(contentsOf: codexArgsLog, encoding: .utf8)
+    #expect(!codexArgs.contains("resume"))
+    #expect(!codexArgs.contains("smon-grok-r1"))
+
+    // 3. Verify rollback wrote non-empty attempted.patch and a subsequent rollback call preserves it.
+    let attemptedPatchPath = "\(r2Dir)/attempted.patch"
+    let firstPatch = try String(contentsOfFile: attemptedPatchPath, encoding: .utf8)
+    #expect(firstPatch.contains("mutated by codex"))
+
+    let secondRollback = "python3 \(ShellQuoting.singleQuote("\(r2Dir)/helper.py")) rollback \(ShellQuoting.singleQuote(r2Dir)) \(ShellQuoting.singleQuote(scriptFile.path))"
+    let rbRes = await ProcessCommandRunner().run("/bin/bash", ["-c", secondRollback], stdin: nil, timeout: 5)
+    #expect(rbRes.exitCode == 0)
+    let preservedPatch = try String(contentsOfFile: attemptedPatchPath, encoding: .utf8)
+    #expect(preservedPatch == firstPatch)
+}

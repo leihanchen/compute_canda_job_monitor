@@ -234,3 +234,96 @@ import Testing
     #expect(loaded.sessions.contains(where: { $0.key.canonicalScriptPath == "/project/s_0.sh" }))
     #expect(!loaded.sessions.contains(where: { $0.key.canonicalScriptPath == "/project/s_34.sh" }))
 }
+
+@Test func debugSessionDecodesLegacyJSONAndMigratesAgentSessionID() throws {
+    let clusterID = UUID()
+    let sessionID = UUID()
+    let legacyJSON = """
+    {
+      "id": "\(sessionID.uuidString)",
+      "key": {
+        "clusterID": "\(clusterID.uuidString)",
+        "canonicalScriptPath": "/project/train.slurm"
+      },
+      "clusterName": "rorqual",
+      "clusterUsername": "tester",
+      "workDir": "/scratch",
+      "editRoot": "/project",
+      "currentRound": 2,
+      "maxRounds": 2,
+      "phase": { "awaitingUserChoice": { "isManual": true } },
+      "attachedTasks": [],
+      "agentSessionID": "smon-grok-legacy",
+      "resubmittedJobIDs": [],
+      "scriptModified": false,
+      "rounds": [
+        {
+          "round": 1,
+          "agent": "grokBuild",
+          "verdict": "fixed",
+          "rootCause": "bug",
+          "summary": "patched",
+          "filesModified": ["train.py"],
+          "verificationNotes": "ok",
+          "completedAt": 0
+        }
+      ],
+      "emailState": { "pending": {} },
+      "suppressedArrayMasterIDs": [],
+      "suppressedCount": 0,
+      "createdAt": 0,
+      "updatedAt": 0,
+      "isArchived": false
+    }
+    """
+
+    let decoded = try JSONDecoder().decode(DebugSession.self, from: Data(legacyJSON.utf8))
+    #expect(decoded.launchedTaskIDs == [])
+    #expect(decoded.resubmittedSourceJobIDs == [])
+    #expect(decoded.agentSessionIDsByAgent == [.grokBuild: "smon-grok-legacy"])
+    #expect(decoded.agentSessionID(for: .grokBuild) == "smon-grok-legacy")
+    #expect(decoded.agentSessionID(for: .codex) == nil)
+
+    var updated = decoded
+    updated.agentSessionIDsByAgent[.codex] = "thread-codex-2"
+    updated.launchedTaskIDs = ["100_0"]
+    updated.resubmittedSourceJobIDs = ["100_0"]
+
+    let encoded = try JSONEncoder().encode(updated)
+    let encodedText = String(decoding: encoded, as: UTF8.self)
+    #expect(encodedText.contains(#""agentSessionIDsByAgent":{"#))
+    let roundTripped = try JSONDecoder().decode(DebugSession.self, from: encoded)
+    #expect(roundTripped.agentSessionID(for: .grokBuild) == "smon-grok-legacy")
+    #expect(roundTripped.agentSessionID(for: .codex) == "thread-codex-2")
+    #expect(roundTripped.launchedTaskIDs == ["100_0"])
+    #expect(roundTripped.resubmittedSourceJobIDs == ["100_0"])
+}
+
+@Test func debugSessionStorePreservesProtectedActiveSeenIDsOverCap() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = DebugSessionStore(fileURL: dir.appendingPathComponent("debug-sessions.json"))
+    let clusterID = UUID()
+
+    let historical = (1...1_050).map { "hist-\($0)" }
+    let active = (1...1_200).map { "active-\($0)" }
+    let merged = DebugSessionStore.mergeAndCapSeenIDs(
+        existing: historical,
+        activeSnapshotIDs: Set(active),
+        additionalIDs: active
+    )
+    #expect(merged.count == 2_200)
+    #expect(!merged.contains("hist-50"))
+    #expect(merged.contains("hist-51"))
+    #expect(merged.contains("active-1"))
+    #expect(merged.contains("active-1200"))
+
+    try store.save(
+        PersistedDebugState(seenEndedJobIDs: [clusterID: active]),
+        protectedEndedIDs: [clusterID: Set(active)]
+    )
+    let loaded = try store.load()
+    #expect(loaded.seenEndedJobIDs[clusterID]?.count == 1_200)
+    #expect(loaded.seenEndedJobIDs[clusterID]?.first == "active-1")
+    #expect(loaded.seenEndedJobIDs[clusterID]?.last == "active-1200")
+}

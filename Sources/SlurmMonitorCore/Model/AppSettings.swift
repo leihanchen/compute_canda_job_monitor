@@ -1,7 +1,7 @@
 import Foundation
 
 /// Coding agent CLI selectable for automated failed-job debugging.
-public enum CodingAgentKind: String, Codable, CaseIterable, Identifiable, Sendable {
+public enum CodingAgentKind: String, Codable, CaseIterable, Identifiable, CodingKeyRepresentable, Sendable {
     case codex
     case grokBuild
 

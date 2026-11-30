@@ -33,13 +33,12 @@ public final class AutoDebugCoordinator: ObservableObject {
     private let maxResubmitsPerRound: Int
 
     private var seenEndedJobIDs: [UUID: [String]] = [:]
+    private var activeSnapshotEndedIDs: [UUID: Set<String>] = [:]
     private var previousAutoDebugEnabled: Bool?
     private var inFlightInspectionJobIDs: [UUID: Set<String>] = [:]
     private var inFlightSessionIDs: Set<UUID> = []
     private var inFlightEmailSessionIDs: Set<UUID> = []
     private var sessionGenerations: [UUID: UInt64] = [:]
-    private var launchedTaskIDsBySession: [UUID: Set<String>] = [:]
-    private var resubmittedSourceJobIDsBySession: [UUID: Set<String>] = [:]
     private var currentRoundWatchedJobIDsBySession: [UUID: [String]] = [:]
     private var initialBatchAlreadySubmittedRoundBySession: [UUID: Int] = [:]
     private var isPollingActiveRuns = false
@@ -129,6 +128,16 @@ public final class AutoDebugCoordinator: ObservableObject {
     public func reconcile(clusters: [ClusterView], settings: AppSettings) async {
         var didMutate = false
 
+        for view in clusters where view.config.enabled {
+            if let snapshot = view.snapshot {
+                activeSnapshotEndedIDs[view.config.id] = Set(snapshot.ended.map(\.id))
+            }
+        }
+
+        if pauseAutomaticCountdownsIfDisabled(settings: settings) {
+            didMutate = true
+        }
+
         if await processExpiredCountdowns(clusters: clusters, settings: settings) {
             didMutate = true
         }
@@ -186,6 +195,9 @@ public final class AutoDebugCoordinator: ObservableObject {
     /// Evaluates expired `awaitingUserChoice` timers and launches waiting sessions when clusters become `.live`.
     public func tick(clusters: [ClusterView], settings: AppSettings) async {
         var didMutate = false
+        if pauseAutomaticCountdownsIfDisabled(settings: settings) {
+            didMutate = true
+        }
         if await processExpiredCountdowns(clusters: clusters, settings: settings) {
             didMutate = true
         }
@@ -423,8 +435,8 @@ public final class AutoDebugCoordinator: ObservableObject {
         }
 
         let launchedSet: Set<String>
-        if let trackedLaunch = launchedTaskIDsBySession[sessionID] {
-            launchedSet = trackedLaunch
+        if !sessions[currentIndex].launchedTaskIDs.isEmpty {
+            launchedSet = Set(sessions[currentIndex].launchedTaskIDs)
         } else if initialAlreadySubmitted, let fixCompletedAt = sessions[currentIndex].fixCompletedAt {
             launchedSet = Set(
                 sessions[currentIndex].attachedTasks
@@ -440,7 +452,7 @@ public final class AutoDebugCoordinator: ObservableObject {
             launchedSet = []
         }
 
-        let alreadySubmittedSources = resubmittedSourceJobIDsBySession[sessionID] ?? []
+        let alreadySubmittedSources = Set(sessions[currentIndex].resubmittedSourceJobIDs)
         let lateTasks = sessions[currentIndex].attachedTasks.filter {
             !launchedSet.contains($0.jobID) && !alreadySubmittedSources.contains($0.jobID)
         }
@@ -492,7 +504,7 @@ public final class AutoDebugCoordinator: ObservableObject {
         )
         appendResubmittedJobIDs(submittedIDs, at: currentIndex)
         appendCurrentRoundWatchedJobIDs(submittedIDs, for: sessionID)
-        recordResubmittedSourceJobIDs(sessions[currentIndex].attachedTasks.map(\.jobID), for: sessionID)
+        recordResubmittedSourceJobIDs(sessions[currentIndex].attachedTasks.map(\.jobID), at: currentIndex)
 
         var updatedSummary = summary
         if updatedSummary.remoteRoundDir == nil {
@@ -575,7 +587,12 @@ public final class AutoDebugCoordinator: ObservableObject {
         }
 
         let summary = sessions[index].rounds.last
-        let outcomeLabel = summary?.verdict ?? Self.fallbackOutcomeLabel(for: sessions[index].phase)
+        let outcomeLabel: String
+        if case .needsHumanAttention = sessions[index].phase {
+            outcomeLabel = "needs human attention"
+        } else {
+            outcomeLabel = summary?.verdict ?? Self.fallbackOutcomeLabel(for: sessions[index].phase)
+        }
         await deliverOutcomeEmail(
             for: index,
             summary: summary,
@@ -975,7 +992,7 @@ public final class AutoDebugCoordinator: ObservableObject {
                     at: currentIndex
                 )
                 appendCurrentRoundWatchedJobIDs(newJobIDs, for: sessionID)
-                recordResubmittedSourceJobIDs(preFixTasks.map(\.jobID), for: sessionID)
+                recordResubmittedSourceJobIDs(preFixTasks.map(\.jobID), at: currentIndex)
                 sessions[currentIndex].updatedAt = now()
                 didMutate = true
             } catch is ClusterError {
@@ -1147,7 +1164,22 @@ public final class AutoDebugCoordinator: ObservableObject {
 
     // MARK: - Countdown & Launch Helpers
 
+    private func pauseAutomaticCountdownsIfDisabled(settings: AppSettings) -> Bool {
+        guard !settings.autoDebugEnabled else { return false }
+        var didMutate = false
+        let currentNow = now()
+        for index in sessions.indices where !sessions[index].isArchived {
+            if case .awaitingUserChoice(let deadline, false) = sessions[index].phase, deadline != nil {
+                sessions[index].phase = .awaitingUserChoice(deadline: nil, isManual: true)
+                sessions[index].updatedAt = currentNow
+                didMutate = true
+            }
+        }
+        return didMutate
+    }
+
     private func processExpiredCountdowns(clusters: [ClusterView], settings: AppSettings) async -> Bool {
+        guard settings.autoDebugEnabled else { return false }
         let currentNow = now()
         let expiredIDs = sessions.compactMap { session -> UUID? in
             guard !session.isArchived,
@@ -1281,8 +1313,10 @@ public final class AutoDebugCoordinator: ObservableObject {
             maxTasksPerRound: maxResubmitsPerRound
         )
         let previousSummary = currentSession.currentRound > 1 ? currentSession.rounds.last : nil
+        var launchSession = currentSession
+        launchSession.agentSessionID = currentSession.agentSessionID(for: agent)
         let launchScript = RemoteDebugRunner.launchRoundScript(
-            session: currentSession,
+            session: launchSession,
             agent: agent,
             round: currentSession.currentRound,
             plan: plan,
@@ -1306,11 +1340,19 @@ public final class AutoDebugCoordinator: ObservableObject {
             return
         }
 
-        guard let postLaunchIndex = validSessionIndex(sessionID, expectedGeneration: expectedGeneration) else { return }
+        guard let postLaunchIndex = validSessionIndex(sessionID, expectedGeneration: expectedGeneration) else {
+            if let launched = try? RemoteDebugRunner.parseLaunchOutput(launchOutput) {
+                _ = try? await transport.run(
+                    RemoteDebugRunner.cancelScript(remoteRoundDir: launched.remoteRoundDir),
+                    timeout: Self.remoteCommandTimeout
+                )
+            }
+            return
+        }
 
         do {
             let (pid, remoteRoundDir) = try RemoteDebugRunner.parseLaunchOutput(launchOutput)
-            launchedTaskIDsBySession[sessionID] = Set(tasksForPlan.map(\.jobID))
+            sessions[postLaunchIndex].launchedTaskIDs = tasksForPlan.map(\.jobID)
             sessions[postLaunchIndex].phase = .debugging(
                 agent: agent,
                 round: sessions[postLaunchIndex].currentRound,
@@ -1342,6 +1384,7 @@ public final class AutoDebugCoordinator: ObservableObject {
 
         if let discoveredAgentSessionID = metadata?.agentSessionID, !discoveredAgentSessionID.isEmpty {
             sessions[initialIndex].agentSessionID = discoveredAgentSessionID
+            sessions[initialIndex].agentSessionIDsByAgent[agent] = discoveredAgentSessionID
         }
         if let modified = metadata?.scriptModified {
             sessions[initialIndex].scriptModified = sessions[initialIndex].scriptModified || modified
@@ -1369,13 +1412,15 @@ public final class AutoDebugCoordinator: ObservableObject {
             currentRoundWatchedJobIDsBySession[sessionID] = summary.resubmittedJobIDs
             initialBatchAlreadySubmittedRoundBySession[sessionID] = round
 
-            let launchedSet = launchedTaskIDsBySession[sessionID] ?? Set(sessions[initialIndex].attachedTasks.map(\.jobID))
-            recordResubmittedSourceJobIDs(Array(launchedSet), for: sessionID)
-
-            let alreadySubmittedSources = resubmittedSourceJobIDsBySession[sessionID] ?? []
+            let persistedLaunchedIDs = sessions[initialIndex].launchedTaskIDs
+            let launchedSet = persistedLaunchedIDs.isEmpty
+                ? Set(sessions[initialIndex].attachedTasks.map(\.jobID))
+                : Set(persistedLaunchedIDs)
+            let alreadySubmittedSources = Set(sessions[initialIndex].resubmittedSourceJobIDs)
             let latePreFixTasks = sessions[initialIndex].attachedTasks.filter {
                 !launchedSet.contains($0.jobID) && !alreadySubmittedSources.contains($0.jobID)
             }
+            recordResubmittedSourceJobIDs(Array(launchedSet), at: initialIndex)
 
             if !latePreFixTasks.isEmpty {
                 let latePlan = SbatchCommandBuilder.buildResubmitPlan(
@@ -1415,7 +1460,7 @@ public final class AutoDebugCoordinator: ObservableObject {
                         appendRoundResubmittedJobIDs(lateIDs, round: round, at: refreshedIndex)
                         appendCurrentRoundWatchedJobIDs(lateIDs, for: sessionID)
                         summary.resubmittedJobIDs = Self.mergingUniqueJobIDs(summary.resubmittedJobIDs, with: lateIDs)
-                        recordResubmittedSourceJobIDs(latePreFixTasks.map(\.jobID), for: sessionID)
+                        recordResubmittedSourceJobIDs(latePreFixTasks.map(\.jobID), at: refreshedIndex)
                     } catch {
                         guard let refreshedIndex = validSessionIndex(sessionID, expectedGeneration: expectedGeneration) else {
                             return false
@@ -1555,7 +1600,8 @@ public final class AutoDebugCoordinator: ObservableObject {
     // MARK: - Lineage, Suppression, Email, & State Helpers
 
     private func tasksToResubmit(for session: DebugSession) -> [FailedTaskSpec] {
-        if let alreadyResubmitted = resubmittedSourceJobIDsBySession[session.id], !alreadyResubmitted.isEmpty {
+        if !session.resubmittedSourceJobIDs.isEmpty {
+            let alreadyResubmitted = Set(session.resubmittedSourceJobIDs)
             let pending = session.attachedTasks.filter { !alreadyResubmitted.contains($0.jobID) }
             if !pending.isEmpty {
                 return pending
@@ -1704,6 +1750,9 @@ public final class AutoDebugCoordinator: ObservableObject {
             return
         }
 
+        let expectedRound = sessions[index].currentRound
+        let expectedGeneration = sessionGenerations[sessionID, default: 0]
+
         inFlightEmailSessionIDs.insert(sessionID)
         defer { inFlightEmailSessionIDs.remove(sessionID) }
 
@@ -1719,7 +1768,13 @@ public final class AutoDebugCoordinator: ObservableObject {
             body: body
         )
 
-        guard let refreshedIndex = sessions.firstIndex(where: { $0.id == sessionID }) else { return }
+        guard let refreshedIndex = sessions.firstIndex(where: { $0.id == sessionID }),
+              !sessions[refreshedIndex].isArchived,
+              sessions[refreshedIndex].currentRound == expectedRound,
+              sessionGenerations[sessionID, default: 0] == expectedGeneration
+        else {
+            return
+        }
         switch result {
         case .success:
             sessions[refreshedIndex].emailState = .sent(now())
@@ -1860,8 +1915,11 @@ public final class AutoDebugCoordinator: ObservableObject {
         }
     }
 
-    private func recordResubmittedSourceJobIDs(_ jobIDs: [String], for sessionID: UUID) {
-        resubmittedSourceJobIDsBySession[sessionID, default: []].formUnion(jobIDs)
+    private func recordResubmittedSourceJobIDs(_ jobIDs: [String], at index: Int) {
+        sessions[index].resubmittedSourceJobIDs = Self.mergingUniqueJobIDs(
+            sessions[index].resubmittedSourceJobIDs,
+            with: jobIDs
+        )
     }
 
     private func seedableEndedIDs(
@@ -1897,24 +1955,19 @@ public final class AutoDebugCoordinator: ObservableObject {
         for clusterID: UUID,
         initializeIfAbsent: Bool = true
     ) -> Bool {
-        var existing = seenEndedJobIDs[clusterID] ?? []
+        let existing = seenEndedJobIDs[clusterID] ?? []
         let hadEntry = (seenEndedJobIDs[clusterID] != nil)
         guard initializeIfAbsent || hadEntry || !newIDs.isEmpty else {
             return false
         }
-        var existingSet = Set(existing)
-        var changed = !hadEntry
-
-        for id in newIDs where !id.isEmpty && !existingSet.contains(id) {
-            existing.append(id)
-            existingSet.insert(id)
-            changed = true
-        }
-
-        if existing.count > DebugSessionStore.maxSeenIDsPerCluster {
-            existing = Array(existing.suffix(DebugSessionStore.maxSeenIDsPerCluster))
-        }
-        seenEndedJobIDs[clusterID] = existing
+        let activeIDs = activeSnapshotEndedIDs[clusterID] ?? (hadEntry ? Set(existing) : [])
+        let updated = DebugSessionStore.mergeAndCapSeenIDs(
+            existing: existing,
+            activeSnapshotIDs: activeIDs,
+            additionalIDs: newIDs
+        )
+        let changed = !hadEntry || updated != existing
+        seenEndedJobIDs[clusterID] = updated
         return changed
     }
 
@@ -1961,9 +2014,25 @@ public final class AutoDebugCoordinator: ObservableObject {
         }
     }
 
+    private func protectedEndedIDsForSave() -> [UUID: Set<String>] {
+        var result = activeSnapshotEndedIDs
+        for (clusterID, ids) in seenEndedJobIDs where result[clusterID] == nil {
+            result[clusterID] = Set(ids)
+        }
+        return result
+    }
+
     private func persistState() {
+        let protected = protectedEndedIDsForSave()
+        for (clusterID, ids) in seenEndedJobIDs {
+            seenEndedJobIDs[clusterID] = DebugSessionStore.mergeAndCapSeenIDs(
+                existing: ids,
+                activeSnapshotIDs: protected[clusterID] ?? [],
+                additionalIDs: []
+            )
+        }
         let state = PersistedDebugState(seenEndedJobIDs: seenEndedJobIDs, sessions: sessions)
-        try? store.save(state, now: now())
+        try? store.save(state, now: now(), protectedEndedIDs: protected)
     }
 
     // MARK: - Static Helpers

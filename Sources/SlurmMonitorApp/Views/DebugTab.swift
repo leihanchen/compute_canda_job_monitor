@@ -74,9 +74,9 @@ enum AutoDebugDisplay {
         let hasRecipient = !notificationEmail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         guard hasRecipient else { return false }
         switch session.phase {
-        case .awaitingBatchApproval, .watchingResubmitted, .completed, .needsHumanAttention:
+        case .watchingResubmitted, .completed, .needsHumanAttention:
             return !session.rounds.isEmpty || session.emailState != .pending
-        case .awaitingUserChoice, .waitingForClusterLogin, .preflightChecking, .agentUnavailable, .debugging, .skipped:
+        case .awaitingBatchApproval, .awaitingUserChoice, .waitingForClusterLogin, .preflightChecking, .agentUnavailable, .debugging, .skipped:
             return false
         }
     }
@@ -359,8 +359,9 @@ struct DebugTab: View {
                         .foregroundStyle(.secondary)
                 } else {
                     VStack(alignment: .leading, spacing: 6) {
-                        ForEach(Array(failures.enumerated()), id: \.offset) { index, ref in
-                            if index > 0 {
+                        let firstKey = failures.first?.uniqueKey
+                        ForEach(failures, id: \.uniqueKey) { ref in
+                            if ref.uniqueKey != firstKey {
                                 Divider().opacity(0.5)
                             }
                             recentFailureRow(ref, liveNow: liveNow)

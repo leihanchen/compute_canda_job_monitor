@@ -39,6 +39,13 @@ public struct JobRef<J: Hashable & Sendable>: Hashable, Sendable {
     }
 }
 
+public extension JobRef where J: Identifiable, J.ID == String {
+    /// Stable per-cluster job identifier suitable for SwiftUI `ForEach` diffing.
+    var uniqueKey: String {
+        "\(cluster.id.uuidString)-\(job.id)"
+    }
+}
+
 /// Aggregated cross-cluster job metrics and sorted sections for the menu bar and popover.
 public struct Dashboard: Equatable, Sendable {
     public let runningCount: Int

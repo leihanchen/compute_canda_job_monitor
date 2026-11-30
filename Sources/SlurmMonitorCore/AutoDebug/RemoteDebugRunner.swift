@@ -239,7 +239,9 @@ public enum RemoteDebugRunner {
         let prompt = buildPrompt(session: session, round: round, previousSummary: previousSummary)
         let lockNames = lockFileNames(editRoot: effectiveEditRoot, workDir: effectiveWorkDir, fallbackHash: scriptHash)
         let autoResubmitFlag = plan.requiresManualApproval ? "0" : "1"
-        let grokSessionID = "smon-\(scriptHash)-\(session.id.uuidString.prefix(8).lowercased())"
+        let explicitAgentSessionID = session.agentSessionID(for: agent)
+        let grokSessionID = (agent == .grokBuild ? explicitAgentSessionID : nil)
+            ?? "smon-\(scriptHash)-\(session.id.uuidString.prefix(8).lowercased())"
 
         let sessionRel = "\(stateRootRelative)/sessions/\(scriptHash)"
         let roundRel = "\(sessionRel)/round-\(round)"
@@ -249,7 +251,8 @@ public enum RemoteDebugRunner {
             agent: agent,
             round: round,
             workDir: effectiveWorkDir,
-            editRoot: effectiveEditRoot
+            editRoot: effectiveEditRoot,
+            explicitAgentSessionID: explicitAgentSessionID
         )
         let tasksTSV = buildTasksTSV(tasks: session.attachedTasks)
         let tasksSH = buildTasksScript(commands: plan.commands)
@@ -258,6 +261,8 @@ public enum RemoteDebugRunner {
             agent: agent,
             remoteRoundDirPlaceholder: "__ROUND_DIR__"
         )
+        let allowServerSessionFallback = session.rounds.isEmpty
+            || session.rounds.contains(where: { $0.agent == agent })
         let runnerSH = buildRunnerScript(
             agent: agent,
             round: round,
@@ -267,7 +272,8 @@ public enum RemoteDebugRunner {
             lockNames: lockNames,
             autoResubmitFlag: autoResubmitFlag,
             allowUnsandboxedCodex: allowUnsandboxedCodex,
-            explicitThreadID: session.agentSessionID,
+            explicitThreadID: explicitAgentSessionID,
+            allowServerSessionFallback: allowServerSessionFallback,
             grokSessionID: grokSessionID
         )
 
@@ -278,7 +284,7 @@ public enum RemoteDebugRunner {
             "ROUND_DIR=\"$HOME/\(roundRel)\"",
             "mkdir -p \"$STATE_ROOT/workdir-locks\" \"$SESSION_DIR\" \"$ROUND_DIR/backup\"",
             "chmod 700 \"$STATE_ROOT\" \"$STATE_ROOT/workdir-locks\" \"$SESSION_DIR\" \"$ROUND_DIR\" \"$ROUND_DIR/backup\"",
-            "rm -f \"$ROUND_DIR/status.json\" \"$ROUND_DIR/agent-result.json\" \"$ROUND_DIR/agent-raw.json\" \"$ROUND_DIR/agent-events.jsonl\" \"$ROUND_DIR/agent-stderr.log\" \"$ROUND_DIR/attempted.patch\" \"$ROUND_DIR/diff.patch\" \"$ROUND_DIR/diff.stat\" \"$ROUND_DIR/runner.log\" \"$ROUND_DIR/runner.pid\" \"$ROUND_DIR/cancel.requested\" \"$ROUND_DIR/sbatch.out\" \"$ROUND_DIR/sbatch.err\"",
+            "rm -f \"$ROUND_DIR/status.json\" \"$ROUND_DIR/agent-result.json\" \"$ROUND_DIR/agent-raw.json\" \"$ROUND_DIR/agent-events.jsonl\" \"$ROUND_DIR/agent-stderr.log\" \"$ROUND_DIR/attempted.patch\" \"$ROUND_DIR/diff.patch\" \"$ROUND_DIR/diff.stat\" \"$ROUND_DIR/runner.log\" \"$ROUND_DIR/runner.pid\" \"$ROUND_DIR/runner.host\" \"$ROUND_DIR/heartbeat\" \"$ROUND_DIR/cancel.requested\" \"$ROUND_DIR/sbatch.out\" \"$ROUND_DIR/sbatch.err\"",
             "rm -rf \"$ROUND_DIR/backup\" && mkdir -p \"$ROUND_DIR/backup\" && chmod 700 \"$ROUND_DIR/backup\""
         ]
 
@@ -289,7 +295,7 @@ public enum RemoteDebugRunner {
         lines.append(heredocWrite(content: pythonHelperScript, target: "\"$ROUND_DIR/helper.py\"", label: "HELPER"))
         lines.append(heredocWrite(content: runnerSH, target: "\"$ROUND_DIR/runner.sh\"", label: "RUNNER"))
 
-        // Preserve any prior agentSessionID in session.json if Swift didn't carry one.
+        // Preserve any prior per-agent session IDs in session.json if Swift didn't carry one.
         lines.append(heredocWrite(content: sessionJSON, target: "\"$SESSION_DIR/session.json.new\"", label: "SESSION"))
         lines.append("python3 \"$ROUND_DIR/helper.py\" merge_session \"$SESSION_DIR/session.json\" \"$SESSION_DIR/session.json.new\"")
         lines.append("rm -f \"$SESSION_DIR/session.json.new\"")
@@ -303,6 +309,8 @@ public enum RemoteDebugRunner {
         lines.append("nohup bash \"$ROUND_DIR/runner.sh\" >/dev/null 2>&1 </dev/null &")
         lines.append("LAUNCH_PID=$!")
         lines.append("printf '%s\\n' \"$LAUNCH_PID\" > \"$ROUND_DIR/runner.pid\"")
+        lines.append("printf '%s\\n' \"$(hostname -s 2>/dev/null || uname -n 2>/dev/null || true)\" > \"$ROUND_DIR/runner.host\"")
+        lines.append("touch \"$ROUND_DIR/heartbeat\" 2>/dev/null || true")
         lines.append("printf 'PID=%s\\nDIR=%s\\n' \"$LAUNCH_PID\" \"$ROUND_DIR\"")
         return lines.joined(separator: "\n")
     }
@@ -340,8 +348,12 @@ public enum RemoteDebugRunner {
             return "printf '@@POLL_END\\n'"
         }
 
-        var lines: [String] = [base64EncodeHelper]
+        var lines: [String] = [
+            base64EncodeHelper,
+            "_CUR_HOST=\"$(hostname -s 2>/dev/null || uname -n 2>/dev/null || true)\""
+        ]
         let sortedIDs = roundDirsBySessionID.keys.sorted { $0.uuidString < $1.uuidString }
+        let crossHostStaleThresholdSeconds = roundTimeoutSeconds + 180
 
         for sessionID in sortedIDs {
             guard let roundDir = roundDirsBySessionID[sessionID] else { continue }
@@ -361,9 +373,32 @@ public enum RemoteDebugRunner {
                 fi
               fi
               if [ -z "$_state_val" ] || [ "$_state_val" = "running" ]; then
-                if [ -f "$_rdir/runner.pid" ]; then
-                  _rpid="$(cat "$_rdir/runner.pid" 2>/dev/null || true)"
-                  if [ -n "$_rpid" ] && ! kill -0 "$_rpid" 2>/dev/null; then
+                _rhost="$(cat "$_rdir/runner.host" 2>/dev/null || true)"
+                if [ -z "$_rhost" ] || [ -z "$_CUR_HOST" ] || [ "$_rhost" = "$_CUR_HOST" ]; then
+                  if [ -f "$_rdir/runner.pid" ]; then
+                    _rpid="$(cat "$_rdir/runner.pid" 2>/dev/null || true)"
+                    if [ -n "$_rpid" ] && ! kill -0 "$_rpid" 2>/dev/null; then
+                      if [ -f "$_rdir/status.json" ]; then
+                        _st="$(_smon_b64 < "$_rdir/status.json")"
+                        if command -v python3 >/dev/null 2>&1; then
+                          _state_val="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("state",""))' "$_rdir/status.json" 2>/dev/null || true)"
+                        fi
+                      fi
+                      if [ -z "$_state_val" ] || [ "$_state_val" = "running" ]; then
+                        _st="$(printf '{"state":"failed","error":"Detached runner process exited unexpectedly"}' | _smon_b64)"
+                        _state_val="failed"
+                      fi
+                    elif [ -z "$_st" ]; then
+                      _st="$(printf '{"state":"running"}' | _smon_b64)"
+                      _state_val="running"
+                    fi
+                  fi
+                else
+                  _is_stale_remote="0"
+                  if command -v python3 >/dev/null 2>&1; then
+                    _is_stale_remote="$(python3 -c 'import os,sys,time; d=sys.argv[1]; lim=float(sys.argv[2]); ts=[os.path.getmtime(os.path.join(d,n)) for n in ("heartbeat","status.json","runner.pid") if os.path.exists(os.path.join(d,n))]; print("1" if ts and (time.time()-max(ts))>lim else "0")' "$_rdir" "\(crossHostStaleThresholdSeconds)" 2>/dev/null || printf '0')"
+                  fi
+                  if [ "$_is_stale_remote" = "1" ]; then
                     if [ -f "$_rdir/status.json" ]; then
                       _st="$(_smon_b64 < "$_rdir/status.json")"
                       if command -v python3 >/dev/null 2>&1; then
@@ -804,14 +839,27 @@ public enum RemoteDebugRunner {
         agent: CodingAgentKind,
         round: Int,
         workDir: String,
-        editRoot: String
+        editRoot: String,
+        explicitAgentSessionID: String?
     ) -> String {
+        var sessionIDsByAgent = Dictionary(
+            uniqueKeysWithValues: session.agentSessionIDsByAgent.compactMap { kind, id -> (String, String)? in
+                let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : (kind.rawValue, trimmed)
+            }
+        )
+        if let explicitAgentSessionID,
+           !explicitAgentSessionID.isEmpty,
+           sessionIDsByAgent[agent.rawValue] == nil {
+            sessionIDsByAgent[agent.rawValue] = explicitAgentSessionID
+        }
         let payload = SessionMetadataPayload(
             canonicalScriptPath: session.key.canonicalScriptPath,
             workDir: workDir,
             editRoot: editRoot,
             agent: agent.rawValue,
-            agentSessionID: session.agentSessionID,
+            agentSessionID: explicitAgentSessionID,
+            agentSessionIds: sessionIDsByAgent.isEmpty ? nil : sessionIDsByAgent,
             currentRound: round
         )
         return encodeCompactJSON(payload) ?? "{}"
@@ -868,6 +916,7 @@ public enum RemoteDebugRunner {
         autoResubmitFlag: String,
         allowUnsandboxedCodex: Bool,
         explicitThreadID: String?,
+        allowServerSessionFallback: Bool,
         grokSessionID: String
     ) -> String {
         let lockArrayLiteral = lockNames.map(ShellQuoting.singleQuote).joined(separator: " ")
@@ -878,6 +927,7 @@ public enum RemoteDebugRunner {
             editRoot: editRoot,
             allowUnsandboxedCodex: allowUnsandboxedCodex,
             explicitThreadID: explicitThreadID,
+            allowServerSessionFallback: allowServerSessionFallback,
             grokSessionID: grokSessionID
         )
 
@@ -896,6 +946,9 @@ public enum RemoteDebugRunner {
 
         exec >>"$ROUND_DIR/runner.log" 2>&1
         printf '%s\\n' "$$" > "$ROUND_DIR/runner.pid"
+        RUNNER_HOST="$(hostname -s 2>/dev/null || uname -n 2>/dev/null || true)"
+        printf '%s\\n' "$RUNNER_HOST" > "$ROUND_DIR/runner.host"
+        touch "$ROUND_DIR/heartbeat" 2>/dev/null || true
 
         SCRIPT_PATH=\(ShellQuoting.singleQuote(scriptPath))
         WORKDIR=\(ShellQuoting.singleQuote(workDir))
@@ -909,11 +962,28 @@ public enum RemoteDebugRunner {
         FINAL_STATE="failed"
         EXIT_REASON=""
         AGENT_CHILD_PID=""
+        HEARTBEAT_PID=""
         CLEANUP_DONE=0
         BACKUP_READY=0
         RESUBMIT_IDS_CSV=""
         SCRIPT_MODIFIED=0
         DISCOVERED_SESSION_ID=""
+
+        start_heartbeat() {
+          local main_pid="$$"
+          (
+            trap 'kill $(jobs -p) 2>/dev/null || true; exit 0' TERM INT
+            while kill -0 "$main_pid" 2>/dev/null; do
+              touch "$ROUND_DIR/heartbeat" 2>/dev/null || true
+              for _hb_lock in "${ACQUIRED_LOCKS[@]}"; do
+                [ -d "$_hb_lock" ] && touch "$_hb_lock/heartbeat" 2>/dev/null || true
+              done
+              sleep 30 &
+              wait $! 2>/dev/null || true
+            done
+          ) >/dev/null 2>&1 </dev/null &
+          HEARTBEAT_PID=$!
+        }
 
         run_agent_with_timeout() {
           if command -v timeout >/dev/null 2>&1; then
@@ -968,25 +1038,35 @@ public enum RemoteDebugRunner {
           local lock_root="$STATE_ROOT/workdir-locks"
           mkdir -p "$lock_root"
           : > "$ROUND_DIR/locks.list"
-          local lock_name lock_dir waited holder_pid
+          local lock_name lock_dir waited holder_pid holder_host
           for lock_name in "${LOCK_NAMES[@]}"; do
             lock_dir="$STATE_ROOT/$lock_name"
             waited=0
             while true; do
               if mkdir "$lock_dir" 2>/dev/null; then
                 printf '%s\\n' "$$" > "$lock_dir/pid"
+                printf '%s\\n' "$RUNNER_HOST" > "$lock_dir/host"
+                touch "$lock_dir/heartbeat" 2>/dev/null || true
                 ACQUIRED_LOCKS+=("$lock_dir")
                 printf '%s\\n' "$lock_dir" >> "$ROUND_DIR/locks.list"
                 break
               fi
-              if [ -f "$lock_dir/pid" ]; then
-                holder_pid="$(cat "$lock_dir/pid" 2>/dev/null || true)"
-                if [ -n "$holder_pid" ] && ! kill -0 "$holder_pid" 2>/dev/null; then
-                  rm -rf "$lock_dir" 2>/dev/null || true
-                  continue
+              holder_host="$(cat "$lock_dir/host" 2>/dev/null || true)"
+              if [ -z "$holder_host" ] || [ -z "$RUNNER_HOST" ] || [ "$holder_host" = "$RUNNER_HOST" ]; then
+                if [ -f "$lock_dir/pid" ]; then
+                  holder_pid="$(cat "$lock_dir/pid" 2>/dev/null || true)"
+                  if [ -n "$holder_pid" ] && ! kill -0 "$holder_pid" 2>/dev/null; then
+                    rm -rf "$lock_dir" 2>/dev/null || true
+                    continue
+                  fi
+                else
+                  if python3 "$ROUND_DIR/helper.py" is_stale_lock "$lock_dir" 2>/dev/null; then
+                    rm -rf "$lock_dir" 2>/dev/null || true
+                    continue
+                  fi
                 fi
               else
-                if python3 "$ROUND_DIR/helper.py" is_stale_lock "$lock_dir" 2>/dev/null; then
+                if python3 "$ROUND_DIR/helper.py" is_stale_remote_lock "$lock_dir" 2>/dev/null; then
                   rm -rf "$lock_dir" 2>/dev/null || true
                   continue
                 fi
@@ -994,6 +1074,9 @@ public enum RemoteDebugRunner {
               if [ "$waited" -ge 960 ]; then
                 EXIT_REASON="Timed out waiting for workdir lock $lock_name"
                 return 1
+              fi
+              if [ $((waited % 15)) -eq 0 ]; then
+                touch "$ROUND_DIR/heartbeat" 2>/dev/null || true
               fi
               sleep 1
               waited=$((waited + 1))
@@ -1009,6 +1092,13 @@ public enum RemoteDebugRunner {
           fi
           CLEANUP_DONE=1
           trap '' TERM INT
+
+          if [ -n "$HEARTBEAT_PID" ]; then
+            python3 "$ROUND_DIR/helper.py" kill_tree "$HEARTBEAT_PID" 2>/dev/null || true
+            kill -TERM "$HEARTBEAT_PID" 2>/dev/null || true
+            wait "$HEARTBEAT_PID" 2>/dev/null || true
+            HEARTBEAT_PID=""
+          fi
 
           if [ -n "$AGENT_CHILD_PID" ]; then
             python3 "$ROUND_DIR/helper.py" kill_tree "$AGENT_CHILD_PID" 2>/dev/null || true
@@ -1081,6 +1171,8 @@ public enum RemoteDebugRunner {
           FINAL_STATE="failed"
           exit 1
         fi
+
+        start_heartbeat
 
         if ! python3 "$ROUND_DIR/helper.py" backup "$BACKUP_DIR" "$SCRIPT_PATH" "$EDIT_ROOT" "$WORKDIR"; then
           FINAL_STATE="failed"
@@ -1161,6 +1253,7 @@ public enum RemoteDebugRunner {
         editRoot: String,
         allowUnsandboxedCodex: Bool,
         explicitThreadID: String?,
+        allowServerSessionFallback: Bool,
         grokSessionID: String
     ) -> String {
         switch agent {
@@ -1185,9 +1278,9 @@ public enum RemoteDebugRunner {
                 """
             }
 
-            if round > 1 {
+            if round > 1 && allowServerSessionFallback {
                 return """
-                THREAD_ID="$(python3 "$ROUND_DIR/helper.py" read_session_id "$SESSION_DIR/session.json" 2>/dev/null || true)"
+                THREAD_ID="$(python3 "$ROUND_DIR/helper.py" read_session_id "$SESSION_DIR/session.json" "codex" 2>/dev/null || true)"
                 if [ -n "$THREAD_ID" ]; then
                   cd "$WORKDIR" || true
                   run_agent_with_timeout codex exec resume "$THREAD_ID" --skip-git-repo-check -c \(sandboxModeArg) -c \(writableRootsArg) -c \(approvalArg) --json --output-schema "$SCHEMA_FILE" -o "$RESULT_FILE" - < "$PROMPT_FILE" > "$EVENTS_FILE" 2> "$STDERR_FILE" &
@@ -1302,8 +1395,24 @@ public enum RemoteDebugRunner {
     def cmd_merge_session(old_path, new_path):
         old_data = read_json(old_path, {}) or {}
         new_data = read_json(new_path, {}) or {}
-        if not new_data.get("agentSessionID") and old_data.get("agentSessionID"):
-            new_data["agentSessionID"] = old_data["agentSessionID"]
+        merged_ids = {}
+        old_ids = old_data.get("agentSessionIds")
+        if isinstance(old_ids, dict):
+            for k, v in old_ids.items():
+                if v:
+                    merged_ids[str(k)] = str(v)
+        elif old_data.get("agentSessionID") and old_data.get("agent"):
+            merged_ids[str(old_data["agent"])] = str(old_data["agentSessionID"])
+        new_ids = new_data.get("agentSessionIds")
+        if isinstance(new_ids, dict):
+            for k, v in new_ids.items():
+                if v:
+                    merged_ids[str(k)] = str(v)
+        if merged_ids:
+            new_data["agentSessionIds"] = merged_ids
+        agent = new_data.get("agent")
+        if not new_data.get("agentSessionID") and agent and merged_ids.get(agent):
+            new_data["agentSessionID"] = merged_ids[agent]
         write_atomic(old_path, json.dumps(new_data, sort_keys=True))
 
 
@@ -1319,6 +1428,20 @@ public enum RemoteDebugRunner {
             sys.exit(0 if age > 5.0 else 1)
         except Exception:
             sys.exit(1)
+
+
+    def cmd_is_stale_remote_lock(lock_dir):
+        mtimes = []
+        for path in (os.path.join(lock_dir, "heartbeat"), os.path.join(lock_dir, "pid"), lock_dir):
+            if os.path.exists(path):
+                try:
+                    mtimes.append(os.path.getmtime(path))
+                except OSError:
+                    pass
+        if not mtimes:
+            sys.exit(1)
+        age = time.time() - max(mtimes)
+        sys.exit(0 if age > 1080.0 else 1)
 
 
     def cmd_backup(backup_dir, script_path, edit_root, work_dir):
@@ -1612,8 +1735,10 @@ public enum RemoteDebugRunner {
 
 
     def cmd_rollback(round_dir, script_path):
-        _, patch_text = compute_diff_artifacts(round_dir, script_path)
-        write_atomic(os.path.join(round_dir, "attempted.patch"), patch_text)
+        attempted_path = os.path.join(round_dir, "attempted.patch")
+        if not os.path.exists(attempted_path):
+            _, patch_text = compute_diff_artifacts(round_dir, script_path)
+            write_atomic(attempted_path, patch_text)
         restore_from_backup(round_dir, script_path)
 
 
@@ -1727,6 +1852,11 @@ public enum RemoteDebugRunner {
         if discovered_id:
             verdict_obj["agentSessionID"] = discovered_id
             sess["agentSessionID"] = discovered_id
+            ids_map = sess.get("agentSessionIds")
+            if not isinstance(ids_map, dict):
+                ids_map = {}
+            ids_map[agent_kind] = discovered_id
+            sess["agentSessionIds"] = ids_map
             write_atomic(session_path, json.dumps(sess, sort_keys=True))
 
         write_atomic(result_path, json.dumps(verdict_obj, sort_keys=True))
@@ -1740,8 +1870,18 @@ public enum RemoteDebugRunner {
         print(val)
 
 
-    def cmd_read_session_id(session_path):
+    def cmd_read_session_id(session_path, agent_kind=None):
         obj = read_json(session_path, {}) or {}
+        ids_map = obj.get("agentSessionIds")
+        if agent_kind:
+            if isinstance(ids_map, dict) and ids_map.get(agent_kind):
+                print(ids_map[agent_kind])
+                return
+            if obj.get("agent") == agent_kind and obj.get("agentSessionID"):
+                print(obj["agentSessionID"])
+                return
+            print("")
+            return
         print(obj.get("agentSessionID") or "")
 
 
@@ -1980,6 +2120,7 @@ public enum RemoteDebugRunner {
             "merge_session": cmd_merge_session,
             "init_status": cmd_init_status,
             "is_stale_lock": cmd_is_stale_lock,
+            "is_stale_remote_lock": cmd_is_stale_remote_lock,
             "backup": cmd_backup,
             "write_diff": cmd_write_diff,
             "rollback": cmd_rollback,
@@ -2014,6 +2155,7 @@ private struct SessionMetadataPayload: Codable {
     let editRoot: String
     let agent: String
     let agentSessionID: String?
+    let agentSessionIds: [String: String]?
     let currentRound: Int
 }
 
