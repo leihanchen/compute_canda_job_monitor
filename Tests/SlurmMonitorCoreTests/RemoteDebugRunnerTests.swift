@@ -1,0 +1,673 @@
+import Foundation
+import Testing
+@testable import SlurmMonitorCore
+
+@Test func parsesPreflightMissingUnauthAndCodexSandboxBlocked() {
+    let missingGrok = RemoteDebugRunner.parsePreflight("@@PREFLIGHT_MISSING grok", agent: .grokBuild, clusterName: "rorqual")
+    guard case .failure(let info) = missingGrok else { Issue.record("Expected failure"); return }
+    #expect(info.remediation.contains("https://x.ai/cli/install.sh"))
+    #expect(info.remediation.contains("grok login --device-auth"))
+    #expect(info.isSandboxRestriction == false)
+
+    let unauthGrok = RemoteDebugRunner.parsePreflight("Motd banner\n@@PREFLIGHT_UNAUTH grok\nNot logged in", agent: .grokBuild, clusterName: "rorqual")
+    guard case .failure(let uGrok) = unauthGrok else { Issue.record("Expected unauth grok failure"); return }
+    #expect(uGrok.remediation.contains("grok login --device-auth"))
+    #expect(uGrok.remediation.contains("XAI_API_KEY"))
+
+    let missingCodex = RemoteDebugRunner.parsePreflight("@@PREFLIGHT_MISSING codex", agent: .codex, clusterName: "nibi")
+    guard case .failure(let mCodex) = missingCodex else { Issue.record("Expected missing codex failure"); return }
+    #expect(mCodex.remediation.contains("codex login --device-auth"))
+
+    let unauthCodex = RemoteDebugRunner.parsePreflight("@@PREFLIGHT_UNAUTH codex", agent: .codex, clusterName: "nibi")
+    guard case .failure(let uCodex) = unauthCodex else { Issue.record("Expected unauth codex failure"); return }
+    #expect(uCodex.remediation.contains("OPENAI_API_KEY"))
+
+    let sandboxErr = RemoteDebugRunner.parsePreflight("@@PREFLIGHT_SANDBOX_BLOCKED codex\nLandlock disabled", agent: .codex, clusterName: "trillium")
+    guard case .failure(let sInfo) = sandboxErr else { Issue.record("Expected sandbox failure"); return }
+    #expect(sInfo.isSandboxRestriction == true)
+    #expect(sInfo.remediation.contains("Settings"))
+
+    let ok = RemoteDebugRunner.parsePreflight("Welcome to cluster\n@@PREFLIGHT_OK codex\n", agent: .codex, clusterName: "nibi")
+    guard case .success = ok else { Issue.record("Expected preflight ok"); return }
+}
+
+@Test func generatedPreflightPromptAndRunnerUseExactContracts() throws {
+    let codexPreflightSandboxed = RemoteDebugRunner.preflightScript(agent: .codex, workDir: "/scratch/run", allowUnsandboxedCodex: false)
+    #expect(codexPreflightSandboxed.contains("command -v codex"))
+    #expect(codexPreflightSandboxed.contains("codex login status >/dev/null 2>&1"))
+    #expect(codexPreflightSandboxed.contains("codex sandbox -c 'sandbox_mode=\"workspace-write\"' -C \"$WORKDIR\" /bin/true"))
+
+    let codexPreflightUnsandboxed = RemoteDebugRunner.preflightScript(agent: .codex, workDir: "/scratch/run", allowUnsandboxedCodex: true)
+    #expect(!codexPreflightUnsandboxed.contains("codex sandbox"))
+
+    let grokPreflight = RemoteDebugRunner.preflightScript(agent: .grokBuild, workDir: "/scratch/run", allowUnsandboxedCodex: false)
+    #expect(grokPreflight.contains("command -v grok"))
+    #expect(grokPreflight.contains("[ ! -s \"$HOME/.grok/auth.json\" ]") || grokPreflight.contains("[ -s \"$HOME/.grok/auth.json\" ]"))
+    #expect(grokPreflight.contains("XAI_API_KEY"))
+    #expect(grokPreflight.contains("grok models >/dev/null 2>&1"))
+    #expect(!grokPreflight.contains("grok usage"))
+
+    let schemaData = Data(RemoteDebugRunner.verdictJSONSchema.utf8)
+    let schemaObj = try #require(JSONSerialization.jsonObject(with: schemaData) as? [String: Any])
+    let required = try #require(schemaObj["required"] as? [String])
+    #expect(Set(required) == Set(["verdict", "rootCause", "summary", "filesModified", "verificationNotes"]))
+
+    let task = FailedTaskSpec(
+        jobID: "42_1",
+        jobName: "train",
+        rawState: "FAILED",
+        exitCode: "1:0",
+        workDir: "/scratch/run",
+        canonicalScriptPath: "/proj/repo/run.sh",
+        editRoot: "/proj/repo",
+        submitLine: "sbatch --array=0-3 /proj/repo/run.sh --lr 1e-3",
+        scriptArgs: ["--lr", "1e-3"],
+        logPaths: ["/scratch/run/slurm-42_1.out"],
+        logTail: "ZeroDivisionError: division by zero",
+        arrayMasterID: "42",
+        arrayTaskIndex: "1"
+    )
+    let prevSummary = DebugRoundSummary(
+        round: 1,
+        agent: .codex,
+        verdict: "fixed",
+        rootCause: "typo in batch size",
+        summary: "fixed batch size",
+        filesModified: ["run.sh"],
+        verificationNotes: "bash -n passed"
+    )
+    let session = DebugSession(
+        key: SessionKey(clusterID: UUID(), canonicalScriptPath: "/proj/repo/run.sh"),
+        clusterName: "nibi",
+        clusterUsername: "leihan",
+        workDir: "/scratch/run",
+        editRoot: "/proj/repo",
+        currentRound: 2,
+        phase: .preflightChecking(agent: .codex),
+        attachedTasks: [task],
+        agentSessionID: "thread-abc"
+    )
+    let plan = ResubmitPlan(
+        commands: [ResubmitCommand(workDir: "/scratch/run", command: "sbatch --parsable '/proj/repo/run.sh'", sourceJobIDs: ["10"], taskCount: 1)],
+        totalTaskCount: 1,
+        requiresManualApproval: false
+    )
+
+    let prompt = RemoteDebugRunner.buildPrompt(session: session, round: 2, previousSummary: prevSummary)
+    #expect(prompt.contains("/proj/repo/run.sh"))
+    #expect(prompt.contains("/scratch/run"))
+    #expect(prompt.contains("42_1"))
+    #expect(prompt.contains("ZeroDivisionError"))
+    #expect(prompt.contains("typo in batch size"))
+    #expect(prompt.contains("python train.py"))
+    #expect(prompt.contains("torchrun"))
+    #expect(prompt.contains("srun"))
+    #expect(prompt.contains("sbatch"))
+    #expect(prompt.contains("scancel"))
+    #expect(prompt.contains("git reset --hard"))
+    #expect(prompt.contains("git clean -fd"))
+    #expect(prompt.contains("git push"))
+
+    let codexRound1 = RemoteDebugRunner.launchRoundScript(session: session, agent: .codex, round: 1, plan: plan, allowUnsandboxedCodex: false, previousSummary: nil)
+    #expect(codexRound1.contains("codex exec "))
+    #expect(codexRound1.contains("--add-dir"))
+    #expect(codexRound1.contains("-s workspace-write"))
+    #expect(codexRound1.contains("timeout -k 10 900"))
+    #expect(codexRound1.contains("workdir-locks/"))
+
+    let codexRound1Unsandboxed = RemoteDebugRunner.launchRoundScript(session: session, agent: .codex, round: 1, plan: plan, allowUnsandboxedCodex: true, previousSummary: nil)
+    #expect(codexRound1Unsandboxed.contains("-s danger-full-access"))
+
+    let codexResume = RemoteDebugRunner.launchRoundScript(session: session, agent: .codex, round: 2, plan: plan, allowUnsandboxedCodex: false, previousSummary: prevSummary)
+    #expect(codexResume.contains("codex exec resume"))
+    #expect(codexResume.contains("writable_roots"))
+    #expect(codexResume.contains("approval_policy=\"never\""))
+
+    let grokScript = RemoteDebugRunner.launchRoundScript(session: session, agent: .grokBuild, round: 1, plan: plan, allowUnsandboxedCodex: false, previousSummary: nil)
+    #expect(grokScript.contains("--output-format json"))
+    #expect(grokScript.contains("--json-schema"))
+    #expect(grokScript.contains("grok -p"))
+}
+
+@Test func localBashRunnerRollsBackEditsAndDeletesStrayFilesOnUnfixable() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let home = root.appendingPathComponent("home")
+    let bin = root.appendingPathComponent("bin")
+    let work = root.appendingPathComponent("work")
+    try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let scriptFile = work.appendingPathComponent("run.sh")
+    try "#!/bin/bash\necho original\n".write(to: scriptFile, atomically: true, encoding: .utf8)
+
+    // Existing heavy weight & slurm log must stay intact after rollback even though excluded from tar backup.
+    let weightsFile = work.appendingPathComponent("weights.pt")
+    try Data([0x01, 0x02, 0x03]).write(to: weightsFile)
+    let slurmLog = work.appendingPathComponent("slurm-101.out")
+    try "preexisting log\n".write(to: slurmLog, atomically: true, encoding: .utf8)
+
+    // Mock `codex` modifies run.sh, creates stray.tmp, emits thread.started + verdict="unfixable".
+    let mockCodex = bin.appendingPathComponent("codex")
+    let codexBody = """
+    #!/bin/bash
+    echo "mutated" > "\(scriptFile.path)"
+    echo "stray" > "\(work.appendingPathComponent("stray.tmp").path)"
+    OUT=""
+    while [ $# -gt 0 ]; do
+      if [ "$1" = "-o" ]; then OUT="$2"; shift 2; else shift; fi
+    done
+    echo '{"type":"thread.started","thread_id":"t-rollback"}'
+    cat > "$OUT" <<'JSON'
+    {"verdict":"unfixable","rootCause":"missing dataset","summary":"cannot fix","filesModified":["run.sh"],"verificationNotes":"checked"}
+    JSON
+    """
+    try codexBody.write(to: mockCodex, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockCodex.path)
+
+    let session = DebugSession(
+        key: SessionKey(clusterID: UUID(), canonicalScriptPath: scriptFile.path),
+        clusterName: "local", clusterUsername: "tester",
+        workDir: work.path, editRoot: work.path,
+        phase: .preflightChecking(agent: .codex)
+    )
+    let plan = ResubmitPlan(commands: [], totalTaskCount: 1, requiresManualApproval: false)
+    let launchScript = RemoteDebugRunner.launchRoundScript(session: session, agent: .codex, round: 1, plan: plan, allowUnsandboxedCodex: false, previousSummary: nil)
+
+    let wrapper = "export HOME=\(ShellQuoting.singleQuote(home.path)); export PATH=\(ShellQuoting.singleQuote(bin.path)):\"$PATH\";\n\(launchScript)"
+    let launchRes = await ProcessCommandRunner().run("/bin/bash", ["-c", wrapper], stdin: nil, timeout: 10)
+    #expect(launchRes.exitCode == 0)
+    let (_, roundDir) = try RemoteDebugRunner.parseLaunchOutput(launchRes.stdout)
+
+    // Poll local runner status until finished (up to 5 s).
+    var finalStatus: RemotePollStatus = .missing
+    for _ in 0..<50 {
+        let pollOut = await ProcessCommandRunner().run("/bin/bash", ["-c", RemoteDebugRunner.pollScript(roundDirsBySessionID: [session.id: roundDir])], stdin: nil, timeout: 5)
+        if let parsed = RemoteDebugRunner.parsePollOutput(pollOut.stdout)[session.id], case .unfixable = parsed {
+            finalStatus = parsed
+            break
+        }
+        try await Task.sleep(for: .milliseconds(100))
+    }
+
+    guard case .unfixable(let summary) = finalStatus else { Issue.record("Expected unfixable status, got \(finalStatus)"); return }
+    #expect(summary.rootCause == "missing dataset")
+    #expect(try String(contentsOf: scriptFile, encoding: .utf8) == "#!/bin/bash\necho original\n")
+    #expect(!FileManager.default.fileExists(atPath: work.appendingPathComponent("stray.tmp").path))
+    #expect(FileManager.default.fileExists(atPath: weightsFile.path))
+    #expect(FileManager.default.fileExists(atPath: slurmLog.path))
+    #expect(FileManager.default.fileExists(atPath: "\(roundDir)/attempted.patch"))
+    let locks = (try? FileManager.default.contentsOfDirectory(atPath: "\(home.path)/.slurm-monitor-agent/workdir-locks")) ?? []
+    #expect(locks.isEmpty)
+}
+
+@Test func localBashRunnerFixesResubmitsAndSupportsRevertFix() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let home = root.appendingPathComponent("home")
+    let bin = root.appendingPathComponent("bin")
+    let work = root.appendingPathComponent("work")
+    let repo = root.appendingPathComponent("repo")
+    try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let scriptFile = repo.appendingPathComponent("run.sh")
+    try "#!/bin/bash\npython -c '1/0'\n".write(to: scriptFile, atomically: true, encoding: .utf8)
+
+    let mockCodex = bin.appendingPathComponent("codex")
+    let codexBody = """
+    #!/bin/bash
+    printf '#!/bin/bash\\npython -c "1/1"\\n' > "\(scriptFile.path)"
+    OUT=""
+    while [ $# -gt 0 ]; do
+      if [ "$1" = "-o" ]; then OUT="$2"; shift 2; else shift; fi
+    done
+    echo '{"type":"thread.started","thread_id":"t-fixed"}'
+    cat > "$OUT" <<'JSON'
+    {"verdict":"fixed","rootCause":"division by zero","summary":"changed divisor to 1","filesModified":["run.sh"],"verificationNotes":"bash -n ok"}
+    JSON
+    """
+    try codexBody.write(to: mockCodex, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockCodex.path)
+
+    let mockSbatch = bin.appendingPathComponent("sbatch")
+    try "#!/bin/bash\necho '54321;rorqual'\n".write(to: mockSbatch, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockSbatch.path)
+
+    let session = DebugSession(
+        key: SessionKey(clusterID: UUID(), canonicalScriptPath: scriptFile.path),
+        clusterName: "rorqual", clusterUsername: "tester",
+        workDir: work.path, editRoot: repo.path,
+        phase: .preflightChecking(agent: .codex)
+    )
+    let cmd = "sbatch --parsable \(ShellQuoting.singleQuote(scriptFile.path))"
+    let plan = ResubmitPlan(
+        commands: [ResubmitCommand(workDir: work.path, command: cmd, sourceJobIDs: ["100"], taskCount: 1)],
+        totalTaskCount: 1,
+        requiresManualApproval: false
+    )
+    let launchScript = RemoteDebugRunner.launchRoundScript(session: session, agent: .codex, round: 1, plan: plan, allowUnsandboxedCodex: false, previousSummary: nil)
+    let wrapper = "export HOME=\(ShellQuoting.singleQuote(home.path)); export PATH=\(ShellQuoting.singleQuote(bin.path)):\"$PATH\";\n\(launchScript)"
+    let launchRes = await ProcessCommandRunner().run("/bin/bash", ["-c", wrapper], stdin: nil, timeout: 10)
+    #expect(launchRes.exitCode == 0)
+    let (_, roundDir) = try RemoteDebugRunner.parseLaunchOutput(launchRes.stdout)
+
+    var finalStatus: RemotePollStatus = .missing
+    for _ in 0..<50 {
+        let pollOut = await ProcessCommandRunner().run("/bin/bash", ["-c", RemoteDebugRunner.pollScript(roundDirsBySessionID: [session.id: roundDir])], stdin: nil, timeout: 5)
+        if let parsed = RemoteDebugRunner.parsePollOutput(pollOut.stdout)[session.id], case .fixed = parsed {
+            finalStatus = parsed
+            break
+        }
+        try await Task.sleep(for: .milliseconds(100))
+    }
+
+    guard case .fixed(let summary, let jobIDs) = finalStatus else {
+        Issue.record("Expected fixed status, got \(finalStatus)")
+        return
+    }
+    #expect(jobIDs == ["54321"])
+    #expect(summary.verdict == "fixed")
+    #expect(summary.rootCause == "division by zero")
+    #expect(summary.diffStat?.contains("run.sh") == true)
+    #expect((try String(contentsOf: scriptFile, encoding: .utf8)).contains("1/1"))
+
+    let revertScript = RemoteDebugRunner.revertFixScript(remoteRoundDir: roundDir)
+    let revertRes = await ProcessCommandRunner().run("/bin/bash", ["-c", revertScript], stdin: nil, timeout: 5)
+    #expect(revertRes.exitCode == 0)
+    #expect(try String(contentsOf: scriptFile, encoding: .utf8) == "#!/bin/bash\npython -c '1/0'\n")
+}
+
+@Test func localBashRunnerHandlesGrokWrapperAndManualBatchApproval() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let home = root.appendingPathComponent("home")
+    let bin = root.appendingPathComponent("bin")
+    let work = root.appendingPathComponent("work")
+    try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let scriptFile = work.appendingPathComponent("run.sh")
+    try "#!/bin/bash\necho broken\n".write(to: scriptFile, atomically: true, encoding: .utf8)
+    let sbatchInvokedFlag = root.appendingPathComponent("sbatch.called")
+
+    let mockGrok = bin.appendingPathComponent("grok")
+    let grokBody = """
+    #!/bin/bash
+    echo '#!/bin/bash' > "\(scriptFile.path)"
+    echo 'echo fixed' >> "\(scriptFile.path)"
+    cat <<'JSON'
+    {"text":"{\\"verdict\\":\\"fixed\\",\\"rootCause\\":\\"bad flag\\",\\"summary\\":\\"fixed flag\\",\\"filesModified\\":[\\"run.sh\\"],\\"verificationNotes\\":\\"checked\\"}","stopReason":"end_turn","sessionId":"smon-test","requestId":"req-1"}
+    JSON
+    """
+    try grokBody.write(to: mockGrok, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockGrok.path)
+
+    let mockSbatch = bin.appendingPathComponent("sbatch")
+    let sbatchBody = """
+    #!/bin/bash
+    touch "\(sbatchInvokedFlag.path)"
+    echo '88801'
+    """
+    try sbatchBody.write(to: mockSbatch, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockSbatch.path)
+
+    let session = DebugSession(
+        key: SessionKey(clusterID: UUID(), canonicalScriptPath: scriptFile.path),
+        clusterName: "local", clusterUsername: "tester",
+        workDir: work.path, editRoot: work.path,
+        phase: .preflightChecking(agent: .grokBuild)
+    )
+    let plan = ResubmitPlan(
+        commands: [ResubmitCommand(workDir: work.path, command: "sbatch --parsable \(ShellQuoting.singleQuote(scriptFile.path))", sourceJobIDs: ["1"], taskCount: 51)],
+        totalTaskCount: 51,
+        requiresManualApproval: true
+    )
+    let launchScript = RemoteDebugRunner.launchRoundScript(session: session, agent: .grokBuild, round: 1, plan: plan, allowUnsandboxedCodex: false, previousSummary: nil)
+    let wrapper = "export HOME=\(ShellQuoting.singleQuote(home.path)); export PATH=\(ShellQuoting.singleQuote(bin.path)):\"$PATH\";\n\(launchScript)"
+    let launchRes = await ProcessCommandRunner().run("/bin/bash", ["-c", wrapper], stdin: nil, timeout: 10)
+    #expect(launchRes.exitCode == 0)
+    let (_, roundDir) = try RemoteDebugRunner.parseLaunchOutput(launchRes.stdout)
+
+    var approvalStatus: RemotePollStatus = .missing
+    for _ in 0..<50 {
+        let pollOut = await ProcessCommandRunner().run("/bin/bash", ["-c", RemoteDebugRunner.pollScript(roundDirsBySessionID: [session.id: roundDir])], stdin: nil, timeout: 5)
+        if let parsed = RemoteDebugRunner.parsePollOutput(pollOut.stdout)[session.id], case .awaitingBatchApproval = parsed {
+            approvalStatus = parsed
+            break
+        }
+        try await Task.sleep(for: .milliseconds(100))
+    }
+
+    guard case .awaitingBatchApproval(let summary) = approvalStatus else {
+        Issue.record("Expected awaitingBatchApproval, got \(approvalStatus)")
+        return
+    }
+    #expect(summary.agent == .grokBuild)
+    #expect(!FileManager.default.fileExists(atPath: sbatchInvokedFlag.path))
+    #expect((try String(contentsOf: scriptFile, encoding: .utf8)).contains("echo fixed"))
+
+    let approveWrapper = "export PATH=\(ShellQuoting.singleQuote(bin.path)):\"$PATH\";\n\(RemoteDebugRunner.approveBatchScript(remoteRoundDir: roundDir))"
+    let approveRes = await ProcessCommandRunner().run("/bin/bash", ["-c", approveWrapper], stdin: nil, timeout: 5)
+    #expect(approveRes.exitCode == 0)
+    let newIDs = try RemoteDebugRunner.parseBatchSubmitOutput(approveRes.stdout)
+    #expect(newIDs == ["88801"])
+
+    let postPoll = await ProcessCommandRunner().run("/bin/bash", ["-c", RemoteDebugRunner.pollScript(roundDirsBySessionID: [session.id: roundDir])], stdin: nil, timeout: 5)
+    let parsedPost = RemoteDebugRunner.parsePollOutput(postPoll.stdout)[session.id]
+    guard case .fixed(_, let recordedIDs) = parsedPost else {
+        Issue.record("Expected fixed after approveBatchScript, got \(String(describing: parsedPost))")
+        return
+    }
+    #expect(recordedIDs == ["88801"])
+}
+
+@Test func localBashRunnerRollsBackOnSbatchFailureAndCancelScript() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let home = root.appendingPathComponent("home")
+    let bin = root.appendingPathComponent("bin")
+    let work = root.appendingPathComponent("work")
+    try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let scriptFile = work.appendingPathComponent("run.sh")
+    try "#!/bin/bash\necho orig\n".write(to: scriptFile, atomically: true, encoding: .utf8)
+
+    // Part 1: sbatch exits non-zero -> round fails and rolls back edits.
+    let mockCodex = bin.appendingPathComponent("codex")
+    let codexBody = """
+    #!/bin/bash
+    echo "mutated" > "\(scriptFile.path)"
+    OUT=""
+    while [ $# -gt 0 ]; do
+      if [ "$1" = "-o" ]; then OUT="$2"; shift 2; else shift; fi
+    done
+    echo '{"type":"thread.started","thread_id":"t-sb-fail"}'
+    cat > "$OUT" <<'JSON'
+    {"verdict":"fixed","rootCause":"bug","summary":"fixed","filesModified":["run.sh"],"verificationNotes":"ok"}
+    JSON
+    """
+    try codexBody.write(to: mockCodex, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockCodex.path)
+
+    let mockSbatch = bin.appendingPathComponent("sbatch")
+    try "#!/bin/bash\necho 'sbatch: invalid account' >&2\nexit 1\n".write(to: mockSbatch, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockSbatch.path)
+
+    let session1 = DebugSession(
+        key: SessionKey(clusterID: UUID(), canonicalScriptPath: scriptFile.path),
+        clusterName: "local", clusterUsername: "tester",
+        workDir: work.path, editRoot: work.path,
+        phase: .preflightChecking(agent: .codex)
+    )
+    let plan1 = ResubmitPlan(
+        commands: [ResubmitCommand(workDir: work.path, command: "sbatch --parsable \(ShellQuoting.singleQuote(scriptFile.path))", sourceJobIDs: ["1"], taskCount: 1)],
+        totalTaskCount: 1,
+        requiresManualApproval: false
+    )
+    let launch1 = RemoteDebugRunner.launchRoundScript(session: session1, agent: .codex, round: 1, plan: plan1, allowUnsandboxedCodex: false, previousSummary: nil)
+    let wrap1 = "export HOME=\(ShellQuoting.singleQuote(home.path)); export PATH=\(ShellQuoting.singleQuote(bin.path)):\"$PATH\";\n\(launch1)"
+    let res1 = await ProcessCommandRunner().run("/bin/bash", ["-c", wrap1], stdin: nil, timeout: 10)
+    let (_, roundDir1) = try RemoteDebugRunner.parseLaunchOutput(res1.stdout)
+
+    var sbatchFailStatus: RemotePollStatus = .missing
+    for _ in 0..<50 {
+        let pollOut = await ProcessCommandRunner().run("/bin/bash", ["-c", RemoteDebugRunner.pollScript(roundDirsBySessionID: [session1.id: roundDir1])], stdin: nil, timeout: 5)
+        if let parsed = RemoteDebugRunner.parsePollOutput(pollOut.stdout)[session1.id], case .failed = parsed {
+            sbatchFailStatus = parsed
+            break
+        }
+        try await Task.sleep(for: .milliseconds(100))
+    }
+    guard case .failed(let errMsg) = sbatchFailStatus else {
+        Issue.record("Expected failed status on sbatch error, got \(sbatchFailStatus)")
+        return
+    }
+    #expect(errMsg.lowercased().contains("sbatch"))
+    #expect(try String(contentsOf: scriptFile, encoding: .utf8) == "#!/bin/bash\necho orig\n")
+
+    // Part 2: cancelScript cancels running agent and rolls back edits.
+    let slowCodex = """
+    #!/bin/bash
+    echo "mutated-before-cancel" > "\(scriptFile.path)"
+    sleep 30
+    """
+    try slowCodex.write(to: mockCodex, atomically: true, encoding: .utf8)
+
+    let session2 = DebugSession(
+        key: SessionKey(clusterID: UUID(), canonicalScriptPath: scriptFile.path),
+        clusterName: "local", clusterUsername: "tester",
+        workDir: work.path, editRoot: work.path,
+        phase: .preflightChecking(agent: .codex)
+    )
+    let launch2 = RemoteDebugRunner.launchRoundScript(session: session2, agent: .codex, round: 1, plan: plan1, allowUnsandboxedCodex: false, previousSummary: nil)
+    let wrap2 = "export HOME=\(ShellQuoting.singleQuote(home.path)); export PATH=\(ShellQuoting.singleQuote(bin.path)):\"$PATH\";\n\(launch2)"
+    let res2 = await ProcessCommandRunner().run("/bin/bash", ["-c", wrap2], stdin: nil, timeout: 10)
+    let (_, roundDir2) = try RemoteDebugRunner.parseLaunchOutput(res2.stdout)
+
+    // Wait briefly so mockCodex reaches `echo mutated-before-cancel` and `sleep 30`.
+    for _ in 0..<30 {
+        if (try? String(contentsOf: scriptFile, encoding: .utf8))?.contains("mutated-before-cancel") == true {
+            break
+        }
+        try await Task.sleep(for: .milliseconds(50))
+    }
+
+    let cancelRes = await ProcessCommandRunner().run("/bin/bash", ["-c", RemoteDebugRunner.cancelScript(remoteRoundDir: roundDir2)], stdin: nil, timeout: 10)
+    #expect(cancelRes.exitCode == 0)
+
+    var cancelStatus: RemotePollStatus = .missing
+    for _ in 0..<30 {
+        let pollOut = await ProcessCommandRunner().run("/bin/bash", ["-c", RemoteDebugRunner.pollScript(roundDirsBySessionID: [session2.id: roundDir2])], stdin: nil, timeout: 5)
+        if let parsed = RemoteDebugRunner.parsePollOutput(pollOut.stdout)[session2.id], case .cancelled = parsed {
+            cancelStatus = parsed
+            break
+        }
+        try await Task.sleep(for: .milliseconds(100))
+    }
+    #expect(cancelStatus == .cancelled)
+    #expect(try String(contentsOf: scriptFile, encoding: .utf8) == "#!/bin/bash\necho orig\n")
+    let locks = (try? FileManager.default.contentsOfDirectory(atPath: "\(home.path)/.slurm-monitor-agent/workdir-locks")) ?? []
+    #expect(locks.isEmpty)
+}
+
+@Test func parsesSubmitCommandsAndAllPollStatuses() throws {
+    let cmds = [
+        ResubmitCommand(workDir: "/scratch/a b", command: "sbatch --parsable '/proj/run.sh' --seed 1", sourceJobIDs: ["10"], taskCount: 1),
+        ResubmitCommand(workDir: "/scratch/c", command: "sbatch --parsable --array=2,5 '/proj/run.sh'", sourceJobIDs: ["11_2", "11_5"], taskCount: 2)
+    ]
+    let submitScript = RemoteDebugRunner.submitCommandsScript(cmds)
+    #expect(submitScript.contains("cd '/scratch/a b'"))
+    #expect(submitScript.contains("cd '/scratch/c'"))
+
+    let ids = try RemoteDebugRunner.parseBatchSubmitOutput("Banner\n@@BATCH_SUBMIT_START\n1001\n1002;trillium\n@@BATCH_SUBMIT_END\n")
+    #expect(ids == ["1001", "1002"])
+
+    let id1 = UUID()
+    let id2 = UUID()
+    let id3 = UUID()
+    let id4 = UUID()
+    let id5 = UUID()
+    func b64(_ json: String) -> String { Data(json.utf8).base64EncodedString() }
+
+    let pollOutput = """
+    Welcome banner
+    @@POLL_ITEM \(id1.uuidString)
+    STATUS_B64=\(b64(#"{"state":"running","round":1,"agent":"codex"}"#))
+    PROGRESS_B64=\(b64("Reading logs"))
+    @@POLL_ITEM_END
+    @@POLL_ITEM \(id2.uuidString)
+    STATUS_B64=\(b64(#"{"state":"cancelled","round":1,"agent":"codex"}"#))
+    @@POLL_ITEM_END
+    @@POLL_ITEM \(id3.uuidString)
+    STATUS_B64=\(b64(#"{"state":"timed_out","round":1,"agent":"codex"}"#))
+    @@POLL_ITEM_END
+    @@POLL_ITEM \(id4.uuidString)
+    MISSING=1
+    @@POLL_ITEM_END
+    @@POLL_ITEM \(id5.uuidString)
+    STATUS_B64=\(b64(#"{"state":"failed","round":1,"agent":"grokBuild","error":"API 500"}"#))
+    @@POLL_ITEM_END
+    """
+    let parsed = RemoteDebugRunner.parsePollOutput(pollOutput)
+    #expect(parsed[id1] == .running(progress: "Reading logs"))
+    #expect(parsed[id2] == .cancelled)
+    #expect(parsed[id3] == .timedOut)
+    #expect(parsed[id4] == .missing)
+    #expect(parsed[id5] == .failed(error: "API 500"))
+}
+
+@Test func localBashPreflightDetectsSandboxBlockAndGrokAuth() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let home = root.appendingPathComponent("home")
+    let bin = root.appendingPathComponent("bin")
+    let work = root.appendingPathComponent("work")
+    try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    // 1. Codex present + logged in, but `codex sandbox` blocked.
+    let mockCodex = bin.appendingPathComponent("codex")
+    let codexBody = """
+    #!/bin/bash
+    if [ "$1" = "login" ]; then exit 0; fi
+    if [ "$1" = "sandbox" ] && [ "$2" = "--help" ]; then exit 0; fi
+    if [ "$1" = "sandbox" ]; then echo "Landlock disabled in container" >&2; exit 1; fi
+    exit 0
+    """
+    try codexBody.write(to: mockCodex, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockCodex.path)
+
+    let preCodex = RemoteDebugRunner.preflightScript(agent: .codex, workDir: work.path, allowUnsandboxedCodex: false)
+    let envPrefix = "export HOME=\(ShellQuoting.singleQuote(home.path)); export PATH=\(ShellQuoting.singleQuote(bin.path)):\"$PATH\";\n"
+    let codexRes = await ProcessCommandRunner().run("/bin/bash", ["-c", envPrefix + preCodex], stdin: nil, timeout: 5)
+    let parsedCodex = RemoteDebugRunner.parsePreflight(codexRes.stdout, agent: .codex, clusterName: "trillium")
+    guard case .failure(let codexInfo) = parsedCodex else {
+        Issue.record("Expected sandbox block failure, got \(parsedCodex)")
+        return
+    }
+    #expect(codexInfo.isSandboxRestriction == true)
+    #expect(codexInfo.reason.contains("Landlock"))
+
+    let preCodexUnsandboxed = RemoteDebugRunner.preflightScript(agent: .codex, workDir: work.path, allowUnsandboxedCodex: true)
+    let unsandboxedRes = await ProcessCommandRunner().run("/bin/bash", ["-c", envPrefix + preCodexUnsandboxed], stdin: nil, timeout: 5)
+    guard case .success = RemoteDebugRunner.parsePreflight(unsandboxedRes.stdout, agent: .codex, clusterName: "trillium") else {
+        Issue.record("Expected success when allowUnsandboxedCodex=true")
+        return
+    }
+
+    // 2. Grok present, missing auth -> failure; with auth.json + `grok models` exit 0 -> success.
+    let mockGrok = bin.appendingPathComponent("grok")
+    let grokBody = """
+    #!/bin/bash
+    if [ "$1" = "models" ]; then echo "You are logged in"; exit 0; fi
+    exit 1
+    """
+    try grokBody.write(to: mockGrok, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockGrok.path)
+
+    let preGrok = RemoteDebugRunner.preflightScript(agent: .grokBuild, workDir: work.path, allowUnsandboxedCodex: false)
+    let grokUnauthRes = await ProcessCommandRunner().run("/bin/bash", ["-c", "unset XAI_API_KEY; " + envPrefix + preGrok], stdin: nil, timeout: 5)
+    guard case .failure(let grokUnauth) = RemoteDebugRunner.parsePreflight(grokUnauthRes.stdout, agent: .grokBuild, clusterName: "rorqual") else {
+        Issue.record("Expected unauthenticated grok failure")
+        return
+    }
+    #expect(grokUnauth.remediation.contains("grok login --device-auth"))
+
+    let grokDir = home.appendingPathComponent(".grok")
+    try FileManager.default.createDirectory(at: grokDir, withIntermediateDirectories: true)
+    try "{\"token\":\"ok\"}".write(to: grokDir.appendingPathComponent("auth.json"), atomically: true, encoding: .utf8)
+    let grokOkRes = await ProcessCommandRunner().run("/bin/bash", ["-c", envPrefix + preGrok], stdin: nil, timeout: 5)
+    guard case .success = RemoteDebugRunner.parsePreflight(grokOkRes.stdout, agent: .grokBuild, clusterName: "rorqual") else {
+        Issue.record("Expected grok preflight success once auth.json exists")
+        return
+    }
+}
+
+@Test func localBashRunnerMapsRuntimeLandlockErrorEvictsStaleLockAndExcludesWeightsFromTar() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let home = root.appendingPathComponent("home")
+    let bin = root.appendingPathComponent("bin")
+    let work = root.appendingPathComponent("work")
+    try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let scriptFile = work.appendingPathComponent("run.sh")
+    try "#!/bin/bash\necho ok\n".write(to: scriptFile, atomically: true, encoding: .utf8)
+    try Data([0xAA, 0xBB]).write(to: work.appendingPathComponent("model.pt"))
+    try "old log\n".write(to: work.appendingPathComponent("slurm-55.out"), atomically: true, encoding: .utf8)
+
+    // Pre-create a stale lock file with a guaranteed-dead PID inside workdir-locks.
+    let locksRoot = home.appendingPathComponent(".slurm-monitor-agent/workdir-locks")
+    let session = DebugSession(
+        key: SessionKey(clusterID: UUID(), canonicalScriptPath: scriptFile.path),
+        clusterName: "trillium", clusterUsername: "tester",
+        workDir: work.path, editRoot: work.path,
+        phase: .preflightChecking(agent: .codex)
+    )
+    let plan = ResubmitPlan(commands: [], totalTaskCount: 1, requiresManualApproval: false)
+    let launchScript = RemoteDebugRunner.launchRoundScript(session: session, agent: .codex, round: 1, plan: plan, allowUnsandboxedCodex: false, previousSummary: nil)
+
+    // Verify lock deduplication when editRoot == workDir (only 1 lock entry in LOCK_NAMES).
+    let lockLine = launchScript.split(separator: "\n").first(where: { $0.contains("LOCK_NAMES=(") })
+    let lockMatchCount = lockLine?.components(separatedBy: ".lock").count ?? 0
+    #expect(lockMatchCount == 2) // 1 occurrence -> 2 components
+
+    // Extract lock name and pre-populate stale PID lock dir.
+    let lockSubpath = lockLine.flatMap { line -> String? in
+        guard let start = line.range(of: "workdir-locks/"),
+              let end = line.range(of: ".lock") else { return nil }
+        return String(line[start.lowerBound..<end.upperBound])
+    }
+    let staleLockDir = home.appendingPathComponent(".slurm-monitor-agent/\(try #require(lockSubpath))")
+    try FileManager.default.createDirectory(at: staleLockDir, withIntermediateDirectories: true)
+    try "999999\n".write(to: staleLockDir.appendingPathComponent("pid"), atomically: true, encoding: .utf8)
+
+    // Mock codex crashes with runtime Landlock error.
+    let mockCodex = bin.appendingPathComponent("codex")
+    try "#!/bin/bash\necho 'Fatal: Landlock sandbox failed (Operation not permitted)' >&2\nexit 1\n".write(to: mockCodex, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockCodex.path)
+
+    let wrapper = "export HOME=\(ShellQuoting.singleQuote(home.path)); export PATH=\(ShellQuoting.singleQuote(bin.path)):\"$PATH\";\n\(launchScript)"
+    let launchRes = await ProcessCommandRunner().run("/bin/bash", ["-c", wrapper], stdin: nil, timeout: 10)
+    #expect(launchRes.exitCode == 0)
+    let (_, roundDir) = try RemoteDebugRunner.parseLaunchOutput(launchRes.stdout)
+
+    var finalStatus: RemotePollStatus = .missing
+    for _ in 0..<50 {
+        let pollOut = await ProcessCommandRunner().run("/bin/bash", ["-c", RemoteDebugRunner.pollScript(roundDirsBySessionID: [session.id: roundDir])], stdin: nil, timeout: 5)
+        if let parsed = RemoteDebugRunner.parsePollOutput(pollOut.stdout)[session.id], case .failed = parsed {
+            finalStatus = parsed
+            break
+        }
+        try await Task.sleep(for: .milliseconds(100))
+    }
+
+    guard case .failed(let error) = finalStatus else {
+        Issue.record("Expected failed sandbox status, got \(finalStatus)")
+        return
+    }
+    #expect(error.contains("sandbox"))
+    #expect(error.contains("Settings"))
+    #expect(FileManager.default.fileExists(atPath: work.appendingPathComponent("model.pt").path))
+    #expect(FileManager.default.fileExists(atPath: work.appendingPathComponent("slurm-55.out").path))
+
+    // Confirm pre-tree.tar.gz excluded model.pt and slurm-55.out while including run.sh.
+    let tarList = await ProcessCommandRunner().run("/usr/bin/tar", ["-tzf", "\(roundDir)/backup/pre-tree.tar.gz"], stdin: nil, timeout: 5)
+    #expect(tarList.exitCode == 0)
+    #expect(tarList.stdout.contains("run.sh"))
+    #expect(!tarList.stdout.contains("model.pt"))
+    #expect(!tarList.stdout.contains("slurm-55.out"))
+
+    let locks = (try? FileManager.default.contentsOfDirectory(atPath: locksRoot.path)) ?? []
+    #expect(locks.isEmpty)
+}
