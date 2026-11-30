@@ -2111,3 +2111,231 @@ private final class GateTransport: ClusterTransport, @unchecked Sendable {
     #expect(metadataCalls.count == 1)
     #expect(coordinator.sessions.count == 1)
 }
+
+@MainActor
+@Test func roundTwoAwaitingBatchApprovalAfterRoundOnePartialCompletionExecutesApproveScript() async throws {
+    let (dir, store) = makeTempStore()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let cluster = makeCluster()
+    let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+    let tFix = t0.addingTimeInterval(200)
+    let clock = MutableClock(tFix)
+    let mailer = FakeSummaryMailer()
+
+    let sessionID = UUID()
+    let initialSession = DebugSession(
+        id: sessionID,
+        key: SessionKey(clusterID: cluster.id, canonicalScriptPath: "/project/repo/train.slurm"),
+        clusterName: cluster.name,
+        clusterUsername: cluster.username,
+        workDir: "/scratch/exp",
+        editRoot: "/project/repo",
+        currentRound: 1,
+        maxRounds: 2,
+        phase: .watchingResubmitted,
+        attachedTasks: [
+            FailedTaskSpec(
+                jobID: "123_0",
+                jobName: "train",
+                rawState: "FAILED",
+                exitCode: "1:0",
+                submitTime: t0,
+                workDir: "/scratch/exp",
+                canonicalScriptPath: "/project/repo/train.slurm",
+                editRoot: "/project/repo"
+            )
+        ],
+        agentSessionID: "thread-r1",
+        resubmittedJobIDs: ["779_0", "779_1"],
+        fixCompletedAt: tFix,
+        scriptModified: false,
+        rounds: [
+            DebugRoundSummary(
+                round: 1,
+                agent: .codex,
+                verdict: "fixed",
+                rootCause: "r1 fix",
+                summary: "fixed",
+                remoteRoundDir: "/tmp/r1",
+                completedAt: tFix,
+                resubmittedJobIDs: ["779_0", "779_1"]
+            )
+        ],
+        emailState: .sent(tFix),
+        createdAt: t0,
+        updatedAt: tFix
+    )
+    try store.save(PersistedDebugState(seenEndedJobIDs: [cluster.id: ["123_0"]], sessions: [initialSession]), now: tFix)
+
+    let inspectRecord = MockJobInspectionRecord(
+        jobID: "779_1",
+        submitLine: "sbatch /project/repo/train.slurm",
+        submitTime: tFix.addingTimeInterval(5),
+        startTime: tFix.addingTimeInterval(10)
+    )
+    let round2ApprovalPoll = try encodePollResponse([
+        (
+            sessionID: sessionID,
+            jsonPayload: [
+                "state": "awaiting_batch_approval",
+                "round": 2,
+                "agent": "codex",
+                "verdict": "fixed",
+                "rootCause": "round 2 fix",
+                "summary": "fixed >50 tasks",
+                "filesModified": ["train.py"],
+                "verificationNotes": "ok",
+                "scriptModified": false,
+                "agentSessionID": "thread-r1"
+            ]
+        )
+    ])
+
+    let transport = FakeTransport(runHandler: { script, _ in
+        if script.contains("@@SCONTROL") {
+            return buildMetadataResponse(for: [inspectRecord])
+        }
+        if script.contains("_slurm_inspect_target") {
+            return buildContextResponse(for: [inspectRecord])
+        }
+        if script.contains("command -v codex") {
+            return "@@PREFLIGHT_OK codex\n"
+        }
+        if script.contains("nohup bash") {
+            return "PID=7200\nDIR=/home/tester/.slurm-monitor-agent/sessions/h/round-2\n"
+        }
+        if script.contains("@@POLL_ITEM") {
+            return round2ApprovalPoll
+        }
+        if script.contains("mark_approved") {
+            return "@@BATCH_SUBMIT_START\n881\n@@BATCH_SUBMIT_END\n"
+        }
+        return ""
+    })
+
+    let coordinator = AutoDebugCoordinator(
+        store: store,
+        mailer: mailer,
+        transports: { _ in [transport] },
+        now: { clock.now }
+    )
+    let settings = AppSettings(autoDebugEnabled: true, maxAutoDebugRounds: 2, notificationEmail: "user@example.com")
+
+    // Round 1 submits 779_0 (COMPLETED) and 779_1 (FAILED).
+    let snapRound1Partial = ClusterSnapshot(
+        clusterID: cluster.id,
+        fetchedAt: tFix.addingTimeInterval(20),
+        ended: [
+            EndedJob(id: "779_0", name: "train", state: .completed, exitCode: "0:0", endTime: tFix.addingTimeInterval(15), rawState: "COMPLETED"),
+            EndedJob(id: "779_1", name: "train", state: .failed, exitCode: "1:0", endTime: tFix.addingTimeInterval(20), rawState: "FAILED")
+        ]
+    )
+    await coordinator.reconcile(clusters: [ClusterView(config: cluster, status: .live, snapshot: snapRound1Partial)], settings: settings)
+    #expect(coordinator.sessions[0].currentRound == 2)
+
+    await coordinator.chooseAgent(sessionID, agent: .codex, clusters: [ClusterView(config: cluster, status: .live, snapshot: snapRound1Partial)], settings: settings)
+    clock.advance(by: 30)
+    await coordinator.pollActiveRuns(clusters: [ClusterView(config: cluster, status: .live, snapshot: snapRound1Partial)], settings: settings)
+    if case .awaitingBatchApproval = coordinator.sessions[0].phase {
+    } else {
+        Issue.record("Expected Round 2 .awaitingBatchApproval, got \(coordinator.sessions[0].phase)")
+    }
+
+    // Reload from persisted store to verify zero reliance on in-memory heuristics across restart.
+    let reloaded = AutoDebugCoordinator(
+        store: store,
+        mailer: mailer,
+        transports: { _ in [transport] },
+        now: { clock.now }
+    )
+
+    let scriptsBeforeApprove = transport.scripts.count
+    await reloaded.approveBatchResubmit(
+        sessionID,
+        clusters: [ClusterView(config: cluster, status: .live, snapshot: snapRound1Partial)],
+        settings: settings
+    )
+
+    let approveScripts = Array(transport.scripts.dropFirst(scriptsBeforeApprove))
+    #expect(approveScripts.contains(where: { $0.contains("mark_approved") }))
+    #expect(reloaded.sessions[0].phase == .watchingResubmitted)
+    #expect(reloaded.sessions[0].resubmittedJobIDs == ["779_0", "779_1", "881"])
+    #expect(reloaded.sessions[0].rounds.last(where: { $0.round == 2 })?.resubmittedJobIDs == ["881"])
+
+    // Reconcile while 779_0 COMPLETED and 779_1 FAILED remain in sacct, with 881 still active -> stays .watchingResubmitted.
+    let snapRound2Running = ClusterSnapshot(
+        clusterID: cluster.id,
+        fetchedAt: clock.now.addingTimeInterval(10),
+        active: [ActiveJob(id: "881", name: "train", state: .running, partition: "g", account: "a", reasonOrNodes: "n1")],
+        ended: snapRound1Partial.ended
+    )
+    await reloaded.reconcile(clusters: [ClusterView(config: cluster, status: .live, snapshot: snapRound2Running)], settings: settings)
+    #expect(reloaded.sessions[0].phase == .watchingResubmitted)
+
+    // Once 881 finishes COMPLETED -> transitions to .completed.
+    let snapRound2Done = ClusterSnapshot(
+        clusterID: cluster.id,
+        fetchedAt: clock.now.addingTimeInterval(60),
+        ended: snapRound1Partial.ended + [
+            EndedJob(id: "881", name: "train", state: .completed, exitCode: "0:0", endTime: clock.now.addingTimeInterval(60), rawState: "COMPLETED")
+        ]
+    )
+    await reloaded.reconcile(clusters: [ClusterView(config: cluster, status: .live, snapshot: snapRound2Done)], settings: settings)
+    #expect(reloaded.sessions[0].phase == .completed)
+}
+
+@MainActor
+@Test func revertFixDoesNotRunWhenSessionMovesToSkippedDuringProbe() async throws {
+    let (dir, store) = makeTempStore()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let cluster = makeCluster()
+    let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+    let clock = MutableClock(t0)
+    let mailer = FakeSummaryMailer()
+    let sessionID = UUID()
+
+    let session = DebugSession(
+        id: sessionID,
+        key: SessionKey(clusterID: cluster.id, canonicalScriptPath: "/project/r.slurm"),
+        clusterName: cluster.name,
+        clusterUsername: cluster.username,
+        workDir: "/scratch",
+        editRoot: "/project",
+        phase: .watchingResubmitted,
+        resubmittedJobIDs: ["500"],
+        rounds: [
+            DebugRoundSummary(round: 1, agent: .codex, verdict: "fixed", rootCause: "bug", summary: "ok", remoteRoundDir: "/tmp/rr", resubmittedJobIDs: ["500"])
+        ],
+        createdAt: t0,
+        updatedAt: t0
+    )
+    try store.save(PersistedDebugState(seenEndedJobIDs: [cluster.id: ["1"]], sessions: [session]), now: t0)
+
+    let gateTransport = GateTransport(runHandler: { script, _ in
+        script.contains("revert_fix") ? "@@REVERT_OK\n" : ""
+    })
+    let coordinator = AutoDebugCoordinator(
+        store: store,
+        mailer: mailer,
+        transports: { _ in [gateTransport] },
+        now: { clock.now }
+    )
+    let clusterView = ClusterView(config: cluster, status: .live, snapshot: ClusterSnapshot(clusterID: cluster.id, fetchedAt: t0))
+
+    gateTransport.armProbeGate()
+    async let pendingRevert: Void = coordinator.revertFix(sessionID, clusters: [clusterView])
+    await Task.yield()
+
+    coordinator.skip(sessionID)
+    gateTransport.releaseProbeGate()
+    await pendingRevert
+
+    #expect(gateTransport.scripts.isEmpty)
+    if case .skipped(let reason) = coordinator.sessions[0].phase {
+        #expect(reason == "Skipped by user")
+    } else {
+        Issue.record("Expected .skipped by user, got \(coordinator.sessions[0].phase)")
+    }
+}

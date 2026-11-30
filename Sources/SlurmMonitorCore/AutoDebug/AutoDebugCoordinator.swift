@@ -390,7 +390,11 @@ public final class AutoDebugCoordinator: ObservableObject {
             return
         }
 
-        let initialAlreadySubmitted = isInitialBatchAlreadySubmitted(for: sessions[postProbeIndex], round: round)
+        let initialAlreadySubmitted = isInitialBatchAlreadySubmitted(
+            for: sessions[postProbeIndex],
+            round: round,
+            summary: summary
+        )
         var submittedIDs: [String] = []
 
         if !initialAlreadySubmitted {
@@ -457,7 +461,13 @@ public final class AutoDebugCoordinator: ObservableObject {
                     guard let refreshedIndex = validSessionIndex(sessionID, expectedGeneration: expectedGeneration) else {
                         return
                     }
+                    seedCurrentRoundWatchedJobIDsIfEmpty(
+                        from: sessions[refreshedIndex],
+                        round: round,
+                        summary: summary
+                    )
                     appendResubmittedJobIDs(submittedIDs, at: refreshedIndex)
+                    appendRoundResubmittedJobIDs(submittedIDs, round: round, at: refreshedIndex)
                     appendCurrentRoundWatchedJobIDs(submittedIDs, for: sessionID)
                     let reason = "Partial batch resubmission failed on late tasks: \(error.localizedDescription)"
                     applySuppressionAndPhase(at: refreshedIndex, phase: .needsHumanAttention(reason: reason))
@@ -475,20 +485,30 @@ public final class AutoDebugCoordinator: ObservableObject {
         }
         currentIndex = refreshedIndex
 
+        seedCurrentRoundWatchedJobIDsIfEmpty(
+            from: sessions[currentIndex],
+            round: round,
+            summary: summary
+        )
         appendResubmittedJobIDs(submittedIDs, at: currentIndex)
         appendCurrentRoundWatchedJobIDs(submittedIDs, for: sessionID)
         recordResubmittedSourceJobIDs(sessions[currentIndex].attachedTasks.map(\.jobID), for: sessionID)
-        if !sessions[currentIndex].rounds.contains(where: { $0.round == round && $0.remoteRoundDir != nil }) {
-            var enriched = summary
-            if enriched.remoteRoundDir == nil {
-                enriched.remoteRoundDir = remoteRoundDir
-            }
-            sessions[currentIndex].rounds.append(enriched)
+
+        var updatedSummary = summary
+        if updatedSummary.remoteRoundDir == nil {
+            updatedSummary.remoteRoundDir = remoteRoundDir
         }
+        let existingRoundIDs = sessions[currentIndex].rounds.last(where: { $0.round == round })?.resubmittedJobIDs ?? []
+        updatedSummary.resubmittedJobIDs = Self.mergingUniqueJobIDs(
+            existingRoundIDs + summary.resubmittedJobIDs,
+            with: submittedIDs
+        )
+        upsertRoundSummary(updatedSummary, at: currentIndex)
+
         sessions[currentIndex].phase = .watchingResubmitted
         sessions[currentIndex].updatedAt = now()
 
-        await deliverOutcomeEmail(for: currentIndex, summary: summary, outcomeLabel: "fixed", settings: settings)
+        await deliverOutcomeEmail(for: currentIndex, summary: updatedSummary, outcomeLabel: "fixed", settings: settings)
         persistState()
     }
 
@@ -496,7 +516,8 @@ public final class AutoDebugCoordinator: ObservableObject {
     public func revertFix(_ sessionID: UUID, clusters: [ClusterView]) async {
         guard let index = sessions.firstIndex(where: { $0.id == sessionID }),
               !sessions[index].isArchived,
-              !inFlightSessionIDs.contains(sessionID)
+              !inFlightSessionIDs.contains(sessionID),
+              Self.isRevertiblePhase(sessions[index].phase)
         else {
             return
         }
@@ -520,7 +541,8 @@ public final class AutoDebugCoordinator: ObservableObject {
         defer { inFlightSessionIDs.remove(sessionID) }
 
         guard let transport = await usableTransport(for: clusterView),
-              validSessionIndex(sessionID, expectedGeneration: expectedGeneration) != nil
+              let postProbeIndex = validSessionIndex(sessionID, expectedGeneration: expectedGeneration),
+              Self.isRevertiblePhase(sessions[postProbeIndex].phase)
         else {
             return
         }
@@ -534,10 +556,9 @@ public final class AutoDebugCoordinator: ObservableObject {
             return
         }
 
-        guard let currentIndex = validSessionIndex(sessionID, expectedGeneration: expectedGeneration) else {
-            return
-        }
-        if case .skipped = sessions[currentIndex].phase {
+        guard let currentIndex = validSessionIndex(sessionID, expectedGeneration: expectedGeneration),
+              Self.isRevertiblePhase(sessions[currentIndex].phase)
+        else {
             return
         }
         bumpGeneration(for: sessionID)
@@ -943,7 +964,16 @@ public final class AutoDebugCoordinator: ObservableObject {
                 else {
                     continue
                 }
+                if currentRoundWatchedJobIDsBySession[sessionID]?.isEmpty ?? true {
+                    let seed = watchedJobIDsForCurrentRound(of: sessions[currentIndex])
+                    currentRoundWatchedJobIDsBySession[sessionID] = seed
+                }
                 appendResubmittedJobIDs(newJobIDs, at: currentIndex)
+                appendRoundResubmittedJobIDs(
+                    newJobIDs,
+                    round: sessions[currentIndex].currentRound,
+                    at: currentIndex
+                )
                 appendCurrentRoundWatchedJobIDs(newJobIDs, for: sessionID)
                 recordResubmittedSourceJobIDs(preFixTasks.map(\.jobID), for: sessionID)
                 sessions[currentIndex].updatedAt = now()
@@ -1332,10 +1362,11 @@ public final class AutoDebugCoordinator: ObservableObject {
 
         case .fixed(var summary, let resubmittedJobIDs):
             enrichSummary(&summary, metadata: metadata, remoteRoundDir: remoteRoundDir)
-            sessions[initialIndex].rounds.append(summary)
+            summary.resubmittedJobIDs = Self.mergingUniqueJobIDs([], with: resubmittedJobIDs)
+            upsertRoundSummary(summary, at: initialIndex)
             sessions[initialIndex].fixCompletedAt = summary.completedAt
             appendResubmittedJobIDs(resubmittedJobIDs, at: initialIndex)
-            currentRoundWatchedJobIDsBySession[sessionID] = resubmittedJobIDs
+            currentRoundWatchedJobIDsBySession[sessionID] = summary.resubmittedJobIDs
             initialBatchAlreadySubmittedRoundBySession[sessionID] = round
 
             let launchedSet = launchedTaskIDsBySession[sessionID] ?? Set(sessions[initialIndex].attachedTasks.map(\.jobID))
@@ -1381,7 +1412,9 @@ public final class AutoDebugCoordinator: ObservableObject {
                             return false
                         }
                         appendResubmittedJobIDs(lateIDs, at: refreshedIndex)
+                        appendRoundResubmittedJobIDs(lateIDs, round: round, at: refreshedIndex)
                         appendCurrentRoundWatchedJobIDs(lateIDs, for: sessionID)
+                        summary.resubmittedJobIDs = Self.mergingUniqueJobIDs(summary.resubmittedJobIDs, with: lateIDs)
                         recordResubmittedSourceJobIDs(latePreFixTasks.map(\.jobID), for: sessionID)
                     } catch {
                         guard let refreshedIndex = validSessionIndex(sessionID, expectedGeneration: expectedGeneration) else {
@@ -1405,9 +1438,10 @@ public final class AutoDebugCoordinator: ObservableObject {
 
         case .awaitingBatchApproval(var summary):
             enrichSummary(&summary, metadata: metadata, remoteRoundDir: remoteRoundDir)
+            summary.resubmittedJobIDs = []
             initialBatchAlreadySubmittedRoundBySession.removeValue(forKey: sessionID)
             currentRoundWatchedJobIDsBySession[sessionID] = []
-            sessions[initialIndex].rounds.append(summary)
+            upsertRoundSummary(summary, at: initialIndex)
             sessions[initialIndex].fixCompletedAt = summary.completedAt
             sessions[initialIndex].phase = .awaitingBatchApproval(
                 agent: agent,
@@ -1739,6 +1773,24 @@ public final class AutoDebugCoordinator: ObservableObject {
         }
     }
 
+    private func appendRoundResubmittedJobIDs(_ newIDs: [String], round: Int, at index: Int) {
+        guard let roundIndex = sessions[index].rounds.lastIndex(where: { $0.round == round }) else {
+            return
+        }
+        sessions[index].rounds[roundIndex].resubmittedJobIDs = Self.mergingUniqueJobIDs(
+            sessions[index].rounds[roundIndex].resubmittedJobIDs,
+            with: newIDs
+        )
+    }
+
+    private func upsertRoundSummary(_ summary: DebugRoundSummary, at index: Int) {
+        if let existingIndex = sessions[index].rounds.lastIndex(where: { $0.round == summary.round }) {
+            sessions[index].rounds[existingIndex] = summary
+        } else {
+            sessions[index].rounds.append(summary)
+        }
+    }
+
     private func appendCurrentRoundWatchedJobIDs(_ newIDs: [String], for sessionID: UUID) {
         var existing = currentRoundWatchedJobIDsBySession[sessionID] ?? []
         for jobID in newIDs where !jobID.isEmpty && !existing.contains(jobID) {
@@ -1747,36 +1799,65 @@ public final class AutoDebugCoordinator: ObservableObject {
         currentRoundWatchedJobIDsBySession[sessionID] = existing
     }
 
+    private func seedCurrentRoundWatchedJobIDsIfEmpty(
+        from session: DebugSession,
+        round: Int,
+        summary: DebugRoundSummary
+    ) {
+        guard currentRoundWatchedJobIDsBySession[session.id]?.isEmpty ?? true else { return }
+        let roundIDs = session.rounds.last(where: { $0.round == round })?.resubmittedJobIDs ?? []
+        let seed = Self.mergingUniqueJobIDs(roundIDs, with: summary.resubmittedJobIDs)
+        if !seed.isEmpty {
+            currentRoundWatchedJobIDsBySession[session.id] = seed
+        }
+    }
+
     private func watchedJobIDsForCurrentRound(of session: DebugSession) -> [String] {
         if let tracked = currentRoundWatchedJobIDsBySession[session.id], !tracked.isEmpty {
             return tracked
         }
-        if session.currentRound > 1 {
-            let failedTaskJobIDs = Set(session.attachedTasks.map(\.jobID))
-            let failedMasterIDs = Set(session.attachedTasks.compactMap(\.arrayMasterID))
-            let currentCandidates = session.resubmittedJobIDs.filter { rid in
-                !failedTaskJobIDs.contains(rid) && !failedMasterIDs.contains(rid)
-            }
-            if !currentCandidates.isEmpty {
-                return currentCandidates
-            }
+        if let roundSummary = session.rounds.last(where: { $0.round == session.currentRound }),
+           !roundSummary.resubmittedJobIDs.isEmpty {
+            return roundSummary.resubmittedJobIDs
         }
-        return session.resubmittedJobIDs
+        return session.currentRound == 1 ? session.resubmittedJobIDs : []
     }
 
-    private func isInitialBatchAlreadySubmitted(for session: DebugSession, round: Int) -> Bool {
+    private func isInitialBatchAlreadySubmitted(
+        for session: DebugSession,
+        round: Int,
+        summary: DebugRoundSummary
+    ) -> Bool {
         if initialBatchAlreadySubmittedRoundBySession[session.id] == round {
             return true
         }
-        if round == 1 {
-            return !session.resubmittedJobIDs.isEmpty
+        if !summary.resubmittedJobIDs.isEmpty {
+            return true
         }
-        let failedTaskJobIDs = Set(session.attachedTasks.map(\.jobID))
-        let failedMasterIDs = Set(session.attachedTasks.compactMap(\.arrayMasterID))
-        let currentCandidates = session.resubmittedJobIDs.filter { rid in
-            !failedTaskJobIDs.contains(rid) && !failedMasterIDs.contains(rid)
+        if let roundSummary = session.rounds.last(where: { $0.round == round }),
+           !roundSummary.resubmittedJobIDs.isEmpty {
+            return true
         }
-        return !currentCandidates.isEmpty
+        return false
+    }
+
+    private static func mergingUniqueJobIDs(_ base: [String], with added: [String]) -> [String] {
+        var result: [String] = []
+        var seen: Set<String> = []
+        for id in base + added where !id.isEmpty && !seen.contains(id) {
+            seen.insert(id)
+            result.append(id)
+        }
+        return result
+    }
+
+    private static func isRevertiblePhase(_ phase: DebugSessionPhase) -> Bool {
+        switch phase {
+        case .watchingResubmitted, .awaitingBatchApproval, .needsHumanAttention, .completed:
+            return true
+        case .awaitingUserChoice, .waitingForClusterLogin, .preflightChecking, .agentUnavailable, .debugging, .skipped:
+            return false
+        }
     }
 
     private func recordResubmittedSourceJobIDs(_ jobIDs: [String], for sessionID: UUID) {

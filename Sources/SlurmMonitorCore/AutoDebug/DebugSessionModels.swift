@@ -130,6 +130,7 @@ public struct DebugRoundSummary: Codable, Hashable, Sendable {
     public var diffExcerpt: String?
     public var remoteRoundDir: String?
     public var completedAt: Date
+    public var resubmittedJobIDs: [String]
 
     public init(
         round: Int,
@@ -142,7 +143,8 @@ public struct DebugRoundSummary: Codable, Hashable, Sendable {
         diffStat: String? = nil,
         diffExcerpt: String? = nil,
         remoteRoundDir: String? = nil,
-        completedAt: Date = Date()
+        completedAt: Date = Date(),
+        resubmittedJobIDs: [String] = []
     ) {
         self.round = round
         self.agent = agent
@@ -155,6 +157,39 @@ public struct DebugRoundSummary: Codable, Hashable, Sendable {
         self.diffExcerpt = diffExcerpt
         self.remoteRoundDir = remoteRoundDir
         self.completedAt = completedAt
+        self.resubmittedJobIDs = resubmittedJobIDs
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case round
+        case agent
+        case verdict
+        case rootCause
+        case summary
+        case filesModified
+        case verificationNotes
+        case diffStat
+        case diffExcerpt
+        case remoteRoundDir
+        case completedAt
+        case resubmittedJobIDs
+    }
+
+    /// Decodes `DebugRoundSummary` while defaulting `resubmittedJobIDs` to `[]` for older persisted sessions.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        round = try c.decode(Int.self, forKey: .round)
+        agent = try c.decode(CodingAgentKind.self, forKey: .agent)
+        verdict = try c.decode(String.self, forKey: .verdict)
+        rootCause = try c.decode(String.self, forKey: .rootCause)
+        summary = try c.decode(String.self, forKey: .summary)
+        filesModified = try c.decodeIfPresent([String].self, forKey: .filesModified) ?? []
+        verificationNotes = try c.decodeIfPresent(String.self, forKey: .verificationNotes) ?? ""
+        diffStat = try c.decodeIfPresent(String.self, forKey: .diffStat)
+        diffExcerpt = try c.decodeIfPresent(String.self, forKey: .diffExcerpt)
+        remoteRoundDir = try c.decodeIfPresent(String.self, forKey: .remoteRoundDir)
+        completedAt = try c.decode(Date.self, forKey: .completedAt)
+        resubmittedJobIDs = try c.decodeIfPresent([String].self, forKey: .resubmittedJobIDs) ?? []
     }
 }
 
