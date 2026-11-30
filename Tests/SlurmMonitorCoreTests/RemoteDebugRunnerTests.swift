@@ -671,3 +671,64 @@ import Testing
     let locks = (try? FileManager.default.contentsOfDirectory(atPath: locksRoot.path)) ?? []
     #expect(locks.isEmpty)
 }
+
+@Test func pollScriptHandlesMultiSessionEmptyRoundDirWithZeroStderrWarnings() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let emptyRoundDir = root.appendingPathComponent("empty-round")
+    let validRoundDir = root.appendingPathComponent("valid-round")
+    try FileManager.default.createDirectory(at: emptyRoundDir, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: validRoundDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    // Valid round has status.json; empty round directory exists without runner.pid or status.json.
+    let validStatus = #"{"state":"cancelled","round":1,"agent":"codex"}"#
+    try validStatus.write(to: validRoundDir.appendingPathComponent("status.json"), atomically: true, encoding: .utf8)
+
+    let missingID = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
+    let validID = UUID(uuidString: "00000000-0000-0000-0000-000000000002")!
+    let script = RemoteDebugRunner.pollScript(roundDirsBySessionID: [
+        missingID: emptyRoundDir.path,
+        validID: validRoundDir.path
+    ])
+
+    let result = await ProcessCommandRunner().run("/bin/bash", ["-c", script], stdin: nil, timeout: 5)
+    #expect(result.exitCode == 0)
+    #expect(result.stderr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+    let itemEndCount = result.stdout.components(separatedBy: "@@POLL_ITEM_END").count - 1
+    #expect(itemEndCount == 2)
+
+    let parsed = RemoteDebugRunner.parsePollOutput(result.stdout)
+    #expect(parsed[missingID] == .missing)
+    #expect(parsed[validID] == .cancelled)
+}
+
+@Test func parsePollOutputOmitsTruncatedUnclosedPollItemAtEOF() {
+    let id1 = UUID()
+    let id2 = UUID()
+    let id3 = UUID()
+    let status1 = Data(#"{"state":"running","round":1,"agent":"codex"}"#.utf8).base64EncodedString()
+
+    // Truncated mid-stream right after @@POLL_ITEM <id2> (before STATUS_B64 and @@POLL_ITEM_END).
+    let truncatedHeaderOnly = """
+    @@POLL_ITEM \(id1.uuidString)
+    STATUS_B64=\(status1)
+    @@POLL_ITEM_END
+    @@POLL_ITEM \(id2.uuidString)
+    """
+    let parsed1 = RemoteDebugRunner.parsePollOutput(truncatedHeaderOnly)
+    #expect(parsed1[id1] == .running(progress: nil))
+    #expect(parsed1[id2] == nil)
+
+    // Truncated after partial STATUS_B64 without @@POLL_ITEM_END.
+    let truncatedMidPayload = """
+    @@POLL_ITEM \(id1.uuidString)
+    STATUS_B64=\(status1)
+    @@POLL_ITEM_END
+    @@POLL_ITEM \(id3.uuidString)
+    STATUS_B64=eyJzdGF0ZSI6
+    """
+    let parsed2 = RemoteDebugRunner.parsePollOutput(truncatedMidPayload)
+    #expect(parsed2[id1] == .running(progress: nil))
+    #expect(parsed2[id3] == nil)
+}

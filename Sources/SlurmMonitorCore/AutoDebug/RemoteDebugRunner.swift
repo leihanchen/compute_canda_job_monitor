@@ -349,16 +349,16 @@ public enum RemoteDebugRunner {
             lines.append("""
             _rdir=\(quotedDir)
             printf '@@POLL_ITEM \(sessionID.uuidString)\\n'
-            if [ ! -d "$_rdir" ]; then
+            if [ ! -d "$_rdir" ] || { [ ! -f "$_rdir/status.json" ] && [ ! -f "$_rdir/runner.pid" ]; }; then
               printf 'MISSING=1\\n'
             else
               _st=""
+              _state_val=""
               if [ -f "$_rdir/status.json" ]; then
                 _st="$(_smon_b64 < "$_rdir/status.json")"
-              fi
-              _state_val=""
-              if [ -f "$_rdir/status.json" ] && command -v python3 >/dev/null 2>&1; then
-                _state_val="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("state",""))' "$_rdir/status.json" 2>/dev/null || true)"
+                if command -v python3 >/dev/null 2>&1; then
+                  _state_val="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("state",""))' "$_rdir/status.json" 2>/dev/null || true)"
+                fi
               fi
               if [ -z "$_state_val" ] || [ "$_state_val" = "running" ]; then
                 if [ -f "$_rdir/runner.pid" ]; then
@@ -366,16 +366,18 @@ public enum RemoteDebugRunner {
                   if [ -n "$_rpid" ] && ! kill -0 "$_rpid" 2>/dev/null; then
                     if [ -f "$_rdir/status.json" ]; then
                       _st="$(_smon_b64 < "$_rdir/status.json")"
-                      _state_val="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("state",""))' "$_rdir/status.json" 2>/dev/null || true)"
+                      if command -v python3 >/dev/null 2>&1; then
+                        _state_val="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("state",""))' "$_rdir/status.json" 2>/dev/null || true)"
+                      fi
                     fi
                     if [ -z "$_state_val" ] || [ "$_state_val" = "running" ]; then
                       _st="$(printf '{"state":"failed","error":"Detached runner process exited unexpectedly"}' | _smon_b64)"
+                      _state_val="failed"
                     fi
+                  elif [ -z "$_st" ]; then
+                    _st="$(printf '{"state":"running"}' | _smon_b64)"
+                    _state_val="running"
                   fi
-                elif [ ! -f "$_rdir/status.json" ]; then
-                  printf 'MISSING=1\\n'
-                  printf '@@POLL_ITEM_END\\n'
-                  continue
                 fi
               fi
               printf 'STATUS_B64=%s\\n' "$_st"
@@ -407,6 +409,13 @@ public enum RemoteDebugRunner {
         var progressB64 = ""
         var isMissing = false
 
+        func resetCurrent() {
+            activeID = nil
+            statusB64 = ""
+            progressB64 = ""
+            isMissing = false
+        }
+
         func flushCurrent() {
             guard let id = activeID else { return }
             if isMissing {
@@ -414,10 +423,7 @@ public enum RemoteDebugRunner {
             } else {
                 results[id] = decodePollStatus(statusB64: statusB64, progressB64: progressB64)
             }
-            activeID = nil
-            statusB64 = ""
-            progressB64 = ""
-            isMissing = false
+            resetCurrent()
         }
 
         for rawLine in output.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
@@ -426,12 +432,12 @@ public enum RemoteDebugRunner {
             if trimmed.isEmpty { continue }
 
             if trimmed == "@@POLL_END" {
-                flushCurrent()
+                resetCurrent()
                 break
             }
 
             if trimmed.hasPrefix("@@POLL_ITEM ") {
-                flushCurrent()
+                resetCurrent()
                 let rawID = String(trimmed.dropFirst("@@POLL_ITEM ".count)).trimmingCharacters(in: .whitespaces)
                 activeID = UUID(uuidString: rawID)
                 continue
@@ -452,7 +458,6 @@ public enum RemoteDebugRunner {
             }
         }
 
-        flushCurrent()
         return results
     }
 
