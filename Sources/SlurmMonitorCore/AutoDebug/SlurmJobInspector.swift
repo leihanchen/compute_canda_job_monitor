@@ -920,16 +920,28 @@ public enum SlurmJobInspector {
       fi
 
       _TAIL_B64=""
-      if [ "${#_NONEMPTY_LOGS[@]}" -eq 1 ]; then
+      _N=${#_NONEMPTY_LOGS[@]}
+      if [ "$_N" -eq 1 ]; then
         _TAIL_B64=$(tail -n 200 "${_NONEMPTY_LOGS[0]}" 2>/dev/null | tail -c 32768 | _slurm_b64)
-      elif [ "${#_NONEMPTY_LOGS[@]}" -gt 1 ]; then
+      elif [ "$_N" -gt 1 ]; then
+        _LINES_PER=$(( (200 - 2 * _N) / _N ))
+        if [ "$_LINES_PER" -lt 1 ]; then
+          _LINES_PER=1
+        fi
+        _BYTES_PER=$(( (32768 - 512 * _N) / _N ))
+        if [ "$_BYTES_PER" -lt 512 ]; then
+          _BYTES_PER=$((32768 / _N))
+        fi
         _TAIL_B64=$({
-          for _lf in "${_NONEMPTY_LOGS[@]}"; do
+          _ri=$((_N - 1))
+          while [ "$_ri" -ge 0 ]; do
+            _lf="${_NONEMPTY_LOGS[$_ri]}"
             printf '=== %s ===\n' "$_lf"
-            tail -n 200 "$_lf" 2>/dev/null
+            tail -n "$_LINES_PER" "$_lf" 2>/dev/null | tail -c "$_BYTES_PER"
             printf '\n'
+            _ri=$((_ri - 1))
           done
-        } | tail -n 200 | tail -c 32768 | _slurm_b64)
+        } | tail -c 32768 | _slurm_b64)
       fi
 
       printf '@@CTX_START %s\n' "$_JOB_ID"

@@ -346,3 +346,65 @@ import Testing
     #expect(spec2.scriptArgs == ["--seed", "7"])
     #expect(spec2.logPaths == ["/scratch/911/logs/911.err"])
 }
+
+@Test func verboseStdoutDoesNotEvictStderrInMultiLogTail() throws {
+    let tempRoot = FileManager.default.temporaryDirectory.appendingPathComponent("inspector-multilog-\(UUID().uuidString)")
+    let workDir = tempRoot.appendingPathComponent("work")
+    try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+    let scriptFile = workDir.appendingPathComponent("train.slurm")
+    try "#!/bin/bash\n#SBATCH -o train.out\n#SBATCH -e train.err\npython train.py\n".write(
+        to: scriptFile,
+        atomically: true,
+        encoding: .utf8
+    )
+
+    // 250 verbose stdout lines (> 32 KB total) + 10 stderr traceback lines
+    let padding = String(repeating: "x", count: 180)
+    let outLines = (1...250).map { "STDOUT_LINE_\($0) \(padding)" }.joined(separator: "\n") + "\n"
+    let errLines = (1...10).map { "STDERR_LINE_\($0): ZeroDivisionError" }.joined(separator: "\n") + "\n"
+
+    let outFile = workDir.appendingPathComponent("train.out")
+    let errFile = workDir.appendingPathComponent("train.err")
+    try outLines.write(to: outFile, atomically: true, encoding: .utf8)
+    try errLines.write(to: errFile, atomically: true, encoding: .utf8)
+
+    let target = SlurmContextTarget(
+        jobID: "777",
+        jobName: "train",
+        workDir: workDir.path,
+        scriptToken: "train.slurm",
+        scontrolStdOut: nil,
+        scontrolStdErr: nil
+    )
+    let ctxScript = SlurmJobInspector.buildContextScript(targets: [target], username: "leihan")
+
+    let bash = Process()
+    bash.executableURL = URL(fileURLWithPath: "/bin/bash")
+    bash.arguments = ["-s"]
+    let stdinPipe = Pipe()
+    let stdoutPipe = Pipe()
+    bash.standardInput = stdinPipe
+    bash.standardOutput = stdoutPipe
+    try bash.run()
+    stdinPipe.fileHandleForWriting.write(Data(ctxScript.utf8))
+    stdinPipe.fileHandleForWriting.closeFile()
+    let outputData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+    bash.waitUntilExit()
+    #expect(bash.terminationStatus == 0)
+
+    let output = String(decoding: outputData, as: UTF8.self)
+    let parsed = try SlurmJobInspector.parseContextOutput(output)
+    let ctx = try #require(parsed["777"])
+
+    #expect(ctx.logPaths == [errFile.path, outFile.path])
+    #expect(ctx.logTail.contains("=== \(outFile.path) ==="))
+    #expect(ctx.logTail.contains("STDOUT_LINE_250"))
+    #expect(!ctx.logTail.contains("STDOUT_LINE_1 "))
+    #expect(ctx.logTail.contains("=== \(errFile.path) ==="))
+    #expect(ctx.logTail.contains("STDERR_LINE_1: ZeroDivisionError"))
+    #expect(ctx.logTail.contains("STDERR_LINE_10: ZeroDivisionError"))
+    #expect(ctx.logTail.utf8.count <= 32_768)
+    #expect(ctx.logTail.split(separator: "\n", omittingEmptySubsequences: false).count <= 200)
+}
