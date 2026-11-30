@@ -40,6 +40,8 @@ public final class AutoDebugCoordinator: ObservableObject {
     private var sessionGenerations: [UUID: UInt64] = [:]
     private var launchedTaskIDsBySession: [UUID: Set<String>] = [:]
     private var resubmittedSourceJobIDsBySession: [UUID: Set<String>] = [:]
+    private var currentRoundWatchedJobIDsBySession: [UUID: [String]] = [:]
+    private var initialBatchAlreadySubmittedRoundBySession: [UUID: Int] = [:]
     private var isPollingActiveRuns = false
 
     /// Active (non-archived, non-terminal) debug sessions ordered most recently updated first.
@@ -140,23 +142,34 @@ public final class AutoDebugCoordinator: ObservableObject {
             let clusterID = view.config.id
             let isFirstSnapshot = (seenEndedJobIDs[clusterID] == nil)
             let isStartupStaleSeed = (wasEnabled == nil && view.status != .live)
+            let isLive = (view.status == .live)
 
             if isFirstSnapshot || !settings.autoDebugEnabled || flippedOn || isStartupStaleSeed {
-                if !isFirstSnapshot && !flippedOn && !isStartupStaleSeed && view.status == .live {
+                if isLive && !isFirstSnapshot && !isStartupStaleSeed {
                     if await inspectWatchingFailuresOnly(in: snapshot, clusterView: view, settings: settings) {
                         didMutate = true
                     }
                 }
-                if seedSeenEndedIDs(snapshot.ended.map(\.id), for: clusterID) {
+                let idsToSeed = seedableEndedIDs(
+                    in: snapshot,
+                    clusterID: clusterID,
+                    isLive: isLive
+                )
+                if seedSeenEndedIDs(idsToSeed, for: clusterID, initializeIfAbsent: true) {
                     didMutate = true
                 }
-            } else if view.status == .live {
+            } else if isLive {
                 if await inspectNewLiveFailures(in: snapshot, clusterView: view, settings: settings) {
                     didMutate = true
                 }
             }
 
-            if checkWatchingCompletions(for: clusterID, snapshot: snapshot) {
+            if await checkWatchingCompletions(
+                for: clusterID,
+                snapshot: snapshot,
+                isLive: isLive,
+                settings: settings
+            ) {
                 didMutate = true
             }
         }
@@ -312,10 +325,9 @@ public final class AutoDebugCoordinator: ObservableObject {
             applySuppressionAndPhase(at: index, phase: .skipped(reason: "Cancelled by user"))
             persistState()
 
-        case .debugging(_, _, let remoteRoundDir, _, _):
+        case .debugging:
             guard !inFlightSessionIDs.contains(sessionID),
-                  let clusterView = enabledLiveCluster(for: sessions[index].key.clusterID, in: clusters),
-                  let transport = await usableTransport(for: clusterView)
+                  let clusterView = enabledLiveCluster(for: sessions[index].key.clusterID, in: clusters)
             else {
                 return
             }
@@ -324,6 +336,13 @@ public final class AutoDebugCoordinator: ObservableObject {
             inFlightSessionIDs.insert(sessionID)
             defer { inFlightSessionIDs.remove(sessionID) }
 
+            guard let transport = await usableTransport(for: clusterView),
+                  let postProbeIndex = validSessionIndex(sessionID, expectedGeneration: expectedGeneration),
+                  case .debugging(_, _, let remoteRoundDir, _, _) = sessions[postProbeIndex].phase
+            else {
+                return
+            }
+
             let script = RemoteDebugRunner.cancelScript(remoteRoundDir: remoteRoundDir)
             do {
                 _ = try await transport.run(script, timeout: Self.remoteCommandTimeout)
@@ -331,9 +350,8 @@ public final class AutoDebugCoordinator: ObservableObject {
                 return
             }
 
-            guard let currentIndex = sessions.firstIndex(where: { $0.id == sessionID }),
-                  !sessions[currentIndex].isArchived,
-                  sessionGenerations[sessionID, default: 0] == expectedGeneration
+            guard let currentIndex = validSessionIndex(sessionID, expectedGeneration: expectedGeneration),
+                  case .debugging = sessions[currentIndex].phase
             else {
                 return
             }
@@ -355,9 +373,8 @@ public final class AutoDebugCoordinator: ObservableObject {
         guard let index = sessions.firstIndex(where: { $0.id == sessionID }),
               !sessions[index].isArchived,
               !inFlightSessionIDs.contains(sessionID),
-              case .awaitingBatchApproval(_, _, let remoteRoundDir, let summary) = sessions[index].phase,
-              let clusterView = enabledLiveCluster(for: sessions[index].key.clusterID, in: clusters),
-              let transport = await usableTransport(for: clusterView)
+              case .awaitingBatchApproval = sessions[index].phase,
+              let clusterView = enabledLiveCluster(for: sessions[index].key.clusterID, in: clusters)
         else {
             return
         }
@@ -366,29 +383,59 @@ public final class AutoDebugCoordinator: ObservableObject {
         inFlightSessionIDs.insert(sessionID)
         defer { inFlightSessionIDs.remove(sessionID) }
 
-        let approveScript = RemoteDebugRunner.approveBatchScript(remoteRoundDir: remoteRoundDir)
-        var submittedIDs: [String]
-        do {
-            let output = try await transport.run(approveScript, timeout: Self.batchApproveTimeout)
-            submittedIDs = try RemoteDebugRunner.parseBatchSubmitOutput(output)
-        } catch is ClusterError {
+        guard let transport = await usableTransport(for: clusterView),
+              let postProbeIndex = validSessionIndex(sessionID, expectedGeneration: expectedGeneration),
+              case .awaitingBatchApproval(_, let round, let remoteRoundDir, let summary) = sessions[postProbeIndex].phase
+        else {
             return
-        } catch {
-            guard let currentIndex = validSessionIndex(sessionID, expectedGeneration: expectedGeneration) else {
+        }
+
+        let initialAlreadySubmitted = isInitialBatchAlreadySubmitted(for: sessions[postProbeIndex], round: round)
+        var submittedIDs: [String] = []
+
+        if !initialAlreadySubmitted {
+            let approveScript = RemoteDebugRunner.approveBatchScript(remoteRoundDir: remoteRoundDir)
+            do {
+                let output = try await transport.run(approveScript, timeout: Self.batchApproveTimeout)
+                submittedIDs = try RemoteDebugRunner.parseBatchSubmitOutput(output)
+            } catch is ClusterError {
+                return
+            } catch {
+                guard let currentIndex = validSessionIndex(sessionID, expectedGeneration: expectedGeneration) else {
+                    return
+                }
+                let reason = "Batch resubmission failed: \(error.localizedDescription)"
+                applySuppressionAndPhase(at: currentIndex, phase: .needsHumanAttention(reason: reason))
+                await deliverOutcomeEmail(for: currentIndex, summary: summary, outcomeLabel: "failed", settings: settings)
+                persistState()
                 return
             }
-            let reason = "Batch resubmission failed: \(error.localizedDescription)"
-            applySuppressionAndPhase(at: currentIndex, phase: .needsHumanAttention(reason: reason))
-            await deliverOutcomeEmail(for: currentIndex, summary: summary, outcomeLabel: "failed", settings: settings)
-            persistState()
+        }
+
+        guard var currentIndex = validSessionIndex(sessionID, expectedGeneration: expectedGeneration),
+              case .awaitingBatchApproval = sessions[currentIndex].phase
+        else {
             return
         }
 
-        guard var currentIndex = validSessionIndex(sessionID, expectedGeneration: expectedGeneration) else {
-            return
+        let launchedSet: Set<String>
+        if let trackedLaunch = launchedTaskIDsBySession[sessionID] {
+            launchedSet = trackedLaunch
+        } else if initialAlreadySubmitted, let fixCompletedAt = sessions[currentIndex].fixCompletedAt {
+            launchedSet = Set(
+                sessions[currentIndex].attachedTasks
+                    .filter { task in
+                        let ts = task.endTime ?? task.submitTime
+                        return ts.map { $0 <= fixCompletedAt } ?? false
+                    }
+                    .map(\.jobID)
+            )
+        } else if !initialAlreadySubmitted {
+            launchedSet = Set(sessions[currentIndex].attachedTasks.map(\.jobID))
+        } else {
+            launchedSet = []
         }
 
-        let launchedSet = launchedTaskIDsBySession[sessionID] ?? Set(sessions[currentIndex].attachedTasks.map(\.jobID))
         let alreadySubmittedSources = resubmittedSourceJobIDsBySession[sessionID] ?? []
         let lateTasks = sessions[currentIndex].attachedTasks.filter {
             !launchedSet.contains($0.jobID) && !alreadySubmittedSources.contains($0.jobID)
@@ -411,6 +458,7 @@ public final class AutoDebugCoordinator: ObservableObject {
                         return
                     }
                     appendResubmittedJobIDs(submittedIDs, at: refreshedIndex)
+                    appendCurrentRoundWatchedJobIDs(submittedIDs, for: sessionID)
                     let reason = "Partial batch resubmission failed on late tasks: \(error.localizedDescription)"
                     applySuppressionAndPhase(at: refreshedIndex, phase: .needsHumanAttention(reason: reason))
                     await deliverOutcomeEmail(for: refreshedIndex, summary: summary, outcomeLabel: "failed", settings: settings)
@@ -420,13 +468,23 @@ public final class AutoDebugCoordinator: ObservableObject {
             }
         }
 
-        guard let refreshedIndex = validSessionIndex(sessionID, expectedGeneration: expectedGeneration) else {
+        guard let refreshedIndex = validSessionIndex(sessionID, expectedGeneration: expectedGeneration),
+              case .awaitingBatchApproval = sessions[refreshedIndex].phase
+        else {
             return
         }
         currentIndex = refreshedIndex
 
         appendResubmittedJobIDs(submittedIDs, at: currentIndex)
+        appendCurrentRoundWatchedJobIDs(submittedIDs, for: sessionID)
         recordResubmittedSourceJobIDs(sessions[currentIndex].attachedTasks.map(\.jobID), for: sessionID)
+        if !sessions[currentIndex].rounds.contains(where: { $0.round == round && $0.remoteRoundDir != nil }) {
+            var enriched = summary
+            if enriched.remoteRoundDir == nil {
+                enriched.remoteRoundDir = remoteRoundDir
+            }
+            sessions[currentIndex].rounds.append(enriched)
+        }
         sessions[currentIndex].phase = .watchingResubmitted
         sessions[currentIndex].updatedAt = now()
 
@@ -451,8 +509,8 @@ public final class AutoDebugCoordinator: ObservableObject {
         }
 
         guard let remoteRoundDir = roundDir,
-              let clusterView = enabledLiveCluster(for: sessions[index].key.clusterID, in: clusters),
-              let transport = await usableTransport(for: clusterView)
+              !remoteRoundDir.isEmpty,
+              let clusterView = enabledLiveCluster(for: sessions[index].key.clusterID, in: clusters)
         else {
             return
         }
@@ -460,6 +518,12 @@ public final class AutoDebugCoordinator: ObservableObject {
         let expectedGeneration = sessionGenerations[sessionID, default: 0]
         inFlightSessionIDs.insert(sessionID)
         defer { inFlightSessionIDs.remove(sessionID) }
+
+        guard let transport = await usableTransport(for: clusterView),
+              validSessionIndex(sessionID, expectedGeneration: expectedGeneration) != nil
+        else {
+            return
+        }
 
         do {
             _ = try await transport.run(
@@ -471,6 +535,9 @@ public final class AutoDebugCoordinator: ObservableObject {
         }
 
         guard let currentIndex = validSessionIndex(sessionID, expectedGeneration: expectedGeneration) else {
+            return
+        }
+        if case .skipped = sessions[currentIndex].phase {
             return
         }
         bumpGeneration(for: sessionID)
@@ -516,8 +583,15 @@ public final class AutoDebugCoordinator: ObservableObject {
     ) async {
         guard job.isManualDebugEligible,
               let clusterView = enabledLiveCluster(for: cluster.id, in: clusters),
-              let transport = await usableTransport(for: clusterView)
+              !(inFlightInspectionJobIDs[cluster.id]?.contains(job.id) ?? false)
         else {
+            return
+        }
+
+        inFlightInspectionJobIDs[cluster.id, default: []].insert(job.id)
+        defer { inFlightInspectionJobIDs[cluster.id]?.remove(job.id) }
+
+        guard let transport = await usableTransport(for: clusterView) else {
             return
         }
 
@@ -650,11 +724,10 @@ public final class AutoDebugCoordinator: ObservableObject {
         let watchedIDs = Set(
             sessions
                 .filter { !$0.isArchived && $0.key.clusterID == clusterID }
-                .compactMap { session -> [String]? in
-                    guard case .watchingResubmitted = session.phase else { return nil }
-                    return session.resubmittedJobIDs
+                .flatMap { session -> [String] in
+                    guard case .watchingResubmitted = session.phase else { return [] }
+                    return watchedJobIDsForCurrentRound(of: session)
                 }
-                .flatMap { $0 }
         )
         guard !watchedIDs.isEmpty else { return false }
 
@@ -676,23 +749,28 @@ public final class AutoDebugCoordinator: ObservableObject {
         clusterView: ClusterView,
         settings: AppSettings
     ) async -> Bool {
-        guard !jobs.isEmpty,
-              let transport = await usableTransport(for: clusterView)
-        else {
-            return false
-        }
+        guard !jobs.isEmpty else { return false }
 
         let clusterID = clusterView.config.id
         let jobIDs = jobs.map(\.id)
-        inFlightInspectionJobIDs[clusterID, default: []].formUnion(jobIDs)
+        let alreadyInFlight = inFlightInspectionJobIDs[clusterID] ?? []
+        let jobsToInspect = jobs.filter { !alreadyInFlight.contains($0.id) }
+        guard !jobsToInspect.isEmpty else { return false }
+
+        let inspectIDs = jobsToInspect.map(\.id)
+        inFlightInspectionJobIDs[clusterID, default: []].formUnion(inspectIDs)
         defer {
-            inFlightInspectionJobIDs[clusterID]?.subtract(jobIDs)
+            inFlightInspectionJobIDs[clusterID]?.subtract(inspectIDs)
+        }
+
+        guard let transport = await usableTransport(for: clusterView) else {
+            return false
         }
 
         let inspected: [InspectedJobResult]
         do {
             inspected = try await SlurmJobInspector.inspect(
-                jobs: jobs,
+                jobs: jobsToInspect,
                 username: clusterView.config.username,
                 transport: transport,
                 timeout: Self.remoteCommandTimeout
@@ -702,7 +780,8 @@ public final class AutoDebugCoordinator: ObservableObject {
             return false
         }
 
-        var didMutate = seedSeenEndedIDs(jobIDs, for: clusterID)
+        _ = jobIDs
+        var didMutate = seedSeenEndedIDs(inspectIDs, for: clusterID)
         let eligibleSpecs = inspected.compactMap { result -> FailedTaskSpec? in
             if case .eligible(let spec) = result {
                 return spec
@@ -865,6 +944,7 @@ public final class AutoDebugCoordinator: ObservableObject {
                     continue
                 }
                 appendResubmittedJobIDs(newJobIDs, at: currentIndex)
+                appendCurrentRoundWatchedJobIDs(newJobIDs, for: sessionID)
                 recordResubmittedSourceJobIDs(preFixTasks.map(\.jobID), for: sessionID)
                 sessions[currentIndex].updatedAt = now()
                 didMutate = true
@@ -916,6 +996,8 @@ public final class AutoDebugCoordinator: ObservableObject {
         if sessions[index].currentRound < sessions[index].maxRounds {
             sessions[index].currentRound += 1
             sessions[index].emailState = .pending
+            currentRoundWatchedJobIDsBySession[sessionID] = []
+            initialBatchAlreadySubmittedRoundBySession.removeValue(forKey: sessionID)
             let deadline: Date? = settings.autoDebugEnabled
                 ? now().addingTimeInterval(TimeInterval(max(0, settings.autoStartDelaySeconds)))
                 : nil
@@ -946,29 +1028,46 @@ public final class AutoDebugCoordinator: ObservableObject {
         return true
     }
 
-    private func checkWatchingCompletions(for clusterID: UUID, snapshot: ClusterSnapshot) -> Bool {
+    private func checkWatchingCompletions(
+        for clusterID: UUID,
+        snapshot: ClusterSnapshot,
+        isLive: Bool,
+        settings: AppSettings
+    ) async -> Bool {
         var didMutate = false
+        let seenSet = Set(seenEndedJobIDs[clusterID] ?? [])
+        let inFlightSet = inFlightInspectionJobIDs[clusterID] ?? []
+        let candidateIDs = sessions.compactMap { session -> UUID? in
+            guard !session.isArchived,
+                  session.key.clusterID == clusterID,
+                  case .watchingResubmitted = session.phase
+            else {
+                return nil
+            }
+            return session.id
+        }
 
-        for index in sessions.indices {
-            guard !sessions[index].isArchived,
+        for sessionID in candidateIDs {
+            guard let index = sessions.firstIndex(where: { $0.id == sessionID }),
+                  !sessions[index].isArchived,
                   sessions[index].key.clusterID == clusterID,
                   case .watchingResubmitted = sessions[index].phase
             else {
                 continue
             }
 
-            let resubmittedIDs = sessions[index].resubmittedJobIDs
-            guard !resubmittedIDs.isEmpty else { continue }
+            let watchedIDs = watchedJobIDsForCurrentRound(of: sessions[index])
+            guard !watchedIDs.isEmpty else { continue }
 
             let hasActiveMatch = snapshot.active.contains { activeJob in
-                Self.jobMatchesAnyResubmittedID(activeJob.id, resubmittedIDs: Set(resubmittedIDs))
+                Self.jobMatchesAnyResubmittedID(activeJob.id, resubmittedIDs: Set(watchedIDs))
             }
             if hasActiveMatch { continue }
 
             var allIDsHaveCompletedMatch = true
             var nonCompletedEndedMatch: EndedJob?
 
-            for rid in resubmittedIDs {
+            for rid in watchedIDs {
                 let matchingEnded = snapshot.ended.filter {
                     Self.jobMatchesSingleResubmittedID($0.id, resubmittedID: rid)
                 }
@@ -983,9 +1082,25 @@ public final class AutoDebugCoordinator: ObservableObject {
             }
 
             if let abnormal = nonCompletedEndedMatch {
+                // Never jump straight to `.needsHumanAttention` if cluster isn't live or an eligible
+                // bug failure hasn't finished inspection yet (so Round 2 recovery runs once `.live`).
+                guard isLive else { continue }
+                if abnormal.isAutoDebugEligibleBugFailure,
+                   !seenSet.contains(abnormal.id) || inFlightSet.contains(abnormal.id) {
+                    continue
+                }
                 let stateLabel = abnormal.rawState ?? abnormal.state.rawValue.uppercased()
                 let reason = "Resubmitted job \(abnormal.id) ended with \(stateLabel)"
                 applySuppressionAndPhase(at: index, phase: .needsHumanAttention(reason: reason))
+                await deliverOutcomeEmail(
+                    for: index,
+                    summary: sessions[index].rounds.last,
+                    outcomeLabel: "needs human attention",
+                    settings: settings
+                )
+                if let refreshed = sessions.firstIndex(where: { $0.id == sessionID }) {
+                    sessions[refreshed].updatedAt = now()
+                }
                 didMutate = true
                 continue
             }
@@ -1220,6 +1335,8 @@ public final class AutoDebugCoordinator: ObservableObject {
             sessions[initialIndex].rounds.append(summary)
             sessions[initialIndex].fixCompletedAt = summary.completedAt
             appendResubmittedJobIDs(resubmittedJobIDs, at: initialIndex)
+            currentRoundWatchedJobIDsBySession[sessionID] = resubmittedJobIDs
+            initialBatchAlreadySubmittedRoundBySession[sessionID] = round
 
             let launchedSet = launchedTaskIDsBySession[sessionID] ?? Set(sessions[initialIndex].attachedTasks.map(\.jobID))
             recordResubmittedSourceJobIDs(Array(launchedSet), for: sessionID)
@@ -1264,6 +1381,7 @@ public final class AutoDebugCoordinator: ObservableObject {
                             return false
                         }
                         appendResubmittedJobIDs(lateIDs, at: refreshedIndex)
+                        appendCurrentRoundWatchedJobIDs(lateIDs, for: sessionID)
                         recordResubmittedSourceJobIDs(latePreFixTasks.map(\.jobID), for: sessionID)
                     } catch {
                         guard let refreshedIndex = validSessionIndex(sessionID, expectedGeneration: expectedGeneration) else {
@@ -1287,6 +1405,8 @@ public final class AutoDebugCoordinator: ObservableObject {
 
         case .awaitingBatchApproval(var summary):
             enrichSummary(&summary, metadata: metadata, remoteRoundDir: remoteRoundDir)
+            initialBatchAlreadySubmittedRoundBySession.removeValue(forKey: sessionID)
+            currentRoundWatchedJobIDsBySession[sessionID] = []
             sessions[initialIndex].rounds.append(summary)
             sessions[initialIndex].fixCompletedAt = summary.completedAt
             sessions[initialIndex].phase = .awaitingBatchApproval(
@@ -1501,6 +1621,9 @@ public final class AutoDebugCoordinator: ObservableObject {
         }
         sessions[index].suppressedArrayMasterIDs = masterIDs.sorted()
         sessions[index].phase = phase
+        if case .needsHumanAttention = phase {
+            sessions[index].emailState = .pending
+        }
         sessions[index].updatedAt = currentNow
     }
 
@@ -1616,13 +1739,88 @@ public final class AutoDebugCoordinator: ObservableObject {
         }
     }
 
+    private func appendCurrentRoundWatchedJobIDs(_ newIDs: [String], for sessionID: UUID) {
+        var existing = currentRoundWatchedJobIDsBySession[sessionID] ?? []
+        for jobID in newIDs where !jobID.isEmpty && !existing.contains(jobID) {
+            existing.append(jobID)
+        }
+        currentRoundWatchedJobIDsBySession[sessionID] = existing
+    }
+
+    private func watchedJobIDsForCurrentRound(of session: DebugSession) -> [String] {
+        if let tracked = currentRoundWatchedJobIDsBySession[session.id], !tracked.isEmpty {
+            return tracked
+        }
+        if session.currentRound > 1 {
+            let failedTaskJobIDs = Set(session.attachedTasks.map(\.jobID))
+            let failedMasterIDs = Set(session.attachedTasks.compactMap(\.arrayMasterID))
+            let currentCandidates = session.resubmittedJobIDs.filter { rid in
+                !failedTaskJobIDs.contains(rid) && !failedMasterIDs.contains(rid)
+            }
+            if !currentCandidates.isEmpty {
+                return currentCandidates
+            }
+        }
+        return session.resubmittedJobIDs
+    }
+
+    private func isInitialBatchAlreadySubmitted(for session: DebugSession, round: Int) -> Bool {
+        if initialBatchAlreadySubmittedRoundBySession[session.id] == round {
+            return true
+        }
+        if round == 1 {
+            return !session.resubmittedJobIDs.isEmpty
+        }
+        let failedTaskJobIDs = Set(session.attachedTasks.map(\.jobID))
+        let failedMasterIDs = Set(session.attachedTasks.compactMap(\.arrayMasterID))
+        let currentCandidates = session.resubmittedJobIDs.filter { rid in
+            !failedTaskJobIDs.contains(rid) && !failedMasterIDs.contains(rid)
+        }
+        return !currentCandidates.isEmpty
+    }
+
     private func recordResubmittedSourceJobIDs(_ jobIDs: [String], for sessionID: UUID) {
         resubmittedSourceJobIDsBySession[sessionID, default: []].formUnion(jobIDs)
     }
 
-    private func seedSeenEndedIDs(_ newIDs: [String], for clusterID: UUID) -> Bool {
+    private func seedableEndedIDs(
+        in snapshot: ClusterSnapshot,
+        clusterID: UUID,
+        isLive: Bool
+    ) -> [String] {
+        let allIDs = snapshot.ended.map(\.id)
+        guard !isLive else { return allIDs }
+
+        let watchedBugResubmittedIDs = Set(
+            sessions
+                .filter { !$0.isArchived && $0.key.clusterID == clusterID }
+                .flatMap { session -> [String] in
+                    guard case .watchingResubmitted = session.phase else { return [] }
+                    return watchedJobIDsForCurrentRound(of: session)
+                }
+        )
+        guard !watchedBugResubmittedIDs.isEmpty else { return allIDs }
+
+        // Keep unseen failed resubmitted jobs unseeded while offline so the next `.live` poll can inspect them.
+        return snapshot.ended.compactMap { job in
+            if job.isAutoDebugEligibleBugFailure,
+               Self.jobMatchesAnyResubmittedID(job.id, resubmittedIDs: watchedBugResubmittedIDs) {
+                return nil
+            }
+            return job.id
+        }
+    }
+
+    private func seedSeenEndedIDs(
+        _ newIDs: [String],
+        for clusterID: UUID,
+        initializeIfAbsent: Bool = true
+    ) -> Bool {
         var existing = seenEndedJobIDs[clusterID] ?? []
         let hadEntry = (seenEndedJobIDs[clusterID] != nil)
+        guard initializeIfAbsent || hadEntry || !newIDs.isEmpty else {
+            return false
+        }
         var existingSet = Set(existing)
         var changed = !hadEntry
 
