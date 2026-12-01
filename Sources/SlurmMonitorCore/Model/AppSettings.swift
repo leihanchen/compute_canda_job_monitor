@@ -41,7 +41,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         showInDock: Bool = true,
         autoDebugEnabled: Bool = false,
         defaultCodingAgent: CodingAgentKind = .codex,
-        autoStartDelaySeconds: Int = 180,
+        autoStartDelaySeconds: Int = 0,
         maxAutoDebugRounds: Int = 2,
         allowUnsandboxedCodex: Bool = false,
         notificationEmail: String = "",

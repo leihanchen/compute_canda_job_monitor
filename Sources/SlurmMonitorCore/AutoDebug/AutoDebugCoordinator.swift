@@ -5,16 +5,23 @@ import Foundation
 public struct AutoDebugNotification: Equatable, Sendable {
     public var title: String
     public var body: String
-    public var sessionID: UUID
+    public var sessionID: UUID?
+    public var promptsToDebug: Bool
 
-    public init(title: String, body: String, sessionID: UUID) {
+    public init(
+        title: String,
+        body: String,
+        sessionID: UUID? = nil,
+        promptsToDebug: Bool = false
+    ) {
         self.title = title
         self.body = body
         self.sessionID = sessionID
+        self.promptsToDebug = promptsToDebug
     }
 }
 
-/// `@MainActor` orchestrator driving failed-job detection, 3-minute choice timers,
+/// `@MainActor` orchestrator driving failed-job detection, immediate automatic debugging or user prompts,
 /// remote coding agent runs, Slurm `.sbatch` lineage tracking, `[Skip]` suppression, and `himalaya` emails.
 @MainActor
 public final class AutoDebugCoordinator: ObservableObject {
@@ -34,7 +41,7 @@ public final class AutoDebugCoordinator: ObservableObject {
 
     private var seenEndedJobIDs: [UUID: [String]] = [:]
     private var activeSnapshotEndedIDs: [UUID: Set<String>] = [:]
-    private var previousAutoDebugEnabled: Bool?
+    private var hasCompletedInitialReconcile = false
     private var inFlightInspectionJobIDs: [UUID: Set<String>] = [:]
     private var inFlightSessionIDs: Set<UUID> = []
     private var inFlightEmailSessionIDs: Set<UUID> = []
@@ -111,14 +118,21 @@ public final class AutoDebugCoordinator: ObservableObject {
 
         let loaded = (try? store.load()) ?? PersistedDebugState()
         self.seenEndedJobIDs = loaded.seenEndedJobIDs
-        // Recover any transient `.preflightChecking` interrupted by an app restart.
+        // Recover transient `.preflightChecking` interrupted by restart and strip any legacy countdown deadlines.
         self.sessions = loaded.sessions.map { session in
-            guard !session.isArchived, case .preflightChecking(let agent) = session.phase else {
+            guard !session.isArchived else { return session }
+            switch session.phase {
+            case .preflightChecking(let agent):
+                var recovered = session
+                recovered.phase = .waitingForClusterLogin(selectedAgent: agent)
+                return recovered
+            case .awaitingUserChoice(let deadline, let isManual) where deadline != nil:
+                var recovered = session
+                recovered.phase = .awaitingUserChoice(deadline: nil, isManual: isManual)
+                return recovered
+            default:
                 return session
             }
-            var recovered = session
-            recovered.phase = .waitingForClusterLogin(selectedAgent: agent)
-            return recovered
         }
     }
 
@@ -134,31 +148,21 @@ public final class AutoDebugCoordinator: ObservableObject {
             }
         }
 
-        if pauseAutomaticCountdownsIfDisabled(settings: settings) {
+        if clearAnyLegacyCountdowns() {
             didMutate = true
         }
 
-        if await processExpiredCountdowns(clusters: clusters, settings: settings) {
-            didMutate = true
-        }
-
-        let wasEnabled = previousAutoDebugEnabled
-        let flippedOn = (wasEnabled == false && settings.autoDebugEnabled == true)
-        previousAutoDebugEnabled = settings.autoDebugEnabled
+        let isInitialReconcile = !hasCompletedInitialReconcile
+        hasCompletedInitialReconcile = true
 
         for view in clusters where view.config.enabled {
             guard let snapshot = view.snapshot else { continue }
             let clusterID = view.config.id
             let isFirstSnapshot = (seenEndedJobIDs[clusterID] == nil)
-            let isStartupStaleSeed = (wasEnabled == nil && view.status != .live)
             let isLive = (view.status == .live)
+            let isStartupStaleSeed = (isInitialReconcile && !isLive)
 
-            if isFirstSnapshot || !settings.autoDebugEnabled || flippedOn || isStartupStaleSeed {
-                if isLive && !isFirstSnapshot && !isStartupStaleSeed {
-                    if await inspectWatchingFailuresOnly(in: snapshot, clusterView: view, settings: settings) {
-                        didMutate = true
-                    }
-                }
+            if isFirstSnapshot || isStartupStaleSeed {
                 let idsToSeed = seedableEndedIDs(
                     in: snapshot,
                     clusterID: clusterID,
@@ -192,13 +196,10 @@ public final class AutoDebugCoordinator: ObservableObject {
         }
     }
 
-    /// Evaluates expired `awaitingUserChoice` timers and launches waiting sessions when clusters become `.live`.
+    /// Clears any legacy choice deadlines and launches waiting sessions when clusters become `.live`.
     public func tick(clusters: [ClusterView], settings: AppSettings) async {
         var didMutate = false
-        if pauseAutomaticCountdownsIfDisabled(settings: settings) {
-            didMutate = true
-        }
-        if await processExpiredCountdowns(clusters: clusters, settings: settings) {
+        if clearAnyLegacyCountdowns() {
             didMutate = true
         }
         if await resumeWaitingForClusterLogin(clusters: clusters, settings: settings) {
@@ -742,8 +743,14 @@ public final class AutoDebugCoordinator: ObservableObject {
         guard !unseen.isEmpty else { return false }
 
         let eligibleJobs = unseen.filter(\.isAutoDebugEligibleBugFailure)
-        let nonEligibleIDs = unseen.filter { !$0.isAutoDebugEligibleBugFailure }.map(\.id)
-        var didMutate = seedSeenEndedIDs(nonEligibleIDs, for: clusterID)
+        let nonEligibleJobs = unseen.filter { !$0.isAutoDebugEligibleBugFailure }
+        var didMutate = seedSeenEndedIDs(nonEligibleJobs.map(\.id), for: clusterID)
+
+        let watchedIDs = activeWatchedJobIDs(for: clusterID)
+        let nonAutoDebugFailures = nonEligibleJobs.filter { isNonAutoDebugFailure($0, watchedIDs: watchedIDs) }
+        if !nonAutoDebugFailures.isEmpty {
+            notifyNonAutoDebugFailures(nonAutoDebugFailures, clusterName: clusterView.config.name)
+        }
 
         guard !eligibleJobs.isEmpty else { return didMutate }
 
@@ -751,35 +758,6 @@ public final class AutoDebugCoordinator: ObservableObject {
             didMutate = true
         }
         return didMutate
-    }
-
-    private func inspectWatchingFailuresOnly(
-        in snapshot: ClusterSnapshot,
-        clusterView: ClusterView,
-        settings: AppSettings
-    ) async -> Bool {
-        let clusterID = clusterView.config.id
-        let watchedIDs = Set(
-            sessions
-                .filter { !$0.isArchived && $0.key.clusterID == clusterID }
-                .flatMap { session -> [String] in
-                    guard case .watchingResubmitted = session.phase else { return [] }
-                    return watchedJobIDsForCurrentRound(of: session)
-                }
-        )
-        guard !watchedIDs.isEmpty else { return false }
-
-        let seenSet = Set(seenEndedJobIDs[clusterID] ?? [])
-        let inFlightSet = inFlightInspectionJobIDs[clusterID] ?? []
-        let matchingFailures = snapshot.ended.filter { job in
-            !seenSet.contains(job.id)
-                && !inFlightSet.contains(job.id)
-                && job.isAutoDebugEligibleBugFailure
-                && Self.jobMatchesAnyResubmittedID(job.id, resubmittedIDs: watchedIDs)
-        }
-        guard !matchingFailures.isEmpty else { return false }
-
-        return await inspectAndRoute(jobs: matchingFailures, clusterView: clusterView, settings: settings)
     }
 
     private func inspectAndRoute(
@@ -790,7 +768,6 @@ public final class AutoDebugCoordinator: ObservableObject {
         guard !jobs.isEmpty else { return false }
 
         let clusterID = clusterView.config.id
-        let jobIDs = jobs.map(\.id)
         let alreadyInFlight = inFlightInspectionJobIDs[clusterID] ?? []
         let jobsToInspect = jobs.filter { !alreadyInFlight.contains($0.id) }
         guard !jobsToInspect.isEmpty else { return false }
@@ -818,13 +795,26 @@ public final class AutoDebugCoordinator: ObservableObject {
             return false
         }
 
-        _ = jobIDs
         var didMutate = seedSeenEndedIDs(inspectIDs, for: clusterID)
-        let eligibleSpecs = inspected.compactMap { result -> FailedTaskSpec? in
-            if case .eligible(let spec) = result {
-                return spec
+        let jobsByID = Dictionary(jobsToInspect.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let watchedIDs = activeWatchedJobIDs(for: clusterID)
+
+        var eligibleSpecs: [FailedTaskSpec] = []
+        var ineligibleFailures: [(job: EndedJob, reason: String)] = []
+        for result in inspected {
+            switch result {
+            case .eligible(let spec):
+                eligibleSpecs.append(spec)
+            case .ineligible(let jobID, let reason):
+                if !Self.jobMatchesAnyResubmittedID(jobID, resubmittedIDs: watchedIDs),
+                   let endedJob = jobsByID[jobID] {
+                    ineligibleFailures.append((endedJob, reason))
+                }
             }
-            return nil
+        }
+
+        if !ineligibleFailures.isEmpty {
+            notifyIneligibleFailures(ineligibleFailures, clusterName: clusterView.config.name)
         }
 
         if !eligibleSpecs.isEmpty {
@@ -842,6 +832,8 @@ public final class AutoDebugCoordinator: ObservableObject {
         settings: AppSettings
     ) async -> Bool {
         var didMutate = false
+        var newlyCreatedSessionIDs: [UUID] = []
+        var reopenedRoundTwoSessionIDs: [UUID] = []
         var pendingDirectResubmitsBySession: [UUID: [FailedTaskSpec]] = [:]
         var pendingNeedsHumanAttentionEmails: [(sessionID: UUID, reason: String)] = []
 
@@ -870,7 +862,11 @@ public final class AutoDebugCoordinator: ObservableObject {
                 switch sessions[openIndex].phase {
                 case .watchingResubmitted:
                     if isPostFix(task, in: sessions[openIndex]) {
-                        if handlePostFixFailure(task, at: openIndex, settings: settings) {
+                        if handlePostFixFailure(
+                            task,
+                            at: openIndex,
+                            reopenedRoundTwoSessionIDs: &reopenedRoundTwoSessionIDs
+                        ) {
                             let reason: String
                             if case .needsHumanAttention(let r) = sessions[openIndex].phase {
                                 reason = r
@@ -885,7 +881,11 @@ public final class AutoDebugCoordinator: ObservableObject {
 
                 case .awaitingBatchApproval:
                     if isPostFix(task, in: sessions[openIndex]) {
-                        if handlePostFixFailure(task, at: openIndex, settings: settings) {
+                        if handlePostFixFailure(
+                            task,
+                            at: openIndex,
+                            reopenedRoundTwoSessionIDs: &reopenedRoundTwoSessionIDs
+                        ) {
                             let reason: String
                             if case .needsHumanAttention(let r) = sessions[openIndex].phase {
                                 reason = r
@@ -908,7 +908,6 @@ public final class AutoDebugCoordinator: ObservableObject {
             archivePriorStoppedOrTerminalSessions(for: key)
 
             let currentNow = now()
-            let delay = TimeInterval(max(0, settings.autoStartDelaySeconds))
             let newSession = DebugSession(
                 key: key,
                 clusterName: clusterView.config.name,
@@ -917,20 +916,82 @@ public final class AutoDebugCoordinator: ObservableObject {
                 editRoot: task.editRoot,
                 currentRound: 1,
                 maxRounds: max(1, settings.maxAutoDebugRounds),
-                phase: .awaitingUserChoice(deadline: currentNow.addingTimeInterval(delay), isManual: false),
+                phase: .awaitingUserChoice(deadline: nil, isManual: false),
                 attachedTasks: [task],
                 emailState: .pending,
                 createdAt: currentNow,
                 updatedAt: currentNow
             )
             sessions.append(newSession)
-            notifier(
-                AutoDebugNotification(
-                    title: "Job failed on \(clusterView.config.name)",
-                    body: "\(key.scriptDisplayName) (\(task.jobID), exit \(task.exitCode)) — choose Codex or Grok Build",
-                    sessionID: newSession.id
+            newlyCreatedSessionIDs.append(newSession.id)
+            didMutate = true
+        }
+
+        for sessionID in newlyCreatedSessionIDs {
+            guard let index = sessions.firstIndex(where: { $0.id == sessionID }),
+                  !sessions[index].isArchived,
+                  case .awaitingUserChoice = sessions[index].phase
+            else {
+                continue
+            }
+            let summaryText = Self.taskSummaryText(for: sessions[index])
+            if settings.autoDebugEnabled {
+                let agent = settings.defaultCodingAgent
+                notifier(
+                    AutoDebugNotification(
+                        title: "Job failed on \(clusterView.config.name)",
+                        body: "\(summaryText) — automatic debugging triggered with \(agent.displayName).",
+                        sessionID: sessionID,
+                        promptsToDebug: false
+                    )
                 )
-            )
+                await startAgent(sessionID: sessionID, agent: agent, clusterView: clusterView, settings: settings)
+            } else {
+                notifier(
+                    AutoDebugNotification(
+                        title: "Job failed on \(clusterView.config.name)",
+                        body: "\(summaryText) — automatic debugging not triggered. Choose Codex or Grok Build to debug.",
+                        sessionID: sessionID,
+                        promptsToDebug: true
+                    )
+                )
+            }
+            didMutate = true
+        }
+
+        for sessionID in reopenedRoundTwoSessionIDs {
+            guard let index = sessions.firstIndex(where: { $0.id == sessionID }),
+                  !sessions[index].isArchived,
+                  case .awaitingUserChoice = sessions[index].phase
+            else {
+                continue
+            }
+            let round = sessions[index].currentRound
+            let maxRounds = sessions[index].maxRounds
+            let lastTask = sessions[index].attachedTasks.last
+            let jobID = lastTask?.jobID ?? "job"
+            let exitCode = lastTask?.exitCode ?? "?"
+            if settings.autoDebugEnabled {
+                let agent = sessions[index].rounds.last?.agent ?? settings.defaultCodingAgent
+                notifier(
+                    AutoDebugNotification(
+                        title: "Resubmitted job failed on \(sessions[index].clusterName)",
+                        body: "\(sessions[index].key.scriptDisplayName) (\(jobID), exit \(exitCode)) — Round \(round)/\(maxRounds) automatic debugging triggered with \(agent.displayName).",
+                        sessionID: sessionID,
+                        promptsToDebug: false
+                    )
+                )
+                await startAgent(sessionID: sessionID, agent: agent, clusterView: clusterView, settings: settings)
+            } else {
+                notifier(
+                    AutoDebugNotification(
+                        title: "Resubmitted job failed on \(sessions[index].clusterName)",
+                        body: "\(sessions[index].key.scriptDisplayName) (\(jobID), exit \(exitCode)) — Round \(round)/\(maxRounds) (automatic debugging not triggered). Choose Codex or Grok Build to continue.",
+                        sessionID: sessionID,
+                        promptsToDebug: true
+                    )
+                )
+            }
             didMutate = true
         }
 
@@ -1037,7 +1098,7 @@ public final class AutoDebugCoordinator: ObservableObject {
     private func handlePostFixFailure(
         _ task: FailedTaskSpec,
         at index: Int,
-        settings: AppSettings
+        reopenedRoundTwoSessionIDs: inout [UUID]
     ) -> Bool {
         let sessionID = sessions[index].id
         if sessions[index].currentRound < sessions[index].maxRounds {
@@ -1045,21 +1106,11 @@ public final class AutoDebugCoordinator: ObservableObject {
             sessions[index].emailState = .pending
             currentRoundWatchedJobIDsBySession[sessionID] = []
             initialBatchAlreadySubmittedRoundBySession.removeValue(forKey: sessionID)
-            let deadline: Date? = settings.autoDebugEnabled
-                ? now().addingTimeInterval(TimeInterval(max(0, settings.autoStartDelaySeconds)))
-                : nil
-            sessions[index].phase = .awaitingUserChoice(
-                deadline: deadline,
-                isManual: !settings.autoDebugEnabled
-            )
+            sessions[index].phase = .awaitingUserChoice(deadline: nil, isManual: false)
             sessions[index].updatedAt = now()
-            notifier(
-                AutoDebugNotification(
-                    title: "Resubmitted job failed on \(sessions[index].clusterName)",
-                    body: "\(sessions[index].key.scriptDisplayName) (\(task.jobID), exit \(task.exitCode)) — Round \(sessions[index].currentRound) of \(sessions[index].maxRounds)",
-                    sessionID: sessionID
-                )
-            )
+            if !reopenedRoundTwoSessionIDs.contains(sessionID) {
+                reopenedRoundTwoSessionIDs.append(sessionID)
+            }
             return false
         }
 
@@ -1073,6 +1124,90 @@ public final class AutoDebugCoordinator: ObservableObject {
             )
         )
         return true
+    }
+
+    private func activeWatchedJobIDs(for clusterID: UUID) -> Set<String> {
+        Set(
+            sessions
+                .filter { !$0.isArchived && $0.key.clusterID == clusterID }
+                .flatMap { session -> [String] in
+                    guard case .watchingResubmitted = session.phase else { return [] }
+                    return watchedJobIDsForCurrentRound(of: session)
+                }
+        )
+    }
+
+    private func isNonAutoDebugFailure(_ job: EndedJob, watchedIDs: Set<String>) -> Bool {
+        guard !job.isAutoDebugEligibleBugFailure,
+              !Self.jobMatchesAnyResubmittedID(job.id, resubmittedIDs: watchedIDs),
+              job.state == .failed || job.state == .timeout || job.state == .outOfMemory
+        else {
+            return false
+        }
+        if job.rawStatePrimaryToken == "FAILED"
+            && job.exitCode.trimmingCharacters(in: .whitespacesAndNewlines) == "0:0" {
+            return false
+        }
+        return true
+    }
+
+    private func notifyNonAutoDebugFailures(_ jobs: [EndedJob], clusterName: String) {
+        guard let first = jobs.first else { return }
+        let stateLabel = first.rawState ?? first.state.rawValue.uppercased()
+        if jobs.count == 1 {
+            notifier(
+                AutoDebugNotification(
+                    title: "Job failed on \(clusterName)",
+                    body: "\(first.name) (\(first.id), \(stateLabel)) — automatic debugging not triggered.",
+                    sessionID: nil,
+                    promptsToDebug: false
+                )
+            )
+        } else {
+            notifier(
+                AutoDebugNotification(
+                    title: "\(jobs.count) jobs failed on \(clusterName)",
+                    body: "\(first.name) (\(first.id), \(stateLabel)) and \(jobs.count - 1) more — automatic debugging not triggered.",
+                    sessionID: nil,
+                    promptsToDebug: false
+                )
+            )
+        }
+    }
+
+    private func notifyIneligibleFailures(_ failures: [(job: EndedJob, reason: String)], clusterName: String) {
+        guard let first = failures.first else { return }
+        if failures.count == 1 {
+            notifier(
+                AutoDebugNotification(
+                    title: "Job failed on \(clusterName)",
+                    body: "\(first.job.name) (\(first.job.id), exit \(first.job.exitCode)) — automatic debugging not triggered (\(first.reason)).",
+                    sessionID: nil,
+                    promptsToDebug: false
+                )
+            )
+        } else {
+            notifier(
+                AutoDebugNotification(
+                    title: "\(failures.count) jobs failed on \(clusterName)",
+                    body: "\(first.job.name) (\(first.job.id), exit \(first.job.exitCode)) and \(failures.count - 1) more — automatic debugging not triggered (\(first.reason)).",
+                    sessionID: nil,
+                    promptsToDebug: false
+                )
+            )
+        }
+    }
+
+    private static func taskSummaryText(for session: DebugSession) -> String {
+        let name = session.key.scriptDisplayName
+        let tasks = session.attachedTasks
+        guard let first = tasks.first else {
+            return name
+        }
+        if tasks.count == 1 {
+            return "\(name) (\(first.jobID), exit \(first.exitCode))"
+        }
+        return "\(name) (\(tasks.count) tasks: \(first.jobID)…, exit \(first.exitCode))"
     }
 
     private func checkWatchingCompletions(
@@ -1138,7 +1273,16 @@ public final class AutoDebugCoordinator: ObservableObject {
                 }
                 let stateLabel = abnormal.rawState ?? abnormal.state.rawValue.uppercased()
                 let reason = "Resubmitted job \(abnormal.id) ended with \(stateLabel)"
+                let clusterName = sessions[index].clusterName
+                let scriptDisplayName = sessions[index].key.scriptDisplayName
                 applySuppressionAndPhase(at: index, phase: .needsHumanAttention(reason: reason))
+                notifier(
+                    AutoDebugNotification(
+                        title: "Needs attention on \(clusterName)",
+                        body: "\(scriptDisplayName): \(reason)",
+                        sessionID: sessionID
+                    )
+                )
                 await deliverOutcomeEmail(
                     for: index,
                     summary: sessions[index].rounds.last,
@@ -1162,52 +1306,16 @@ public final class AutoDebugCoordinator: ObservableObject {
         return didMutate
     }
 
-    // MARK: - Countdown & Launch Helpers
+    // MARK: - Launch & Recovery Helpers
 
-    private func pauseAutomaticCountdownsIfDisabled(settings: AppSettings) -> Bool {
-        guard !settings.autoDebugEnabled else { return false }
+    private func clearAnyLegacyCountdowns() -> Bool {
         var didMutate = false
         let currentNow = now()
         for index in sessions.indices where !sessions[index].isArchived {
-            if case .awaitingUserChoice(let deadline, false) = sessions[index].phase, deadline != nil {
-                sessions[index].phase = .awaitingUserChoice(deadline: nil, isManual: true)
+            if case .awaitingUserChoice(let deadline?, let isManual) = sessions[index].phase {
+                _ = deadline
+                sessions[index].phase = .awaitingUserChoice(deadline: nil, isManual: isManual)
                 sessions[index].updatedAt = currentNow
-                didMutate = true
-            }
-        }
-        return didMutate
-    }
-
-    private func processExpiredCountdowns(clusters: [ClusterView], settings: AppSettings) async -> Bool {
-        guard settings.autoDebugEnabled else { return false }
-        let currentNow = now()
-        let expiredIDs = sessions.compactMap { session -> UUID? in
-            guard !session.isArchived,
-                  !inFlightSessionIDs.contains(session.id),
-                  case .awaitingUserChoice(let deadline?, false) = session.phase,
-                  deadline <= currentNow
-            else {
-                return nil
-            }
-            return session.id
-        }
-
-        var didMutate = false
-        for sessionID in expiredIDs {
-            guard let index = sessions.firstIndex(where: { $0.id == sessionID }),
-                  !sessions[index].isArchived,
-                  case .awaitingUserChoice(let deadline?, false) = sessions[index].phase,
-                  deadline <= now()
-            else {
-                continue
-            }
-
-            let agent = settings.defaultCodingAgent
-            if let clusterView = enabledLiveCluster(for: sessions[index].key.clusterID, in: clusters) {
-                await startAgent(sessionID: sessionID, agent: agent, clusterView: clusterView, settings: settings)
-                didMutate = true
-            } else {
-                transitionToWaitingForClusterLogin(at: index, agent: agent)
                 didMutate = true
             }
         }

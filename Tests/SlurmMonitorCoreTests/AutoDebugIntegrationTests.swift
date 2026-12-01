@@ -214,6 +214,8 @@ private func formatLocalSlurmTimestamp(_ date: Date) -> String {
     #expect(notifications.items.isEmpty)
 
     // 2. Refresh 2 adds FAILED "777_0" + NODE_FAIL "778".
+    // With autoDebugEnabled == true, "777_0" immediately launches Codex (no countdown) and emits a triggered notification,
+    // while "778" (NODE_FAIL) emits an "automatic debugging not triggered" notification.
     clock.advance(by: 60)
     slurmResponder.slurmOutput = """
     @@ACTIVE
@@ -229,19 +231,15 @@ private func formatLocalSlurmTimestamp(_ date: Date) -> String {
 
     #expect(coordinator.sessions.count == 1)
     #expect(coordinator.sessions[0].attachedTasks.map(\.jobID) == ["777_0"])
-    #expect(notifications.items.count == 1)
-    #expect(coordinator.hasPendingCountdowns == true)
-    #expect(coordinator.attentionCount == 1)
-    #expect(!transport.scripts.contains(where: { $0.contains("778") }))
-
-    // 3. Advance clock +181s -> call coordinator.tick(...) -> preflight + launch run on FakeTransport.
-    clock.advance(by: 181)
-    await coordinator.tick(clusters: model.clusters, settings: settings)
-
+    #expect(notifications.items.count == 2)
+    #expect(notifications.items.contains(where: { $0.sessionID == nil && !$0.promptsToDebug && $0.body.contains("778") && $0.body.contains("automatic debugging not triggered") }))
+    #expect(notifications.items.contains(where: { $0.sessionID == coordinator.sessions[0].id && !$0.promptsToDebug && $0.body.contains("automatic debugging triggered with Codex") }))
     #expect(transport.scripts.contains(where: { $0.contains("command -v codex") }))
     #expect(transport.scripts.contains(where: { $0.contains("nohup bash") }))
     #expect(coordinator.hasPendingCountdowns == false)
     #expect(coordinator.hasActiveRemoteRuns == true)
+    #expect(coordinator.attentionCount == 1)
+    #expect(!transport.scripts.contains(where: { $0.contains("778") }))
     if case .debugging(let agent, let round, let dir, let pid, _) = coordinator.sessions[0].phase {
         #expect(agent == .codex)
         #expect(round == 1)

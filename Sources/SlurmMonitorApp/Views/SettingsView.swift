@@ -93,9 +93,9 @@ struct SettingsView: View {
                 .font(.subheadline.weight(.semibold))
 
             VStack(alignment: .leading, spacing: 4) {
-                Toggle("Auto-debug failed jobs", isOn: $env.settings.autoDebugEnabled)
+                Toggle("Automatic debugging", isOn: $env.settings.autoDebugEnabled)
                 Text(
-                    "Detects new non-hardware job failures, prompts for Codex or Grok Build, and auto-runs on the cluster after the timeout."
+                    "When checked, failed scripts immediately trigger your default coding agent on the cluster (no countdown). When unchecked, Slurm Monitor notifies you when a job fails so you can choose whether to debug."
                 )
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -112,16 +112,6 @@ struct SettingsView: View {
                 }
                 .labelsHidden()
                 .frame(width: 130)
-            }
-
-            Stepper(value: choiceTimeoutMinutesBinding, in: 1...10) {
-                HStack {
-                    Text("Choice timeout")
-                    Spacer()
-                    Text("\(choiceTimeoutMinutesBinding.wrappedValue) min")
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                }
             }
 
             Stepper(value: maxRoundsBinding, in: 1...3) {
@@ -197,17 +187,6 @@ struct SettingsView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-    }
-
-    private var choiceTimeoutMinutesBinding: Binding<Int> {
-        Binding(
-            get: {
-                max(1, min(10, Int((Double(env.settings.autoStartDelaySeconds) / 60.0).rounded())))
-            },
-            set: { newMinutes in
-                env.settings.autoStartDelaySeconds = max(1, min(10, newMinutes)) * 60
-            }
-        )
     }
 
     private var maxRoundsBinding: Binding<Int> {

@@ -268,15 +268,15 @@ struct DebugTab: View {
                 if env.settings.autoDebugEnabled {
                     Text(
                         hasHistory
-                            ? "New non-hardware Slurm failures will start a 3-minute choice prompt here. You can also trigger Debug… on recent failures below."
-                            : "New non-hardware Slurm failures will appear here automatically. You can also trigger Debug… manually below."
+                            ? "Automatic debugging is on — new script failures immediately start \(env.settings.defaultCodingAgent.displayName) on the cluster and notify you. You can also trigger Debug… below."
+                            : "Automatic debugging is on — new script failures immediately start \(env.settings.defaultCodingAgent.displayName) on the cluster and notify you. You can also trigger Debug… manually below."
                     )
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 } else {
                     Text(
-                        "Automatic debugging is off in Settings. Use Debug… on any recent failure below to inspect logs and run an agent on demand."
+                        "Automatic debugging is off — Slurm Monitor will notify you when a job fails so you can choose whether to debug, or trigger Debug… below."
                     )
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -495,10 +495,14 @@ private struct DebugSessionCard: View {
                 )
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.orange)
-            } else {
+            } else if isManual {
                 Text("Manual debug — choose Codex or Grok Build.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            } else {
+                Text("Automatic debugging is off — choose Codex or Grok Build, or skip.")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
             }
 
         case .waitingForClusterLogin(let agent):

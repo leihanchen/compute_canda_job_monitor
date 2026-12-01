@@ -297,14 +297,21 @@ private func makeCluster(name: String = "rorqual") -> ClusterConfig {
     let mailer = FakeSummaryMailer()
 
     let records: [String: MockJobInspectionRecord] = [
-        "103": MockJobInspectionRecord(jobID: "103", submitTime: t0.addingTimeInterval(10))
+        "102": MockJobInspectionRecord(jobID: "102", canonicalScriptPath: "/project/repo/manual.slurm", submitTime: t0.addingTimeInterval(5)),
+        "103": MockJobInspectionRecord(jobID: "103", canonicalScriptPath: "/project/repo/auto.slurm", submitTime: t0.addingTimeInterval(15))
     ]
     let transport = FakeTransport(runHandler: { script, _ in
         if script.contains("@@SCONTROL") {
-            return buildMetadataResponse(for: Array(records.values))
+            return buildMetadataResponse(for: inspectMatches(records: records, script: script))
         }
         if script.contains("_slurm_inspect_target") {
-            return buildContextResponse(for: Array(records.values))
+            return buildContextResponse(for: inspectMatches(records: records, script: script))
+        }
+        if script.contains("command -v codex") {
+            return "@@PREFLIGHT_OK codex\n"
+        }
+        if script.contains("nohup bash") {
+            return "PID=8801\nDIR=/home/tester/.slurm-monitor-agent/sessions/hash103/round-1\n"
         }
         return ""
     })
@@ -331,52 +338,67 @@ private func makeCluster(name: String = "rorqual") -> ClusterConfig {
         settings: AppSettings(autoDebugEnabled: false)
     )
     #expect(coordinator.sessions.isEmpty)
+    #expect(notifications.items.isEmpty)
     #expect(transport.runCount == 0)
 
-    // 2. Flipping autoDebugEnabled false -> true seeds newly present job "102" as baseline too.
+    // 2. Subsequent snapshot with autoDebugEnabled == false detects new FAILED "102" + NODE_FAIL "104":
+    // opens interactive prompt session (no countdown, no auto-launch) and notifies both cleanly.
+    clock.advance(by: 5)
     let snap2 = ClusterSnapshot(
         clusterID: cluster.id,
-        fetchedAt: t0.addingTimeInterval(5),
+        fetchedAt: clock.now,
         ended: snap1.ended + [
-            EndedJob(id: "102", name: "flip_hist", state: .failed, exitCode: "2:0", endTime: t0, rawState: "FAILED")
+            EndedJob(id: "102", name: "bug_off", state: .failed, exitCode: "2:0", endTime: clock.now, rawState: "FAILED"),
+            EndedJob(id: "104", name: "hw2", state: .failed, exitCode: "1:0", endTime: clock.now, rawState: "NODE_FAIL")
         ]
     )
     await coordinator.reconcile(
         clusters: [ClusterView(config: cluster, status: .live, snapshot: snap2)],
-        settings: AppSettings(autoDebugEnabled: true)
+        settings: AppSettings(autoDebugEnabled: false)
     )
-    #expect(coordinator.sessions.isEmpty)
-    #expect(transport.runCount == 0)
+    #expect(coordinator.sessions.count == 1)
+    #expect(coordinator.sessions[0].attachedTasks.map(\.jobID) == ["102"])
+    #expect(coordinator.sessions[0].phase == .awaitingUserChoice(deadline: nil, isManual: false))
+    #expect(coordinator.hasPendingCountdowns == false)
+    #expect(!transport.scripts.contains(where: { $0.contains("104") || $0.contains("nohup bash") }))
+    #expect(notifications.items.count == 2)
+    #expect(notifications.items.contains(where: { $0.sessionID == nil && !$0.promptsToDebug && $0.body.contains("104") && $0.body.contains("automatic debugging not triggered") }))
+    #expect(notifications.items.contains(where: { $0.sessionID == coordinator.sessions[0].id && $0.promptsToDebug && $0.body.contains("automatic debugging not triggered") }))
 
-    // 3. Subsequent snapshot adds FAILED "103" and NODE_FAIL "104" -> only "103" opens a session.
+    // 3. With autoDebugEnabled == true, new FAILED "103" immediately launches Codex (no countdown) while BOOT_FAIL "105" notifies without inspection.
+    clock.advance(by: 10)
     let snap3 = ClusterSnapshot(
         clusterID: cluster.id,
-        fetchedAt: t0.addingTimeInterval(15),
+        fetchedAt: clock.now,
         ended: snap2.ended + [
-            EndedJob(id: "103", name: "bug", state: .failed, exitCode: "1:0", endTime: t0.addingTimeInterval(15), rawState: "FAILED"),
-            EndedJob(id: "104", name: "hw2", state: .failed, exitCode: "1:0", endTime: t0.addingTimeInterval(15), rawState: "NODE_FAIL"),
-            EndedJob(id: "105", name: "boot", state: .failed, exitCode: "1:0", endTime: t0.addingTimeInterval(15), rawState: "BOOT_FAIL")
+            EndedJob(id: "103", name: "bug", state: .failed, exitCode: "1:0", endTime: clock.now, rawState: "FAILED"),
+            EndedJob(id: "105", name: "boot", state: .failed, exitCode: "1:0", endTime: clock.now, rawState: "BOOT_FAIL")
         ]
     )
     await coordinator.reconcile(
         clusters: [ClusterView(config: cluster, status: .live, snapshot: snap3)],
-        settings: AppSettings(autoDebugEnabled: true)
+        settings: AppSettings(autoDebugEnabled: true, defaultCodingAgent: .codex)
     )
 
-    #expect(coordinator.sessions.count == 1)
-    #expect(coordinator.sessions[0].attachedTasks.map(\.jobID) == ["103"])
-    if case .awaitingUserChoice(let deadline, let isManual) = coordinator.sessions[0].phase {
-        #expect(deadline == t0.addingTimeInterval(180))
-        #expect(isManual == false)
+    #expect(coordinator.sessions.count == 2)
+    let session103 = coordinator.sessions[1]
+    #expect(session103.attachedTasks.map(\.jobID) == ["103"])
+    if case .debugging(let agent, let round, _, let pid, _) = session103.phase {
+        #expect(agent == .codex)
+        #expect(round == 1)
+        #expect(pid == 8801)
     } else {
-        Issue.record("Expected awaitingUserChoice, got \(coordinator.sessions[0].phase)")
+        Issue.record("Expected immediate .debugging(.codex) for 103, got \(session103.phase)")
     }
-    #expect(notifications.items.count == 1)
-    #expect(!transport.scripts.contains(where: { $0.contains("104") || $0.contains("105") }))
+    #expect(coordinator.hasPendingCountdowns == false)
+    #expect(!transport.scripts.contains(where: { $0.contains("105") }))
+    #expect(notifications.items.count == 4)
+    #expect(notifications.items.contains(where: { $0.sessionID == nil && !$0.promptsToDebug && $0.body.contains("105") && $0.body.contains("automatic debugging not triggered") }))
+    #expect(notifications.items.contains(where: { $0.sessionID == session103.id && !$0.promptsToDebug && $0.body.contains("automatic debugging triggered with Codex") }))
 }
 
 @MainActor
-@Test func groupsSameScriptTasksAndPreservesOriginalDeadline() async {
+@Test func groupsSameScriptTasksUncheckedAndImmediateAutoLaunch() async {
     let (dir, store) = makeTempStore()
     defer { try? FileManager.default.removeItem(at: dir) }
 
@@ -389,7 +411,9 @@ private func makeCluster(name: String = "rorqual") -> ClusterConfig {
     let records: [String: MockJobInspectionRecord] = [
         "500_0": MockJobInspectionRecord(jobID: "500_0", submitLine: "sbatch --array=0-2 /project/repo/train.slurm", submitTime: t0.addingTimeInterval(-30)),
         "500_1": MockJobInspectionRecord(jobID: "500_1", submitLine: "sbatch --array=0-2 /project/repo/train.slurm", submitTime: t0.addingTimeInterval(-30)),
-        "500_2": MockJobInspectionRecord(jobID: "500_2", submitLine: "sbatch --array=0-2 /project/repo/train.slurm", submitTime: t0.addingTimeInterval(-30))
+        "500_2": MockJobInspectionRecord(jobID: "500_2", submitLine: "sbatch --array=0-2 /project/repo/train.slurm", submitTime: t0.addingTimeInterval(-30)),
+        "600_0": MockJobInspectionRecord(jobID: "600_0", canonicalScriptPath: "/project/repo/sweep.slurm", submitLine: "sbatch --array=0-1 /project/repo/sweep.slurm", submitTime: t0.addingTimeInterval(20)),
+        "600_1": MockJobInspectionRecord(jobID: "600_1", canonicalScriptPath: "/project/repo/sweep.slurm", submitLine: "sbatch --array=0-1 /project/repo/sweep.slurm", submitTime: t0.addingTimeInterval(20))
     ]
     let transport = FakeTransport(runHandler: { script, _ in
         if script.contains("@@SCONTROL") {
@@ -399,6 +423,12 @@ private func makeCluster(name: String = "rorqual") -> ClusterConfig {
         if script.contains("_slurm_inspect_target") {
             let matching = records.values.filter { script.contains("'\($0.jobID)'") }
             return buildContextResponse(for: matching)
+        }
+        if script.contains("command -v codex") {
+            return "@@PREFLIGHT_OK codex\n"
+        }
+        if script.contains("nohup bash") {
+            return "PID=9002\nDIR=/home/tester/.slurm-monitor-agent/sessions/hash600/round-1\n"
         }
         return ""
     })
@@ -410,24 +440,22 @@ private func makeCluster(name: String = "rorqual") -> ClusterConfig {
         notifier: { notifications.record($0) },
         now: { clock.now }
     )
-    let settings = AppSettings(autoDebugEnabled: true, autoStartDelaySeconds: 180)
+    let offSettings = AppSettings(autoDebugEnabled: false)
 
     // Seed empty first snapshot.
     await coordinator.reconcile(
         clusters: [ClusterView(config: cluster, status: .live, snapshot: ClusterSnapshot(clusterID: cluster.id, fetchedAt: t0))],
-        settings: settings
+        settings: offSettings
     )
 
-    // Task 500_0 arrives at t0.
+    // 1. With autoDebugEnabled == false, 500_0 opens a prompt session without countdown or launch; 500_1 & 500_2 attach without extra notifications.
     let snap1 = ClusterSnapshot(
         clusterID: cluster.id,
         fetchedAt: t0,
         ended: [EndedJob(id: "500_0", name: "train", state: .failed, exitCode: "1:0", endTime: t0, rawState: "FAILED")]
     )
-    await coordinator.reconcile(clusters: [ClusterView(config: cluster, status: .live, snapshot: snap1)], settings: settings)
-    let expectedDeadline = t0.addingTimeInterval(180)
+    await coordinator.reconcile(clusters: [ClusterView(config: cluster, status: .live, snapshot: snap1)], settings: offSettings)
 
-    // Tasks 500_1 and 500_2 arrive 45s later.
     clock.advance(by: 45)
     let snap2 = ClusterSnapshot(
         clusterID: cluster.id,
@@ -437,17 +465,49 @@ private func makeCluster(name: String = "rorqual") -> ClusterConfig {
             EndedJob(id: "500_2", name: "train", state: .failed, exitCode: "1:0", endTime: clock.now, rawState: "FAILED")
         ]
     )
-    await coordinator.reconcile(clusters: [ClusterView(config: cluster, status: .live, snapshot: snap2)], settings: settings)
+    await coordinator.reconcile(clusters: [ClusterView(config: cluster, status: .live, snapshot: snap2)], settings: offSettings)
+
+    clock.advance(by: 300)
+    await coordinator.tick(clusters: [ClusterView(config: cluster, status: .live, snapshot: snap2)], settings: offSettings)
 
     #expect(coordinator.sessions.count == 1)
     #expect(coordinator.sessions[0].attachedTasks.count == 3)
     #expect(Set(coordinator.sessions[0].attachedTasks.map(\.jobID)) == Set(["500_0", "500_1", "500_2"]))
-    #expect(coordinator.sessions[0].phase == .awaitingUserChoice(deadline: expectedDeadline, isManual: false))
+    #expect(coordinator.sessions[0].phase == .awaitingUserChoice(deadline: nil, isManual: false))
+    #expect(coordinator.hasPendingCountdowns == false)
     #expect(notifications.items.count == 1)
+    #expect(notifications.items[0].promptsToDebug == true)
+
+    // 2. With autoDebugEnabled == true, multiple same-script tasks in one batch attach before one immediate launch + one notification.
+    let onSettings = AppSettings(autoDebugEnabled: true, defaultCodingAgent: .codex)
+    let snap3 = ClusterSnapshot(
+        clusterID: cluster.id,
+        fetchedAt: clock.now.addingTimeInterval(10),
+        ended: snap2.ended + [
+            EndedJob(id: "600_0", name: "sweep", state: .failed, exitCode: "1:0", endTime: clock.now.addingTimeInterval(10), rawState: "FAILED"),
+            EndedJob(id: "600_1", name: "sweep", state: .failed, exitCode: "1:0", endTime: clock.now.addingTimeInterval(10), rawState: "FAILED")
+        ]
+    )
+    await coordinator.reconcile(clusters: [ClusterView(config: cluster, status: .live, snapshot: snap3)], settings: onSettings)
+
+    #expect(coordinator.sessions.count == 2)
+    let sweepSession = coordinator.sessions[1]
+    #expect(Set(sweepSession.attachedTasks.map(\.jobID)) == Set(["600_0", "600_1"]))
+    #expect(Set(sweepSession.launchedTaskIDs) == Set(["600_0", "600_1"]))
+    if case .debugging(let agent, _, _, let pid, _) = sweepSession.phase {
+        #expect(agent == .codex)
+        #expect(pid == 9002)
+    } else {
+        Issue.record("Expected immediate .debugging for sweep session, got \(sweepSession.phase)")
+    }
+    #expect(notifications.items.count == 2)
+    #expect(notifications.items[1].promptsToDebug == false)
+    #expect(notifications.items[1].body.contains("2 tasks"))
+    #expect(notifications.items[1].body.contains("automatic debugging triggered with Codex"))
 }
 
 @MainActor
-@Test func choiceTimerExpiresToDefaultCodexOrWaitsWhenClusterStale() async {
+@Test func immediateAutoLaunchWaitsWhenClusterOfflineAndStartsWhenLive() async {
     let (dir, store) = makeTempStore()
     defer { try? FileManager.default.removeItem(at: dir) }
 
@@ -458,6 +518,7 @@ private func makeCluster(name: String = "rorqual") -> ClusterConfig {
     let mailer = FakeSummaryMailer()
 
     let record = MockJobInspectionRecord(jobID: "600", canonicalScriptPath: "/project/repo/run_job.slurm", submitTime: t0.addingTimeInterval(-10))
+    let failPreflight = LockedValue(false)
     let transport = FakeTransport(runHandler: { script, _ in
         if script.contains("@@SCONTROL") {
             return buildMetadataResponse(for: [record])
@@ -466,6 +527,9 @@ private func makeCluster(name: String = "rorqual") -> ClusterConfig {
             return buildContextResponse(for: [record])
         }
         if script.contains("command -v codex") {
+            if failPreflight.value {
+                throw ClusterError.slurmFailed("control socket gone")
+            }
             return "@@PREFLIGHT_OK codex\n"
         }
         if script.contains("nohup bash") {
@@ -481,34 +545,34 @@ private func makeCluster(name: String = "rorqual") -> ClusterConfig {
         notifier: { notifications.record($0) },
         now: { clock.now }
     )
-    let settings = AppSettings(autoDebugEnabled: true, defaultCodingAgent: .codex, autoStartDelaySeconds: 180)
+    let settings = AppSettings(autoDebugEnabled: true, defaultCodingAgent: .codex)
 
     await coordinator.reconcile(
         clusters: [ClusterView(config: cluster, status: .live, snapshot: ClusterSnapshot(clusterID: cluster.id, fetchedAt: t0))],
         settings: settings
     )
+    // Disconnect preflight during immediate launch -> queues `.waitingForClusterLogin(.codex)` cleanly.
+    failPreflight.value = true
     let snap = ClusterSnapshot(
         clusterID: cluster.id,
         fetchedAt: t0,
         ended: [EndedJob(id: "600", name: "train", state: .failed, exitCode: "1:0", endTime: t0, rawState: "FAILED")]
     )
     await coordinator.reconcile(clusters: [ClusterView(config: cluster, status: .live, snapshot: snap)], settings: settings)
-    let runsBeforeExpire = transport.runCount
 
-    // Advance +181s while cluster is .stale -> transitions to .waitingForClusterLogin without running SSH.
-    clock.advance(by: 181)
-    let staleView = ClusterView(config: cluster, status: .stale, snapshot: snap)
-    await coordinator.tick(clusters: [staleView], settings: settings)
-
-    #expect(transport.runCount == runsBeforeExpire)
     #expect(coordinator.sessions[0].phase == .waitingForClusterLogin(selectedAgent: .codex))
     #expect(notifications.items.last?.body == "Auto-debug queued for run_job.slurm — log in to nibi to start")
 
-    // Switching cluster back to .live runs preflight + launch automatically.
+    // Tick while .stale does not hit SSH; once .live, preflight + launch run automatically.
+    let runsBeforeStaleTick = transport.runCount
+    await coordinator.tick(clusters: [ClusterView(config: cluster, status: .stale, snapshot: snap)], settings: settings)
+    #expect(transport.runCount == runsBeforeStaleTick)
+
+    failPreflight.value = false
     let liveView = ClusterView(config: cluster, status: .live, snapshot: snap)
     await coordinator.reconcile(clusters: [liveView], settings: settings)
 
-    #expect(transport.runCount == runsBeforeExpire + 2)
+    #expect(transport.runCount == runsBeforeStaleTick + 2)
     if case .debugging(let agent, let round, let dirPath, let pid, _) = coordinator.sessions[0].phase {
         #expect(agent == .codex)
         #expect(round == 1)
@@ -565,14 +629,10 @@ private func makeCluster(name: String = "rorqual") -> ClusterConfig {
         ended: [EndedJob(id: "700", name: "train", state: .failed, exitCode: "1:0", endTime: t0, rawState: "FAILED")]
     )
     await coordinator.reconcile(clusters: [ClusterView(config: cluster, status: .live, snapshot: emptySnap)], settings: settings)
+    // Immediate preflight for Codex runs during reconcile; missing Codex must NOT auto-fallback to Grok.
     await coordinator.reconcile(clusters: [ClusterView(config: cluster, status: .live, snapshot: snap)], settings: settings)
 
     let sessionID = coordinator.sessions[0].id
-    let runsBeforeChoice = transport.runCount
-    await coordinator.chooseAgent(sessionID, agent: .codex, clusters: [ClusterView(config: cluster, status: .live, snapshot: snap)], settings: settings)
-
-    // Preflight missing must NOT auto-fallback to Grok.
-    #expect(transport.runCount == runsBeforeChoice + 1)
     if case .agentUnavailable(let info) = coordinator.sessions[0].phase {
         #expect(info.agent == .codex)
         #expect(info.clusterName == "trillium")
@@ -857,7 +917,7 @@ private func makeCluster(name: String = "rorqual") -> ClusterConfig {
     #expect(coordinator.sessions[0].resubmittedJobIDs == ["779", "780"])
     #expect(transport.scripts.contains(where: { $0.contains("@@BATCH_SUBMIT_START") && $0.contains("--array=1") }))
 
-    // 2. Resubmitted job 779 fails -> opens Round 2, then launching Round 2 resumes agentSessionID.
+    // 2. Resubmitted job 779 fails -> immediately opens and launches Round 2 resuming agentSessionID.
     clock.set(tFix.addingTimeInterval(60))
     let snapPostFix1 = ClusterSnapshot(
         clusterID: cluster.id,
@@ -867,13 +927,14 @@ private func makeCluster(name: String = "rorqual") -> ClusterConfig {
     await coordinator.reconcile(clusters: [ClusterView(config: cluster, status: .live, snapshot: snapPostFix1)], settings: settings)
 
     #expect(coordinator.sessions[0].currentRound == 2)
-    if case .awaitingUserChoice = coordinator.sessions[0].phase {
+    if case .debugging(let agent, let round, _, _, _) = coordinator.sessions[0].phase {
+        #expect(agent == .codex)
+        #expect(round == 2)
     } else {
-        Issue.record("Expected Round 2 awaitingUserChoice, got \(coordinator.sessions[0].phase)")
+        Issue.record("Expected immediate Round 2 .debugging(.codex), got \(coordinator.sessions[0].phase)")
     }
-
-    await coordinator.chooseAgent(sessionID, agent: .codex, clusters: [ClusterView(config: cluster, status: .live, snapshot: snapPostFix1)], settings: settings)
     #expect(transport.scripts.contains(where: { $0.contains("codex exec resume 'codex-thread-r1'") }))
+    #expect(notifications.items.contains(where: { $0.sessionID == sessionID && !$0.promptsToDebug && $0.body.contains("Round 2/2 automatic debugging triggered with Codex") }))
 
     // 3. Round 2 polls fixed with job 881 (scriptModified == false), then 881 fails -> enters .needsHumanAttention.
     clock.set(tFix.addingTimeInterval(300))
@@ -957,14 +1018,11 @@ private func makeCluster(name: String = "rorqual") -> ClusterConfig {
     )
     await coordinator.reconcile(
         clusters: [ClusterView(config: cluster, status: .live, snapshot: snap)],
-        settings: AppSettings(autoDebugEnabled: true, maxAutoDebugRounds: 2)
+        settings: AppSettings(autoDebugEnabled: false, maxAutoDebugRounds: 2)
     )
 
     #expect(coordinator.sessions[0].currentRound == 2)
-    if case .awaitingUserChoice = coordinator.sessions[0].phase {
-    } else {
-        Issue.record("Expected Round 2 when scriptModified == false and startTime >= fixCompletedAt")
-    }
+    #expect(coordinator.sessions[0].phase == .awaitingUserChoice(deadline: nil, isManual: false))
 }
 
 @MainActor
@@ -1000,7 +1058,7 @@ private func makeCluster(name: String = "rorqual") -> ClusterConfig {
         transports: { _ in [transport] },
         now: { clock.now }
     )
-    let settings = AppSettings(autoDebugEnabled: true)
+    let settings = AppSettings(autoDebugEnabled: false)
 
     await coordinator.reconcile(
         clusters: [ClusterView(config: cluster, status: .live, snapshot: ClusterSnapshot(clusterID: cluster.id, fetchedAt: t0))],
@@ -1300,8 +1358,10 @@ private func inspectMatches(records: [String: MockJobInspectionRecord], script: 
     )
     await coordinator.reconcile(clusters: [ClusterView(config: cluster, status: .live, snapshot: snap1)], settings: settings)
     let sessionID = coordinator.sessions[0].id
-
-    await coordinator.chooseAgent(sessionID, agent: .codex, clusters: [ClusterView(config: cluster, status: .live, snapshot: snap1)], settings: settings)
+    if case .debugging = coordinator.sessions[0].phase {
+    } else {
+        Issue.record("Expected immediate .debugging, got \(coordinator.sessions[0].phase)")
+    }
 
     // Sibling 123_1 arrives mid-run while Round 1 is .debugging.
     clock.advance(by: 15)
@@ -1385,7 +1445,7 @@ private func inspectMatches(records: [String: MockJobInspectionRecord], script: 
         transports: { _ in [transport] },
         now: { clock.now }
     )
-    let settings = AppSettings(autoDebugEnabled: true, notificationEmail: "dev@example.com")
+    let settings = AppSettings(autoDebugEnabled: false, notificationEmail: "dev@example.com")
 
     await coordinator.reconcile(
         clusters: [ClusterView(config: cluster, status: .live, snapshot: ClusterSnapshot(clusterID: cluster.id, fetchedAt: t0))],
@@ -1660,14 +1720,19 @@ private func inspectMatches(records: [String: MockJobInspectionRecord], script: 
     )
     let settings = AppSettings(autoDebugEnabled: true, maxAutoDebugRounds: 2, notificationEmail: "user@example.com")
 
-    // Round 1's 779 fails -> enters Round 2, runs, and polls fixed with 881.
+    // Round 1's 779 fails -> enters Round 2 and immediately launches Codex, then polls fixed with 881.
     let snapRound1Failed = ClusterSnapshot(
         clusterID: cluster.id,
         fetchedAt: tFix.addingTimeInterval(20),
         ended: [EndedJob(id: "779", name: "train", state: .failed, exitCode: "1:0", endTime: tFix.addingTimeInterval(20), rawState: "FAILED")]
     )
     await coordinator.reconcile(clusters: [ClusterView(config: cluster, status: .live, snapshot: snapRound1Failed)], settings: settings)
-    await coordinator.chooseAgent(sessionID, agent: .codex, clusters: [ClusterView(config: cluster, status: .live, snapshot: snapRound1Failed)], settings: settings)
+    if case .debugging(let agent, let round, _, _, _) = coordinator.sessions[0].phase {
+        #expect(agent == .codex)
+        #expect(round == 2)
+    } else {
+        Issue.record("Expected immediate Round 2 .debugging(.codex), got \(coordinator.sessions[0].phase)")
+    }
 
     clock.advance(by: 60)
     await coordinator.pollActiveRuns(clusters: [ClusterView(config: cluster, status: .live, snapshot: snapRound1Failed)], settings: settings)
@@ -1747,7 +1812,10 @@ private func inspectMatches(records: [String: MockJobInspectionRecord], script: 
     )
     await coordinator.reconcile(clusters: [ClusterView(config: cluster, status: .live, snapshot: snap1)], settings: settings)
     let sessionID = coordinator.sessions[0].id
-    await coordinator.chooseAgent(sessionID, agent: .codex, clusters: [ClusterView(config: cluster, status: .live, snapshot: snap1)], settings: settings)
+    if case .debugging = coordinator.sessions[0].phase {
+    } else {
+        Issue.record("Expected immediate .debugging, got \(coordinator.sessions[0].phase)")
+    }
 
     // 2 late siblings attach mid-run -> total 3 > maxResubmitsPerRound (2).
     clock.advance(by: 15)
@@ -2088,16 +2156,13 @@ private final class GateTransport: ClusterTransport, @unchecked Sendable {
     #expect(coordinator.sessions[0].phase == .watchingResubmitted)
     #expect(transport.runCount == 0)
 
-    // 2. Cluster returns .live even while autoDebugEnabled flips false -> true -> inspects 779 and opens Round 2!
+    // 2. Cluster returns .live with autoDebugEnabled == false -> inspects 779 and opens Round 2 prompt without launching.
     await coordinator.reconcile(
         clusters: [ClusterView(config: cluster, status: .live, snapshot: failedSnap)],
-        settings: AppSettings(autoDebugEnabled: true)
+        settings: AppSettings(autoDebugEnabled: false)
     )
     #expect(coordinator.sessions[0].currentRound == 2)
-    if case .awaitingUserChoice = coordinator.sessions[0].phase {
-    } else {
-        Issue.record("Expected Round 2 awaitingUserChoice once live, got \(coordinator.sessions[0].phase)")
-    }
+    #expect(coordinator.sessions[0].phase == .awaitingUserChoice(deadline: nil, isManual: false))
 }
 
 @MainActor
@@ -2127,7 +2192,7 @@ private final class GateTransport: ClusterTransport, @unchecked Sendable {
         transports: { _ in [gateTransport] },
         now: { clock.now }
     )
-    let settings = AppSettings(autoDebugEnabled: true)
+    let settings = AppSettings(autoDebugEnabled: false)
     await coordinator.reconcile(
         clusters: [ClusterView(config: cluster, status: .live, snapshot: ClusterSnapshot(clusterID: cluster.id, fetchedAt: t0))],
         settings: settings
@@ -2271,8 +2336,13 @@ private final class GateTransport: ClusterTransport, @unchecked Sendable {
     )
     await coordinator.reconcile(clusters: [ClusterView(config: cluster, status: .live, snapshot: snapRound1Partial)], settings: settings)
     #expect(coordinator.sessions[0].currentRound == 2)
+    if case .debugging(let agent, let round, _, _, _) = coordinator.sessions[0].phase {
+        #expect(agent == .codex)
+        #expect(round == 2)
+    } else {
+        Issue.record("Expected immediate Round 2 .debugging(.codex), got \(coordinator.sessions[0].phase)")
+    }
 
-    await coordinator.chooseAgent(sessionID, agent: .codex, clusters: [ClusterView(config: cluster, status: .live, snapshot: snapRound1Partial)], settings: settings)
     clock.advance(by: 30)
     await coordinator.pollActiveRuns(clusters: [ClusterView(config: cluster, status: .live, snapshot: snapRound1Partial)], settings: settings)
     if case .awaitingBatchApproval = coordinator.sessions[0].phase {
@@ -2485,7 +2555,7 @@ private final class GateTransport: ClusterTransport, @unchecked Sendable {
         transports: { _ in [transport] },
         now: { clock.now }
     )
-    let settings = AppSettings(autoDebugEnabled: true, maxAutoDebugRounds: 2, notificationEmail: "user@example.com")
+    let settings = AppSettings(autoDebugEnabled: false, maxAutoDebugRounds: 2, notificationEmail: "user@example.com")
 
     // Baseline seed
     await coordinator.reconcile(
@@ -2667,7 +2737,7 @@ private final class GateTransport: ClusterTransport, @unchecked Sendable {
         now: { clock.now }
     )
     let clusterView = ClusterView(config: cluster, status: .live, snapshot: ClusterSnapshot(clusterID: cluster.id, fetchedAt: t0))
-    let settings = AppSettings(autoDebugEnabled: true)
+    let settings = AppSettings(autoDebugEnabled: false)
 
     let chooseTask = Task { @MainActor in
         await coordinator.chooseAgent(sessionID, agent: .codex, clusters: [clusterView], settings: settings)
@@ -2732,16 +2802,17 @@ private final class GateTransport: ClusterTransport, @unchecked Sendable {
     )
     let clusterView = ClusterView(config: cluster, status: .live, snapshot: ClusterSnapshot(clusterID: cluster.id, fetchedAt: t0))
 
-    #expect(coordinator.hasPendingCountdowns == true)
+    // Persisted legacy deadline is stripped immediately on init and stays non-auto-launching across reconcile/tick.
+    #expect(coordinator.hasPendingCountdowns == false)
+    #expect(coordinator.sessions[0].phase == .awaitingUserChoice(deadline: nil, isManual: false))
 
-    // Advance clock past T+180 and toggle autoDebugEnabled = false across reconcile & tick.
     clock.advance(by: 200)
     await coordinator.reconcile(clusters: [clusterView], settings: AppSettings(autoDebugEnabled: false))
     await coordinator.tick(clusters: [clusterView], settings: AppSettings(autoDebugEnabled: false))
 
     #expect(transport.runCount == 0)
     #expect(coordinator.hasPendingCountdowns == false)
-    #expect(coordinator.sessions[0].phase == .awaitingUserChoice(deadline: nil, isManual: true))
+    #expect(coordinator.sessions[0].phase == .awaitingUserChoice(deadline: nil, isManual: false))
 }
 
 @MainActor
@@ -2794,7 +2865,7 @@ private final class GateTransport: ClusterTransport, @unchecked Sendable {
         settings: settings
     )
 
-    // 1. Fail 100_0 and launch Round 1.
+    // 1. Fail 100_0 -> immediately launches Round 1 cleanly.
     let snap1 = ClusterSnapshot(
         clusterID: cluster.id,
         fetchedAt: t0.addingTimeInterval(5),
@@ -2802,7 +2873,6 @@ private final class GateTransport: ClusterTransport, @unchecked Sendable {
     )
     await coordinator.reconcile(clusters: [ClusterView(config: cluster, status: .live, snapshot: snap1)], settings: settings)
     let sessionID = coordinator.sessions[0].id
-    await coordinator.chooseAgent(sessionID, agent: .codex, clusters: [ClusterView(config: cluster, status: .live, snapshot: snap1)], settings: settings)
     #expect(coordinator.sessions[0].launchedTaskIDs == ["100_0"])
 
     // 2. Simulate app restart by reloading fresh coordinator from DebugSessionStore.
@@ -2968,8 +3038,7 @@ private final class GateTransport: ClusterTransport, @unchecked Sendable {
     #expect(coordinator.sessions[0].currentRound == 2)
     #expect(coordinator.sessions[0].emailState == .pending)
 
-    // 4. Run Round 2 to unfixable -> Round 2 email sends cleanly, and resendEmail during .needsHumanAttention uses "needs human attention".
-    await coordinator.chooseAgent(sessionID, agent: .codex, clusters: [ClusterView(config: cluster, status: .live, snapshot: snap2)], settings: settings)
+    // 4. Round 2 already launched immediately on reconcile -> polls fixed, sends Round 2 email cleanly, and resendEmail uses "needs human attention".
     pollResponse.value = try encodePollResponse([
         (
             sessionID: sessionID,
@@ -3011,4 +3080,64 @@ private final class GateTransport: ClusterTransport, @unchecked Sendable {
     await coordinator.resendEmail(sessionID, settings: settings)
     #expect(mailer.sentCalls.last?.subject.contains("needs human attention") == true)
     #expect(mailer.sentCalls.last?.subject.contains("fixed:") == false)
+}
+
+@MainActor
+@Test func nonBugAndIneligibleFailuresEmitCoalescedNotTriggeredNotifications() async {
+    let (dir, store) = makeTempStore()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let cluster = makeCluster(name: "fir")
+    let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+    let clock = MutableClock(t0)
+    let notifications = NotificationRecorder()
+    let mailer = FakeSummaryMailer()
+
+    let wrapRecord = MockJobInspectionRecord(
+        jobID: "801",
+        jobName: "wrap_job",
+        submitLine: "sbatch --wrap 'python run.py'",
+        submitTime: t0
+    )
+    let transport = FakeTransport(runHandler: { script, _ in
+        if script.contains("@@SCONTROL") {
+            return buildMetadataResponse(for: [wrapRecord])
+        }
+        return ""
+    })
+
+    let coordinator = AutoDebugCoordinator(
+        store: store,
+        mailer: mailer,
+        transports: { _ in [transport] },
+        notifier: { notifications.record($0) },
+        now: { clock.now }
+    )
+    let settings = AppSettings(autoDebugEnabled: true)
+
+    await coordinator.reconcile(
+        clusters: [ClusterView(config: cluster, status: .live, snapshot: ClusterSnapshot(clusterID: cluster.id, fetchedAt: t0))],
+        settings: settings
+    )
+
+    clock.advance(by: 20)
+    let snap = ClusterSnapshot(
+        clusterID: cluster.id,
+        fetchedAt: clock.now,
+        ended: [
+            EndedJob(id: "801", name: "wrap_job", state: .failed, exitCode: "1:0", endTime: clock.now, rawState: "FAILED"),
+            EndedJob(id: "802", name: "to_job", state: .timeout, exitCode: "0:15", endTime: clock.now, rawState: "TIMEOUT"),
+            EndedJob(id: "803", name: "oom_job", state: .outOfMemory, exitCode: "0:9", endTime: clock.now, rawState: "OUT_OF_MEMORY"),
+            EndedJob(id: "804", name: "cancel_job", state: .cancelled, exitCode: "0:15", endTime: clock.now, rawState: "CANCELLED by 100"),
+            EndedJob(id: "805", name: "zero_fail", state: .failed, exitCode: "0:0", endTime: clock.now, rawState: "FAILED")
+        ]
+    )
+    await coordinator.reconcile(clusters: [ClusterView(config: cluster, status: .live, snapshot: snap)], settings: settings)
+
+    #expect(coordinator.sessions.isEmpty)
+    // 1 coalesced notification for (802 TIMEOUT, 803 OUT_OF_MEMORY), and 1 notification for ineligible --wrap 801;
+    // 804 CANCELLED and 805 FAILED(0:0) must NOT notify.
+    #expect(notifications.items.count == 2)
+    #expect(notifications.items.contains(where: { $0.title == "2 jobs failed on fir" && !$0.promptsToDebug && $0.body.contains("automatic debugging not triggered") }))
+    #expect(notifications.items.contains(where: { $0.title == "Job failed on fir" && !$0.promptsToDebug && $0.body.contains("wrap_job (801, exit 1:0)") && $0.body.contains("automatic debugging not triggered") }))
 }

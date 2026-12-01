@@ -101,9 +101,6 @@ final class AppEnvironment: ObservableObject {
             if settings.showInDock != oldValue.showInDock {
                 DockPresence.apply(showInDock: settings.showInDock)
             }
-            if settings.autoDebugEnabled && !oldValue.autoDebugEnabled {
-                UserNotificationPresenter.requestAuthorizationIfBundled()
-            }
             if settings.autoDebugEnabled != oldValue.autoDebugEnabled {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
@@ -259,9 +256,21 @@ final class AppEnvironment: ObservableObject {
         guard !didBootstrap else { return }
         didBootstrap = true
         stayAwake.startObservingPowerSource()
-        if settings.autoDebugEnabled {
-            UserNotificationPresenter.requestAuthorizationIfBundled()
+        UserNotificationPresenter.configure { [weak self] action in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                switch action {
+                case .chooseAgent(let sessionID, let agent):
+                    NSApp.activate(ignoringOtherApps: true)
+                    self.chooseAutoDebugAgent(sessionID, agent: agent)
+                case .skip(let sessionID):
+                    self.skipAutoDebug(sessionID)
+                case .openApp:
+                    NSApp.activate(ignoringOtherApps: true)
+                }
+            }
         }
+        UserNotificationPresenter.requestAuthorizationIfBundled()
 
         let monitor = SystemEventsMonitor(autoStart: true) { [weak self] in
             Task { @MainActor [weak self] in

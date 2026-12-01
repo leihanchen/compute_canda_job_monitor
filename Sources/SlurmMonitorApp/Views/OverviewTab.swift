@@ -331,10 +331,14 @@ private struct AutoDebugOverviewBanner: View {
                 )
                 .font(.caption.weight(.medium).monospacedDigit())
                 .foregroundStyle(.orange)
-            } else {
+            } else if isManual {
                 Text("Manual debug ready — choose an agent.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            } else {
+                Text("Automatic debugging is off — choose an agent to debug, or skip.")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
             }
 
             HStack(spacing: 6) {

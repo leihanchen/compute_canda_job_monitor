@@ -53,7 +53,7 @@ import Testing
     #expect(settings.showInDock == true)
     #expect(settings.autoDebugEnabled == false)
     #expect(settings.defaultCodingAgent == .codex)
-    #expect(settings.autoStartDelaySeconds == 180)
+    #expect(settings.autoStartDelaySeconds == 0)
     #expect(settings.maxAutoDebugRounds == 2)
     #expect(settings.allowUnsandboxedCodex == false)
     #expect(settings.notificationEmail == "")
