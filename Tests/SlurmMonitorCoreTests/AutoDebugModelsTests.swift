@@ -45,7 +45,7 @@ import Testing
     #expect(job.arrayMasterID == nil)
     #expect(job.isAutoDebugEligibleBugFailure == true)
 
-    let legacySettingsJSON = #"{"refreshIntervalMinutes":10,"stayAwakeWhilePluggedIn":true,"launchAtLogin":false,"showInDock":true}"#
+    let legacySettingsJSON = #"{"refreshIntervalMinutes":10,"stayAwakeWhilePluggedIn":true,"launchAtLogin":false,"showInDock":true,"legacyMailAccount":"personal"}"#
     let settings = try JSONDecoder().decode(AppSettings.self, from: Data(legacySettingsJSON.utf8))
     #expect(settings.refreshIntervalMinutes == 10)
     #expect(settings.stayAwakeWhilePluggedIn == true)
@@ -56,8 +56,20 @@ import Testing
     #expect(settings.autoStartDelaySeconds == 0)
     #expect(settings.maxAutoDebugRounds == 2)
     #expect(settings.allowUnsandboxedCodex == false)
+    #expect(settings.emailNotificationsEnabled == false)
     #expect(settings.notificationEmail == "")
-    #expect(settings.himalayaAccount == "")
+    #expect(settings.smtpHost == "")
+    #expect(settings.smtpPort == 587)
+    #expect(settings.smtpSecurity == .startTLS)
+    #expect(settings.smtpUsername == "")
+    #expect(settings.smtpFromAddress == "")
+
+    let legacyWithEmailJSON = #"{"notificationEmail":"legacy@example.com","smtpHost":"smtp.example.com"}"#
+    let legacyWithEmail = try JSONDecoder().decode(AppSettings.self, from: Data(legacyWithEmailJSON.utf8))
+    #expect(legacyWithEmail.emailNotificationsEnabled == true)
+    #expect(legacyWithEmail.notificationEmail == "legacy@example.com")
+
+    #expect(AppSettings().emailNotificationsEnabled == false)
 
     var custom = AppSettings(
         autoDebugEnabled: true,
@@ -65,11 +77,20 @@ import Testing
         autoStartDelaySeconds: 300,
         maxAutoDebugRounds: 3,
         allowUnsandboxedCodex: true,
+        emailNotificationsEnabled: false,
         notificationEmail: "user@example.com",
-        himalayaAccount: "personal"
+        smtpHost: "smtp.gmail.com",
+        smtpPort: 465,
+        smtpSecurity: .sslTLS,
+        smtpUsername: "sender@gmail.com",
+        smtpFromAddress: "alerts@example.com"
     )
     let roundTrip = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(custom))
     #expect(roundTrip == custom)
+    #expect(roundTrip.emailNotificationsEnabled == false)
+    #expect(roundTrip.notificationEmail == "user@example.com")
+    #expect(roundTrip.smtpHost == "smtp.gmail.com")
+    #expect(roundTrip.smtpUsername == "sender@gmail.com")
     #expect(CodingAgentKind.codex.displayName == "Codex")
     #expect(CodingAgentKind.grokBuild.displayName == "Grok Build")
     custom.autoDebugEnabled = false

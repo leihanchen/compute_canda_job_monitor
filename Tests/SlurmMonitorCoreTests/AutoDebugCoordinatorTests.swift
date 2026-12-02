@@ -54,13 +54,12 @@ private final class MutableClock: @unchecked Sendable {
 private final class FakeSummaryMailer: SummaryMailer, @unchecked Sendable {
     struct SentCall: Equatable, Sendable {
         let recipient: String
-        let account: String
         let subject: String
         let body: String
     }
 
     private let lock = NSLock()
-    private var _executablePath: String?
+    private var _stubRemoteDeliveryConfig: RemoteSMTPDeliveryConfig?
     private var _nextResult: Result<Void, MailerError>
     private var _sentCalls: [SentCall] = []
     private var _sendGate: AsyncStream<Void>?
@@ -68,11 +67,24 @@ private final class FakeSummaryMailer: SummaryMailer, @unchecked Sendable {
     private var sendEnteredContinuation: AsyncStream<Void>.Continuation?
 
     init(
-        executablePath: String? = "/opt/homebrew/bin/himalaya",
+        stubRemoteDeliveryConfig: RemoteSMTPDeliveryConfig? = nil,
         nextResult: Result<Void, MailerError> = .success(())
     ) {
-        self._executablePath = executablePath
+        self._stubRemoteDeliveryConfig = stubRemoteDeliveryConfig
         self._nextResult = nextResult
+    }
+
+    var stubRemoteDeliveryConfig: RemoteSMTPDeliveryConfig? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _stubRemoteDeliveryConfig
+        }
+        set {
+            lock.lock()
+            _stubRemoteDeliveryConfig = newValue
+            lock.unlock()
+        }
     }
 
     var sentCalls: [SentCall] {
@@ -116,18 +128,20 @@ private final class FakeSummaryMailer: SummaryMailer, @unchecked Sendable {
         cont?.finish()
     }
 
-    func resolvedExecutablePath() -> String? {
+    func remoteDeliveryConfig(for settings: AppSettings) -> RemoteSMTPDeliveryConfig? {
+        guard settings.emailNotificationsEnabled else { return nil }
         lock.lock()
         defer { lock.unlock() }
-        return _executablePath
+        return _stubRemoteDeliveryConfig
     }
 
     func send(
         to recipient: String,
-        account: String,
+        settings: AppSettings,
         subject: String,
         body: String
     ) async -> Result<Void, MailerError> {
+        _ = settings
         let (gate, enteredCont): (AsyncStream<Void>?, AsyncStream<Void>.Continuation?) = {
             lock.lock()
             defer { lock.unlock() }
@@ -141,18 +155,17 @@ private final class FakeSummaryMailer: SummaryMailer, @unchecked Sendable {
         if let gate {
             for await _ in gate { break }
         }
-        return recordAndPopResult(recipient: recipient, account: account, subject: subject, body: body)
+        return recordAndPopResult(recipient: recipient, subject: subject, body: body)
     }
 
     private func recordAndPopResult(
         recipient: String,
-        account: String,
         subject: String,
         body: String
     ) -> Result<Void, MailerError> {
         lock.lock()
         defer { lock.unlock() }
-        _sentCalls.append(SentCall(recipient: recipient, account: account, subject: subject, body: body))
+        _sentCalls.append(SentCall(recipient: recipient, subject: subject, body: body))
         return _nextResult
     }
 }
@@ -729,8 +742,7 @@ private func makeCluster(name: String = "rorqual") -> ClusterConfig {
     )
     let settings = AppSettings(
         autoDebugEnabled: true,
-        notificationEmail: "researcher@example.com",
-        himalayaAccount: "personal"
+        notificationEmail: "researcher@example.com"
     )
     let snap = ClusterSnapshot(clusterID: cluster.id, fetchedAt: t0, ended: [])
     let liveCluster = ClusterView(config: cluster, status: .live, snapshot: snap)
@@ -3140,4 +3152,449 @@ private final class GateTransport: ClusterTransport, @unchecked Sendable {
     #expect(notifications.items.count == 2)
     #expect(notifications.items.contains(where: { $0.title == "2 jobs failed on fir" && !$0.promptsToDebug && $0.body.contains("automatic debugging not triggered") }))
     #expect(notifications.items.contains(where: { $0.title == "Job failed on fir" && !$0.promptsToDebug && $0.body.contains("wrap_job (801, exit 1:0)") && $0.body.contains("automatic debugging not triggered") }))
+}
+
+
+@MainActor
+@Test func remoteSentEmailSuppressesDuplicateLocalSendAcrossOutcomes() async throws {
+    let (dir, store) = makeTempStore()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let cluster = makeCluster(name: "tamia")
+    let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+    let clock = MutableClock(t0)
+    let remoteSentISO = "2026-12-02T15:00:00Z"
+    let expectedSentDate = try Date(remoteSentISO, strategy: .iso8601)
+
+    let fixedID = UUID()
+    let unfixableID = UUID()
+    let timedOutID = UUID()
+    let failedID = UUID()
+
+    let makeDebugging = { (id: UUID, script: String) in
+        DebugSession(
+            id: id,
+            key: SessionKey(clusterID: cluster.id, canonicalScriptPath: script),
+            clusterName: cluster.name,
+            clusterUsername: cluster.username,
+            workDir: "/scratch",
+            editRoot: "/project",
+            phase: .debugging(agent: .codex, round: 1, remoteRoundDir: "/tmp/\(id.uuidString)", pid: 100, progress: "Running"),
+            createdAt: t0,
+            updatedAt: t0
+        )
+    }
+
+    try store.save(
+        PersistedDebugState(
+            seenEndedJobIDs: [cluster.id: []],
+            sessions: [
+                makeDebugging(fixedID, "/project/a.slurm"),
+                makeDebugging(unfixableID, "/project/b.slurm"),
+                makeDebugging(timedOutID, "/project/c.slurm"),
+                makeDebugging(failedID, "/project/d.slurm")
+            ]
+        ),
+        now: t0
+    )
+
+    let pollPayload = try encodePollResponse([
+        (
+            sessionID: fixedID,
+            jsonPayload: [
+                "state": "fixed",
+                "round": 1,
+                "agent": "codex",
+                "verdict": "fixed",
+                "rootCause": "fixed bug",
+                "summary": "patched",
+                "filesModified": ["a.slurm"],
+                "verificationNotes": "ok",
+                "resubmittedJobIDs": ["901"],
+                "emailSent": true,
+                "emailSentAt": remoteSentISO
+            ]
+        ),
+        (
+            sessionID: unfixableID,
+            jsonPayload: [
+                "state": "unfixable",
+                "round": 1,
+                "agent": "codex",
+                "verdict": "unfixable",
+                "rootCause": "missing data",
+                "summary": "cannot fabricate",
+                "filesModified": [],
+                "verificationNotes": "checked",
+                "emailSent": true,
+                "emailSentAt": remoteSentISO
+            ]
+        ),
+        (
+            sessionID: timedOutID,
+            jsonPayload: [
+                "state": "timed_out",
+                "round": 1,
+                "agent": "codex",
+                "error": "Timed out",
+                "emailSent": true,
+                "emailSentAt": remoteSentISO
+            ]
+        ),
+        (
+            sessionID: failedID,
+            jsonPayload: [
+                "state": "failed",
+                "round": 1,
+                "agent": "codex",
+                "error": "Agent crashed",
+                "emailSent": true,
+                "emailSentAt": remoteSentISO
+            ]
+        )
+    ])
+
+    let mailer = FakeSummaryMailer()
+    let transport = FakeTransport(runHandler: { script, _ in
+        if script.contains("@@POLL_ITEM") {
+            return pollPayload
+        }
+        return ""
+    })
+    let coordinator = AutoDebugCoordinator(
+        store: store,
+        mailer: mailer,
+        transports: { _ in [transport] },
+        now: { clock.now }
+    )
+    let settings = AppSettings(autoDebugEnabled: true, notificationEmail: "user@example.com")
+    let clusterView = ClusterView(config: cluster, status: .live, snapshot: ClusterSnapshot(clusterID: cluster.id, fetchedAt: t0))
+
+    clock.advance(by: 15)
+    await coordinator.pollActiveRuns(clusters: [clusterView], settings: settings)
+
+    #expect(mailer.sentCalls.isEmpty)
+    for id in [fixedID, unfixableID, timedOutID, failedID] {
+        let session = try #require(coordinator.sessions.first(where: { $0.id == id }))
+        #expect(session.emailState == .sent(expectedSentDate))
+    }
+}
+
+@MainActor
+@Test func remoteEmailFailureFallsBackToMacAndCombinesErrorsIfBothFail() async throws {
+    let (dir, store) = makeTempStore()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let cluster = makeCluster(name: "nibi")
+    let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+    let clock = MutableClock(t0)
+
+    let s1 = UUID()
+    let s2 = UUID()
+    try store.save(
+        PersistedDebugState(
+            seenEndedJobIDs: [cluster.id: []],
+            sessions: [
+                DebugSession(
+                    id: s1,
+                    key: SessionKey(clusterID: cluster.id, canonicalScriptPath: "/project/s1.slurm"),
+                    clusterName: cluster.name,
+                    clusterUsername: cluster.username,
+                    workDir: "/scratch",
+                    editRoot: "/project",
+                    phase: .debugging(agent: .codex, round: 1, remoteRoundDir: "/tmp/s1", pid: 10, progress: "Run"),
+                    createdAt: t0,
+                    updatedAt: t0
+                ),
+                DebugSession(
+                    id: s2,
+                    key: SessionKey(clusterID: cluster.id, canonicalScriptPath: "/project/s2.slurm"),
+                    clusterName: cluster.name,
+                    clusterUsername: cluster.username,
+                    workDir: "/scratch",
+                    editRoot: "/project",
+                    phase: .debugging(agent: .codex, round: 1, remoteRoundDir: "/tmp/s2", pid: 11, progress: "Run"),
+                    createdAt: t0,
+                    updatedAt: t0
+                )
+            ]
+        ),
+        now: t0
+    )
+
+    let pollPayload = try encodePollResponse([
+        (
+            sessionID: s1,
+            jsonPayload: [
+                "state": "fixed",
+                "round": 1,
+                "agent": "codex",
+                "verdict": "fixed",
+                "rootCause": "bug",
+                "summary": "fixed",
+                "filesModified": ["s1.slurm"],
+                "verificationNotes": "ok",
+                "resubmittedJobIDs": ["401"],
+                "emailSent": false,
+                "emailError": "Connection timed out"
+            ]
+        ),
+        (
+            sessionID: s2,
+            jsonPayload: [
+                "state": "unfixable",
+                "round": 1,
+                "agent": "codex",
+                "verdict": "unfixable",
+                "rootCause": "missing file",
+                "summary": "unfixable",
+                "filesModified": [],
+                "verificationNotes": "checked",
+                "emailSent": false,
+                "emailError": "SMTP port blocked"
+            ]
+        )
+    ])
+
+    let mailer = FakeSummaryMailer()
+    let transport = FakeTransport(runHandler: { script, _ in
+        if script.contains("@@POLL_ITEM") {
+            return pollPayload
+        }
+        return ""
+    })
+    let coordinator = AutoDebugCoordinator(
+        store: store,
+        mailer: mailer,
+        transports: { _ in [transport] },
+        now: { clock.now }
+    )
+    let settings = AppSettings(autoDebugEnabled: true, notificationEmail: "user@example.com")
+    let clusterView = ClusterView(config: cluster, status: .live, snapshot: ClusterSnapshot(clusterID: cluster.id, fetchedAt: t0))
+
+    // Poll 1: s1 succeeds via Mac fallback while s2 fails local fallback too (using nextResult).
+    // Verify s1 succeeds first.
+    clock.advance(by: 10)
+    await coordinator.pollActiveRuns(clusters: [clusterView], settings: settings)
+    #expect(mailer.sentCalls.count == 2)
+
+    let session1 = try #require(coordinator.sessions.first(where: { $0.id == s1 }))
+    #expect(session1.emailState == .sent(clock.now))
+
+    // Now test combined error message when both remote and Mac fallback fail via resend / fresh poll.
+    let s3 = UUID()
+    try store.save(
+        PersistedDebugState(
+            seenEndedJobIDs: [cluster.id: []],
+            sessions: [
+                DebugSession(
+                    id: s3,
+                    key: SessionKey(clusterID: cluster.id, canonicalScriptPath: "/project/s3.slurm"),
+                    clusterName: cluster.name,
+                    clusterUsername: cluster.username,
+                    workDir: "/scratch",
+                    editRoot: "/project",
+                    phase: .debugging(agent: .codex, round: 1, remoteRoundDir: "/tmp/s3", pid: 12, progress: "Run"),
+                    createdAt: t0,
+                    updatedAt: t0
+                )
+            ]
+        ),
+        now: t0
+    )
+    let failPollPayload = try encodePollResponse([
+        (
+            sessionID: s3,
+            jsonPayload: [
+                "state": "fixed",
+                "round": 1,
+                "agent": "codex",
+                "verdict": "fixed",
+                "rootCause": "bug",
+                "summary": "fixed",
+                "filesModified": ["s3.slurm"],
+                "verificationNotes": "ok",
+                "resubmittedJobIDs": ["402"],
+                "emailSent": false,
+                "emailError": "Connection timed out"
+            ]
+        )
+    ])
+    let failMailer = FakeSummaryMailer(nextResult: .failure(.commandFailed("Auth rejected")))
+    let failTransport = FakeTransport(runHandler: { script, _ in
+        script.contains("@@POLL_ITEM") ? failPollPayload : ""
+    })
+    let failCoord = AutoDebugCoordinator(
+        store: store,
+        mailer: failMailer,
+        transports: { _ in [failTransport] },
+        now: { clock.now }
+    )
+    await failCoord.pollActiveRuns(clusters: [clusterView], settings: settings)
+    #expect(failCoord.sessions[0].emailState == .failed("Remote (Connection timed out); Mac fallback (Auth rejected)"))
+}
+
+@MainActor
+@Test func sendTestEmailUsesLiveClusterAndFallsBackToMacOnRemoteFailure() async {
+    let (dir, store) = makeTempStore()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let cluster = makeCluster(name: "tamia")
+    let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+    let remoteConfig = RemoteSMTPDeliveryConfig(
+        recipient: "user@example.com",
+        sender: "sender@gmail.com",
+        host: "smtp.gmail.com",
+        port: 587,
+        security: .startTLS,
+        username: "sender@gmail.com",
+        password: "pw"
+    )
+    let mailer = FakeSummaryMailer(stubRemoteDeliveryConfig: remoteConfig)
+    let remoteResponse = LockedValue("@@EMAIL_OK\n")
+    let transport = FakeTransport(runHandler: { script, _ in
+        if script.contains("@@EMAIL_OK") {
+            return remoteResponse.value
+        }
+        return ""
+    })
+    let coordinator = AutoDebugCoordinator(
+        store: store,
+        mailer: mailer,
+        transports: { _ in [transport] },
+        now: { t0 }
+    )
+    let settings = AppSettings(
+        notificationEmail: "user@example.com",
+        smtpHost: "smtp.gmail.com",
+        smtpPort: 587,
+        smtpUsername: "sender@gmail.com"
+    )
+    let liveCluster = ClusterView(config: cluster, status: .live, snapshot: ClusterSnapshot(clusterID: cluster.id, fetchedAt: t0))
+
+    // 1. Live cluster succeeds remotely with zero local mailer calls.
+    await coordinator.sendTestEmail(clusters: [liveCluster], settings: settings)
+    #expect(coordinator.testEmailStatus == "Test email sent from tamia to user@example.com.")
+    #expect(mailer.sentCalls.isEmpty)
+
+    // 2. Remote failure falls back to Mac SMTP and reports fallback status.
+    remoteResponse.value = "@@EMAIL_ERR [Errno 110] Connection timed out\n"
+    await coordinator.sendTestEmail(clusters: [liveCluster], settings: settings)
+    #expect(coordinator.testEmailStatus == "Remote send on tamia failed ([Errno 110] Connection timed out); sent via Mac fallback to user@example.com.")
+    #expect(mailer.sentCalls.count == 1)
+
+    // 3. Both remote and Mac fallback fail -> surfaces Failed on cluster message.
+    mailer.nextResult = .failure(.commandFailed("curl auth failed"))
+    await coordinator.sendTestEmail(clusters: [liveCluster], settings: settings)
+    #expect(coordinator.testEmailStatus == "Failed on tamia: [Errno 110] Connection timed out")
+}
+
+@MainActor
+@Test func disabledEmailNotificationsOmitRemoteMailConfigAndSkipOutcomeEmail() async throws {
+    let (dir, store) = makeTempStore()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let cluster = makeCluster(name: "nibi")
+    let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+    let clock = MutableClock(t0)
+
+    let remoteConfig = RemoteSMTPDeliveryConfig(
+        recipient: "user@example.com",
+        sender: "sender@gmail.com",
+        host: "smtp.gmail.com",
+        port: 587,
+        security: .startTLS,
+        username: "sender@gmail.com",
+        password: "pw"
+    )
+    let mailer = FakeSummaryMailer(stubRemoteDeliveryConfig: remoteConfig)
+    let record = MockJobInspectionRecord(
+        jobID: "600",
+        canonicalScriptPath: "/project/repo/run_job.slurm",
+        submitTime: t0.addingTimeInterval(-10)
+    )
+    let launchScripts = LockedValue<[String]>([])
+    let pollResponse = LockedValue("")
+
+    let transport = FakeTransport(runHandler: { script, _ in
+        if script.contains("@@SCONTROL") {
+            return buildMetadataResponse(for: [record])
+        }
+        if script.contains("_slurm_inspect_target") {
+            return buildContextResponse(for: [record])
+        }
+        if script.contains("command -v codex") {
+            return "@@PREFLIGHT_OK codex\n"
+        }
+        if script.contains("nohup bash") {
+            launchScripts.value.append(script)
+            return "PID=9001\nDIR=/home/tester/.slurm-monitor-agent/sessions/hash/round-1\n"
+        }
+        if script.contains("@@POLL_ITEM") {
+            return pollResponse.value
+        }
+        return ""
+    })
+
+    let coordinator = AutoDebugCoordinator(
+        store: store,
+        mailer: mailer,
+        transports: { _ in [transport] },
+        now: { clock.now }
+    )
+    let settings = AppSettings(
+        autoDebugEnabled: true,
+        defaultCodingAgent: .codex,
+        emailNotificationsEnabled: false,
+        notificationEmail: "user@example.com",
+        smtpHost: "smtp.gmail.com",
+        smtpPort: 587,
+        smtpSecurity: .startTLS,
+        smtpUsername: "sender@gmail.com"
+    )
+
+    // Baseline seed.
+    await coordinator.reconcile(
+        clusters: [ClusterView(config: cluster, status: .live, snapshot: ClusterSnapshot(clusterID: cluster.id, fetchedAt: t0))],
+        settings: settings
+    )
+
+    // Trigger failure round with emailNotificationsEnabled == false -> launch script omits mail.json payload.
+    clock.advance(by: 10)
+    let snap = ClusterSnapshot(
+        clusterID: cluster.id,
+        fetchedAt: clock.now,
+        ended: [EndedJob(id: "600", name: "train", state: .failed, exitCode: "1:0", endTime: clock.now, rawState: "FAILED")]
+    )
+    await coordinator.reconcile(clusters: [ClusterView(config: cluster, status: .live, snapshot: snap)], settings: settings)
+
+    #expect(launchScripts.value.count == 1)
+    #expect(!launchScripts.value[0].contains("__SMON_MAIL_EOF__"))
+    #expect(!launchScripts.value[0].contains("> \"$ROUND_DIR/mail.json\""))
+    #expect(!launchScripts.value[0].contains("smtp.gmail.com"))
+    #expect(coordinator.sessions.count == 1)
+    let sessionID = coordinator.sessions[0].id
+
+    // Poll completion -> records .skippedNoEmail with zero local mailer sends even though notificationEmail is populated.
+    pollResponse.value = try encodePollResponse([
+        (
+            sessionID: sessionID,
+            jsonPayload: [
+                "state": "fixed",
+                "round": 1,
+                "agent": "codex",
+                "verdict": "fixed",
+                "rootCause": "typo",
+                "summary": "fixed typo",
+                "filesModified": ["run_job.slurm"],
+                "verificationNotes": "ok",
+                "resubmittedJobIDs": ["601"]
+            ]
+        )
+    ])
+    clock.advance(by: 15)
+    await coordinator.pollActiveRuns(clusters: [ClusterView(config: cluster, status: .live, snapshot: snap)], settings: settings)
+
+    #expect(coordinator.sessions[0].emailState == .skippedNoEmail)
+    #expect(mailer.sentCalls.isEmpty)
 }

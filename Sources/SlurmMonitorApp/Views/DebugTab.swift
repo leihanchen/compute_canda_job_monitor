@@ -63,15 +63,16 @@ enum AutoDebugDisplay {
         case .failed(let message):
             return ("Email failed: \(message)", .red)
         case .skippedNoEmail:
-            return ("Email skipped (no recipient configured)", .secondary)
+            return ("Email skipped", .secondary)
         }
     }
 
-    static func shouldShowResendEmail(for session: DebugSession, notificationEmail: String) -> Bool {
+    static func shouldShowResendEmail(for session: DebugSession, settings: AppSettings) -> Bool {
+        guard settings.emailNotificationsEnabled else { return false }
         if case .failed = session.emailState {
             return true
         }
-        let hasRecipient = !notificationEmail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasRecipient = !settings.notificationEmail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         guard hasRecipient else { return false }
         switch session.phase {
         case .watchingResubmitted, .completed, .needsHumanAttention:
@@ -613,6 +614,14 @@ private struct DebugSessionCard: View {
     }
 
     private var shouldShowEmailLine: Bool {
+        if !env.settings.emailNotificationsEnabled {
+            switch session.emailState {
+            case .sent, .failed:
+                return true
+            case .pending, .skippedNoEmail:
+                return false
+            }
+        }
         if !session.rounds.isEmpty {
             return true
         }
@@ -639,7 +648,7 @@ private struct DebugSessionCard: View {
     private func actionButtons(isBusy: Bool, isLive: Bool) -> some View {
         let showResend = AutoDebugDisplay.shouldShowResendEmail(
             for: session,
-            notificationEmail: env.settings.notificationEmail
+            settings: env.settings
         )
 
         HStack(spacing: 6) {
@@ -765,7 +774,9 @@ private struct DebugSessionCard: View {
                 }
                 .controlSize(.small)
                 .disabled(
-                    isBusy || env.settings.notificationEmail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    isBusy
+                        || !env.settings.emailNotificationsEnabled
+                        || env.settings.notificationEmail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 )
             }
 

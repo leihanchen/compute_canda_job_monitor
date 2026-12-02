@@ -17,6 +17,41 @@ public enum CodingAgentKind: String, Codable, CaseIterable, Identifiable, Coding
     }
 }
 
+/// TLS transport mode for outbound SMTP summary emails.
+public enum SMTPSecurity: String, Codable, CaseIterable, Identifiable, Sendable {
+    case startTLS
+    case sslTLS
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .startTLS:
+            return "STARTTLS (587)"
+        case .sslTLS:
+            return "SSL/TLS (465)"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .startTLS:
+            return "STARTTLS"
+        case .sslTLS:
+            return "SSL/TLS"
+        }
+    }
+
+    public var defaultPort: Int {
+        switch self {
+        case .startTLS:
+            return 587
+        case .sslTLS:
+            return 465
+        }
+    }
+}
+
 /// Global application preferences persisted in `UserDefaults`.
 public struct AppSettings: Codable, Equatable, Sendable {
     private static let storageKey = "appSettings"
@@ -31,8 +66,13 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var autoStartDelaySeconds: Int
     public var maxAutoDebugRounds: Int
     public var allowUnsandboxedCodex: Bool
+    public var emailNotificationsEnabled: Bool
     public var notificationEmail: String
-    public var himalayaAccount: String
+    public var smtpHost: String
+    public var smtpPort: Int
+    public var smtpSecurity: SMTPSecurity
+    public var smtpUsername: String
+    public var smtpFromAddress: String
 
     public init(
         refreshIntervalMinutes: Int = 5,
@@ -44,8 +84,13 @@ public struct AppSettings: Codable, Equatable, Sendable {
         autoStartDelaySeconds: Int = 0,
         maxAutoDebugRounds: Int = 2,
         allowUnsandboxedCodex: Bool = false,
+        emailNotificationsEnabled: Bool? = nil,
         notificationEmail: String = "",
-        himalayaAccount: String = ""
+        smtpHost: String = "",
+        smtpPort: Int = 587,
+        smtpSecurity: SMTPSecurity = .startTLS,
+        smtpUsername: String = "",
+        smtpFromAddress: String = ""
     ) {
         self.refreshIntervalMinutes = refreshIntervalMinutes
         self.stayAwakeWhilePluggedIn = stayAwakeWhilePluggedIn
@@ -56,8 +101,14 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.autoStartDelaySeconds = autoStartDelaySeconds
         self.maxAutoDebugRounds = maxAutoDebugRounds
         self.allowUnsandboxedCodex = allowUnsandboxedCodex
+        self.emailNotificationsEnabled = emailNotificationsEnabled
+            ?? !notificationEmail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         self.notificationEmail = notificationEmail
-        self.himalayaAccount = himalayaAccount
+        self.smtpHost = smtpHost
+        self.smtpPort = smtpPort
+        self.smtpSecurity = smtpSecurity
+        self.smtpUsername = smtpUsername
+        self.smtpFromAddress = smtpFromAddress
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -70,8 +121,13 @@ public struct AppSettings: Codable, Equatable, Sendable {
         case autoStartDelaySeconds
         case maxAutoDebugRounds
         case allowUnsandboxedCodex
+        case emailNotificationsEnabled
         case notificationEmail
-        case himalayaAccount
+        case smtpHost
+        case smtpPort
+        case smtpSecurity
+        case smtpUsername
+        case smtpFromAddress
     }
 
     /// Missing keys fall back to defaults so settings saved by older versions still load.
@@ -94,10 +150,16 @@ public struct AppSettings: Codable, Equatable, Sendable {
             ?? defaults.maxAutoDebugRounds
         allowUnsandboxedCodex = try c.decodeIfPresent(Bool.self, forKey: .allowUnsandboxedCodex)
             ?? defaults.allowUnsandboxedCodex
-        notificationEmail = try c.decodeIfPresent(String.self, forKey: .notificationEmail)
+        let decodedNotificationEmail = try c.decodeIfPresent(String.self, forKey: .notificationEmail)
             ?? defaults.notificationEmail
-        himalayaAccount = try c.decodeIfPresent(String.self, forKey: .himalayaAccount)
-            ?? defaults.himalayaAccount
+        emailNotificationsEnabled = try c.decodeIfPresent(Bool.self, forKey: .emailNotificationsEnabled)
+            ?? !decodedNotificationEmail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        notificationEmail = decodedNotificationEmail
+        smtpHost = try c.decodeIfPresent(String.self, forKey: .smtpHost) ?? defaults.smtpHost
+        smtpPort = try c.decodeIfPresent(Int.self, forKey: .smtpPort) ?? defaults.smtpPort
+        smtpSecurity = try c.decodeIfPresent(SMTPSecurity.self, forKey: .smtpSecurity) ?? defaults.smtpSecurity
+        smtpUsername = try c.decodeIfPresent(String.self, forKey: .smtpUsername) ?? defaults.smtpUsername
+        smtpFromAddress = try c.decodeIfPresent(String.self, forKey: .smtpFromAddress) ?? defaults.smtpFromAddress
     }
 
     /// Loads saved settings from `defaults`, returning defaults when absent or unreadable.

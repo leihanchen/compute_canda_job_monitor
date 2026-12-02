@@ -51,6 +51,7 @@ struct AppPaths: Sendable {
     let sshConfig: URL
     let userSSHConfig: URL
     let debugSessions: URL
+    let smtpSecret: URL
     let socketTemplate: String
 
     static let `default`: AppPaths = AppPaths()
@@ -71,6 +72,7 @@ struct AppPaths: Sendable {
         self.cache = root.appendingPathComponent("cache", isDirectory: true)
         self.sshConfig = root.appendingPathComponent("ssh_config", isDirectory: false)
         self.debugSessions = root.appendingPathComponent("debug-sessions.json", isDirectory: false)
+        self.smtpSecret = root.appendingPathComponent("smtp-secret", isDirectory: false)
         self.socketTemplate = socketTemplate
     }
 }
@@ -87,6 +89,7 @@ final class AppEnvironment: ObservableObject {
     let autoDebug: AutoDebugCoordinator
     let paths: AppPaths
     let runner: CommandRunner
+    let smtpSecretStore: SMTPSecretStore
 
     @Published var settings: AppSettings {
         didSet {
@@ -176,7 +179,9 @@ final class AppEnvironment: ObservableObject {
         )
 
         let debugStore = DebugSessionStore(fileURL: paths.debugSessions)
-        let mailer = autoDebugMailer ?? HimalayaMailer(runner: runner)
+        let secretStore = SMTPSecretStore(fileURL: paths.smtpSecret)
+        self.smtpSecretStore = secretStore
+        let mailer = autoDebugMailer ?? SMTPMailer(runner: runner, secretStore: secretStore)
         let notifier = autoDebugNotifier ?? { notification in
             UserNotificationPresenter.post(notification)
         }
@@ -447,6 +452,23 @@ final class AppEnvironment: ObservableObject {
             guard let self else { return }
             await self.autoDebug.resendEmail(sessionID, settings: self.settings)
         }
+    }
+
+    func loadSMTPPassword() -> String {
+        smtpSecretStore.loadPassword()
+    }
+
+    func saveSMTPPassword(_ password: String) {
+        try? smtpSecretStore.savePassword(password)
+    }
+
+    func saveEmailSettings(password: String) {
+        settings.save(to: userDefaults)
+        saveSMTPPassword(password)
+    }
+
+    func sendAutoDebugTestEmail() async {
+        await autoDebug.sendTestEmail(clusters: model.clusters, settings: settings)
     }
 
     func dismissAutoDebug(_ sessionID: UUID) {

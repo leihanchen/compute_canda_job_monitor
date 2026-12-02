@@ -230,7 +230,8 @@ public enum RemoteDebugRunner {
         round: Int,
         plan: ResubmitPlan,
         allowUnsandboxedCodex: Bool,
-        previousSummary: DebugRoundSummary?
+        previousSummary: DebugRoundSummary?,
+        mailConfig: RemoteSMTPDeliveryConfig? = nil
     ) -> String {
         let effectiveWorkDir = session.workDir.isEmpty ? (session.editRoot.isEmpty ? "." : session.editRoot) : session.workDir
         let effectiveEditRoot = session.editRoot.isEmpty ? effectiveWorkDir : session.editRoot
@@ -254,6 +255,9 @@ public enum RemoteDebugRunner {
             editRoot: effectiveEditRoot,
             explicitAgentSessionID: explicitAgentSessionID
         )
+        let mailJSON = mailConfig.flatMap {
+            encodeRoundMailJSON(session: session, scriptPath: scriptPath, mailConfig: $0)
+        }
         let tasksTSV = buildTasksTSV(tasks: session.attachedTasks)
         let tasksSH = buildTasksScript(commands: plan.commands)
         let initialStatusJSON = encodeInitialStatusJSON(
@@ -284,7 +288,7 @@ public enum RemoteDebugRunner {
             "ROUND_DIR=\"$HOME/\(roundRel)\"",
             "mkdir -p \"$STATE_ROOT/workdir-locks\" \"$SESSION_DIR\" \"$ROUND_DIR/backup\"",
             "chmod 700 \"$STATE_ROOT\" \"$STATE_ROOT/workdir-locks\" \"$SESSION_DIR\" \"$ROUND_DIR\" \"$ROUND_DIR/backup\"",
-            "rm -f \"$ROUND_DIR/status.json\" \"$ROUND_DIR/agent-result.json\" \"$ROUND_DIR/agent-raw.json\" \"$ROUND_DIR/agent-events.jsonl\" \"$ROUND_DIR/agent-stderr.log\" \"$ROUND_DIR/attempted.patch\" \"$ROUND_DIR/diff.patch\" \"$ROUND_DIR/diff.stat\" \"$ROUND_DIR/runner.log\" \"$ROUND_DIR/runner.pid\" \"$ROUND_DIR/runner.host\" \"$ROUND_DIR/heartbeat\" \"$ROUND_DIR/cancel.requested\" \"$ROUND_DIR/sbatch.out\" \"$ROUND_DIR/sbatch.err\"",
+            "rm -f \"$ROUND_DIR/status.json\" \"$ROUND_DIR/agent-result.json\" \"$ROUND_DIR/agent-raw.json\" \"$ROUND_DIR/agent-events.jsonl\" \"$ROUND_DIR/agent-stderr.log\" \"$ROUND_DIR/attempted.patch\" \"$ROUND_DIR/diff.patch\" \"$ROUND_DIR/diff.stat\" \"$ROUND_DIR/runner.log\" \"$ROUND_DIR/runner.pid\" \"$ROUND_DIR/runner.host\" \"$ROUND_DIR/heartbeat\" \"$ROUND_DIR/cancel.requested\" \"$ROUND_DIR/sbatch.out\" \"$ROUND_DIR/sbatch.err\" \"$ROUND_DIR/mail.json\" \"$ROUND_DIR/email-status.json\"",
             "rm -rf \"$ROUND_DIR/backup\" && mkdir -p \"$ROUND_DIR/backup\" && chmod 700 \"$ROUND_DIR/backup\""
         ]
 
@@ -294,6 +298,10 @@ public enum RemoteDebugRunner {
         lines.append(heredocWrite(content: tasksSH, target: "\"$ROUND_DIR/tasks.sh\"", label: "TASKS_SH"))
         lines.append(heredocWrite(content: pythonHelperScript, target: "\"$ROUND_DIR/helper.py\"", label: "HELPER"))
         lines.append(heredocWrite(content: runnerSH, target: "\"$ROUND_DIR/runner.sh\"", label: "RUNNER"))
+        if let mailJSON {
+            lines.append("(\n  umask 077\n  \(heredocWrite(content: mailJSON, target: "\"$ROUND_DIR/mail.json\"", label: "MAIL"))\n)")
+            lines.append("chmod 600 \"$ROUND_DIR/mail.json\"")
+        }
 
         // Preserve any prior per-agent session IDs in session.json if Swift didn't carry one.
         lines.append(heredocWrite(content: sessionJSON, target: "\"$SESSION_DIR/session.json.new\"", label: "SESSION"))
@@ -503,6 +511,7 @@ public enum RemoteDebugRunner {
         ROUND_DIR=\(quotedDir)
         if [ -d "$ROUND_DIR" ]; then
           touch "$ROUND_DIR/cancel.requested"
+          rm -f "$ROUND_DIR/mail.json" 2>/dev/null || true
           if [ -f "$ROUND_DIR/runner.pid" ]; then
             _PID="$(cat "$ROUND_DIR/runner.pid" 2>/dev/null || true)"
             if [ -n "$_PID" ] && kill -0 "$_PID" 2>/dev/null; then
@@ -526,6 +535,7 @@ public enum RemoteDebugRunner {
           if [ -f "$ROUND_DIR/helper.py" ] && command -v python3 >/dev/null 2>&1; then
             python3 "$ROUND_DIR/helper.py" ensure_cancelled "$ROUND_DIR"
           fi
+          rm -f "$ROUND_DIR/mail.json" 2>/dev/null || true
         fi
         printf '@@CANCEL_OK\\n'
         """
@@ -623,6 +633,109 @@ public enum RemoteDebugRunner {
         python3 "$ROUND_DIR/helper.py" revert_fix "$ROUND_DIR"
         printf '@@REVERT_OK\\n'
         """
+    }
+
+    /// Generates an ephemeral remote Python SMTP test script leaving zero files or argv secrets on the cluster.
+    public static func remoteTestEmailScript(
+        config: RemoteSMTPDeliveryConfig,
+        subject: String,
+        body: String
+    ) -> String {
+        let payload = RemoteTestEmailPayload(
+            host: config.host,
+            port: config.port,
+            security: config.security.rawValue,
+            username: config.username,
+            password: config.password,
+            sender: config.sender,
+            recipient: config.recipient,
+            subject: subject,
+            body: body
+        )
+        let jsonText = encodeCompactJSON(payload) ?? "{}"
+        let b64 = Data(jsonText.utf8).base64EncodedString()
+        var sentinel = "__SMON_TEST_MAIL_EOF__"
+        while b64.contains(sentinel) {
+            sentinel += "_X"
+        }
+        return """
+        if ! command -v python3 >/dev/null 2>&1; then
+          printf '@@EMAIL_ERR python3 not found on cluster\\n'
+          exit 0
+        fi
+        python3 - <<'\(sentinel)'
+        import base64
+        import json
+        import os
+        import smtplib
+        import ssl
+        from email.message import EmailMessage
+        from email.utils import formatdate, make_msgid
+
+        def clean_header(value):
+            return str(value).replace("\\r", "").replace("\\n", "")
+
+        cfg = None
+        try:
+            cfg = json.loads(base64.b64decode("\(b64)").decode("utf-8"))
+            msg = EmailMessage()
+            msg["From"] = clean_header(cfg["sender"])
+            msg["To"] = clean_header(cfg["recipient"])
+            msg["Subject"] = clean_header(cfg["subject"])
+            msg["Date"] = formatdate(localtime=False)
+            msg["Message-ID"] = make_msgid(domain="slurm-monitor")
+            msg.set_content(cfg["body"])
+
+            cafile = os.environ.get("SSL_CERT_FILE") or None
+            context = ssl.create_default_context(cafile=cafile if (cafile and os.path.isfile(cafile)) else None)
+            if cfg.get("security") == "sslTLS":
+                with smtplib.SMTP_SSL(cfg["host"], int(cfg["port"]), timeout=15, context=context, local_hostname="localhost") as server:
+                    server.login(cfg["username"], cfg["password"])
+                    server.send_message(msg)
+            else:
+                with smtplib.SMTP(cfg["host"], int(cfg["port"]), timeout=15, local_hostname="localhost") as server:
+                    server.ehlo()
+                    server.starttls(context=context)
+                    server.ehlo()
+                    server.login(cfg["username"], cfg["password"])
+                    server.send_message(msg)
+            print("@@EMAIL_OK")
+        except Exception as exc:
+            err = str(exc).replace("\\r", " ").replace("\\n", " ").strip()
+            if isinstance(cfg, dict):
+                pw = cfg.get("password") or ""
+                if pw:
+                    err = err.replace(pw, "<redacted>")
+            if not err:
+                err = exc.__class__.__name__
+            print(f"@@EMAIL_ERR {err[:300]}")
+        \(sentinel)
+        """
+    }
+
+    /// Parses output markers emitted by `remoteTestEmailScript(...)`.
+    public static func parseRemoteTestEmailOutput(_ output: String) -> Result<Void, MailerError> {
+        let lines = output.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map { raw in
+            (raw.last == "\r" ? String(raw.dropLast()) : String(raw))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        for line in lines {
+            if line == "@@EMAIL_OK" {
+                return .success(())
+            }
+            if line == "@@EMAIL_ERR" {
+                return .failure(.commandFailed("Remote SMTP delivery failed"))
+            }
+            if line.hasPrefix("@@EMAIL_ERR ") {
+                let reason = String(line.dropFirst("@@EMAIL_ERR ".count))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                return .failure(.commandFailed(reason.isEmpty ? "Remote SMTP delivery failed" : reason))
+            }
+        }
+
+        let summary = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        return .failure(.commandFailed(summary.isEmpty ? "No remote email response received." : String(summary.prefix(300))))
     }
 
     // MARK: - Private Swift Helpers
@@ -865,6 +978,36 @@ public enum RemoteDebugRunner {
         return encodeCompactJSON(payload) ?? "{}"
     }
 
+    private static func encodeRoundMailJSON(
+        session: DebugSession,
+        scriptPath: String,
+        mailConfig: RemoteSMTPDeliveryConfig
+    ) -> String? {
+        let tasks = session.attachedTasks.map { task in
+            RemoteRoundMailTaskPayload(
+                jobID: task.jobID,
+                jobName: task.jobName,
+                rawState: task.rawState,
+                exitCode: task.exitCode
+            )
+        }
+        let payload = RemoteRoundMailPayload(
+            recipient: mailConfig.recipient,
+            sender: mailConfig.sender,
+            host: mailConfig.host,
+            port: mailConfig.port,
+            security: mailConfig.security.rawValue,
+            username: mailConfig.username,
+            password: mailConfig.password,
+            clusterName: session.clusterName,
+            canonicalScriptPath: scriptPath,
+            scriptDisplayName: session.key.scriptDisplayName,
+            maxRounds: session.maxRounds,
+            attachedTasks: tasks
+        )
+        return encodeCompactJSON(payload)
+    }
+
     private static func encodeInitialStatusJSON(
         round: Int,
         agent: CodingAgentKind,
@@ -887,7 +1030,10 @@ public enum RemoteDebugRunner {
             agentSessionID: nil,
             error: nil,
             progress: "Starting detached runner",
-            completedAt: nil
+            completedAt: nil,
+            emailSent: nil,
+            emailSentAt: nil,
+            emailError: nil
         )
         return encodeCompactJSON(payload) ?? #"{"state":"running"}"#
     }
@@ -968,6 +1114,7 @@ public enum RemoteDebugRunner {
         RESUBMIT_IDS_CSV=""
         SCRIPT_MODIFIED=0
         DISCOVERED_SESSION_ID=""
+        SANDBOX_BLOCKED=0
 
         start_heartbeat() {
           local main_pid="$$"
@@ -1125,6 +1272,23 @@ public enum RemoteDebugRunner {
 
           local completed_ts
           completed_ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          if [ -f "$ROUND_DIR/mail.json" ] && [ "$SANDBOX_BLOCKED" -eq 0 ] && [ ! -f "$ROUND_DIR/cancel.requested" ]; then
+            case "$FINAL_STATE" in
+              fixed|awaiting_batch_approval|unfixable|timed_out|failed)
+                python3 "$ROUND_DIR/helper.py" send_round_email \\
+                  "$ROUND_DIR" \\
+                  "$FINAL_STATE" \\
+                  "$ROUND_NUM" \\
+                  "$AGENT_KIND" \\
+                  "$SCRIPT_MODIFIED" \\
+                  "$RESUBMIT_IDS_CSV" \\
+                  "$EXIT_REASON" \\
+                  "$completed_ts" || true
+                ;;
+            esac
+          fi
+          rm -f "$ROUND_DIR/mail.json" 2>/dev/null || true
+
           python3 "$ROUND_DIR/helper.py" write_status \\
             "$ROUND_DIR" \\
             "$FINAL_STATE" \\
@@ -1194,6 +1358,7 @@ public enum RemoteDebugRunner {
 
         if ! python3 "$ROUND_DIR/helper.py" extract_result "$AGENT_KIND" "$ROUND_DIR" "$SESSION_DIR"; then
           if [ "$AGENT_KIND" = "codex" ] && [ "$ALLOW_UNSANDBOXED" -eq 0 ] && python3 "$ROUND_DIR/helper.py" has_sandbox_error "$STDERR_FILE" "$EVENTS_FILE"; then
+            SANDBOX_BLOCKED=1
             FINAL_STATE="failed"
             EXIT_REASON="Codex workspace-write sandbox was blocked on cluster. Switch to Grok Build or enable unsandboxed Codex in Settings."
           else
@@ -1335,10 +1500,14 @@ public enum RemoteDebugRunner {
     import os
     import shutil
     import signal
+    import smtplib
+    import ssl
     import subprocess
     import sys
     import tarfile
     import time
+    from email.message import EmailMessage
+    from email.utils import formatdate, make_msgid
 
     EXCLUDED_GLOBS = (
         "*.pt", "*.pth", "*.ckpt", "*.safetensors", "*.bin",
@@ -1929,7 +2098,7 @@ public enum RemoteDebugRunner {
         print(",".join(ids))
 
 
-    def cmd_write_status(round_dir, state, round_num, agent_kind, script_mod, ids_csv, sess_id, error_msg, completed_ts):
+    def load_round_artifacts(round_dir, script_mod):
         result_obj = read_json(os.path.join(round_dir, "agent-result.json"), {}) or {}
         diff_stat = None
         diff_excerpt = None
@@ -1953,7 +2122,161 @@ public enum RemoteDebugRunner {
                 f == script_path or os.path.basename(f) == script_name for f in files_modified
             ):
                 files_modified.append(script_name)
+        return result_obj, diff_stat, diff_excerpt, files_modified
 
+
+    def clean_header(value):
+        return str(value).replace("\r", "").replace("\n", "")
+
+
+    def send_smtp_message(cfg, subject, body):
+        msg = EmailMessage()
+        msg["From"] = clean_header(cfg["sender"])
+        msg["To"] = clean_header(cfg["recipient"])
+        msg["Subject"] = clean_header(subject)
+        msg["Date"] = formatdate(localtime=False)
+        msg["Message-ID"] = make_msgid(domain="slurm-monitor")
+        msg.set_content(body)
+
+        cafile = os.environ.get("SSL_CERT_FILE") or None
+        context = ssl.create_default_context(cafile=cafile if (cafile and os.path.isfile(cafile)) else None)
+        host = str(cfg["host"]).strip()
+        port = int(cfg["port"])
+        username = str(cfg["username"])
+        password = str(cfg["password"])
+        if cfg.get("security") == "sslTLS":
+            with smtplib.SMTP_SSL(host, port, timeout=15, context=context, local_hostname="localhost") as server:
+                server.login(username, password)
+                server.send_message(msg)
+        else:
+            with smtplib.SMTP(host, port, timeout=15, local_hostname="localhost") as server:
+                server.ehlo()
+                server.starttls(context=context)
+                server.ehlo()
+                server.login(username, password)
+                server.send_message(msg)
+
+
+    def format_round_email(cfg, round_dir, state, round_num, agent_kind, script_mod, ids_csv, error_msg, completed_ts):
+        result_obj, diff_stat, diff_excerpt, files_modified = load_round_artifacts(round_dir, script_mod)
+        outcome_labels = {
+            "fixed": "fixed",
+            "awaiting_batch_approval": "awaiting approval",
+            "unfixable": "unfixable",
+            "timed_out": "timed out",
+            "failed": "failed",
+        }
+        outcome_label = outcome_labels.get(state, state)
+        agent_display = "Codex" if agent_kind == "codex" else ("Grok Build" if agent_kind == "grokBuild" else agent_kind)
+        script_path = str(cfg.get("canonicalScriptPath", ""))
+        script_display = str(cfg.get("scriptDisplayName") or (os.path.basename(script_path) if script_path else ""))
+        cluster_name = str(cfg.get("clusterName", ""))
+        max_rounds = int(cfg.get("maxRounds", 2) or 2)
+
+        subject = f"[Slurm Monitor] {clean_header(outcome_label)}: {clean_header(script_display)} ({clean_header(cluster_name)})"
+
+        tasks = cfg.get("attachedTasks") or []
+        if tasks:
+            failed_jobs_block = "\n".join(
+                f"- {t.get('jobID', '')} ({t.get('jobName', '')}, state: {t.get('rawState', '')}, exit: {t.get('exitCode', '')})"
+                for t in tasks
+            )
+        else:
+            failed_jobs_block = "- None"
+
+        modified_files_block = "\n".join(f"- {f}" for f in files_modified) if files_modified else "- None"
+        resubmitted = [x for x in ids_csv.split(",") if x] if ids_csv else []
+        resubmitted_display = ", ".join(resubmitted) if resubmitted else "None"
+
+        verdict = result_obj.get("verdict") or (state if state in ("timed_out", "failed") else outcome_label)
+        root_cause = result_obj.get("rootCause") or error_msg or "N/A"
+        summary_text = result_obj.get("summary") or (
+            error_msg if (state in ("timed_out", "failed") and error_msg) else "No round summary recorded."
+        )
+
+        lines = [
+            f"Cluster: {cluster_name}",
+            f"Script: {script_path}",
+            f"Outcome: {outcome_label}",
+            f"Verdict: {verdict}",
+            f"Agent: {agent_display}",
+            f"Round: {int(round_num)}/{max_rounds}",
+            f"Timestamp: {completed_ts}",
+            f"Resubmitted Slurm Jobs: {resubmitted_display}",
+            "",
+            "Failed Jobs:",
+            failed_jobs_block,
+            "",
+            "Root Cause:",
+            str(root_cause),
+            "",
+            "Summary:",
+            str(summary_text),
+            "",
+            "Modified Files:",
+            modified_files_block,
+        ]
+
+        verification_notes = str(result_obj.get("verificationNotes") or "").strip()
+        if verification_notes:
+            lines.extend(["", "Verification Notes:", verification_notes])
+        if diff_stat:
+            lines.extend(["", "Diff Stat:", diff_stat])
+        if diff_excerpt:
+            lines.extend(["", "Diff Excerpt:", diff_excerpt.strip()])
+
+        return subject, "\n".join(lines)
+
+
+    def cmd_send_round_email(round_dir, state, round_num, agent_kind, script_mod, ids_csv, error_msg, completed_ts):
+        mail_path = os.path.join(round_dir, "mail.json")
+        if not os.path.isfile(mail_path):
+            return
+        cfg = None
+        try:
+            cfg = read_json(mail_path)
+        finally:
+            try:
+                os.unlink(mail_path)
+            except OSError:
+                pass
+        if not isinstance(cfg, dict):
+            return
+
+        email_status_path = os.path.join(round_dir, "email-status.json")
+        try:
+            host = str(cfg.get("host", "")).strip()
+            username = str(cfg.get("username", "")).strip()
+            password = str(cfg.get("password", ""))
+            sender = str(cfg.get("sender", "")).strip()
+            recipient = str(cfg.get("recipient", "")).strip()
+            port = int(cfg.get("port", 587))
+            if not (host and username and password and sender and recipient and 1 <= port <= 65535):
+                raise ValueError("Incomplete SMTP configuration")
+            subject, body = format_round_email(
+                cfg, round_dir, state, round_num, agent_kind, script_mod, ids_csv, error_msg, completed_ts
+            )
+            send_smtp_message(cfg, subject, body)
+            write_atomic(
+                email_status_path,
+                json.dumps({"emailSent": True, "emailSentAt": completed_ts, "emailError": None}, sort_keys=True),
+            )
+        except Exception as exc:
+            err = str(exc).replace("\r", " ").replace("\n", " ").strip()
+            pw = str(cfg.get("password", "")) if isinstance(cfg, dict) else ""
+            if pw:
+                err = err.replace(pw, "<redacted>")
+            if not err:
+                err = exc.__class__.__name__
+            write_atomic(
+                email_status_path,
+                json.dumps({"emailSent": False, "emailSentAt": None, "emailError": err[:300]}, sort_keys=True),
+            )
+
+
+    def cmd_write_status(round_dir, state, round_num, agent_kind, script_mod, ids_csv, sess_id, error_msg, completed_ts):
+        result_obj, diff_stat, diff_excerpt, files_modified = load_round_artifacts(round_dir, script_mod)
+        email_status = read_json(os.path.join(round_dir, "email-status.json"), {}) or {}
         resubmitted = [x for x in ids_csv.split(",") if x] if ids_csv else []
         payload = {
             "state": state,
@@ -1973,6 +2296,9 @@ public enum RemoteDebugRunner {
             "error": error_msg or None,
             "progress": None,
             "completedAt": completed_ts,
+            "emailSent": bool(email_status.get("emailSent", False)),
+            "emailSentAt": email_status.get("emailSentAt"),
+            "emailError": email_status.get("emailError"),
         }
         write_atomic(os.path.join(round_dir, "status.json"), json.dumps(payload, sort_keys=True))
 
@@ -2070,6 +2396,10 @@ public enum RemoteDebugRunner {
 
 
     def cmd_ensure_cancelled(round_dir):
+        try:
+            os.unlink(os.path.join(round_dir, "mail.json"))
+        except OSError:
+            pass
         locks_file = os.path.join(round_dir, "locks.list")
         runner_pid = ""
         pid_path = os.path.join(round_dir, "runner.pid")
@@ -2131,6 +2461,7 @@ public enum RemoteDebugRunner {
             "has_sandbox_error": cmd_has_sandbox_error,
             "error_snippet": cmd_error_snippet,
             "parse_sbatch_ids": cmd_parse_sbatch_ids,
+            "send_round_email": cmd_send_round_email,
             "write_status": cmd_write_status,
             "mark_approved": cmd_mark_approved,
             "progress": cmd_progress,
@@ -2159,6 +2490,40 @@ private struct SessionMetadataPayload: Codable {
     let currentRound: Int
 }
 
+private struct RemoteRoundMailTaskPayload: Codable {
+    let jobID: String
+    let jobName: String
+    let rawState: String
+    let exitCode: String
+}
+
+private struct RemoteRoundMailPayload: Codable {
+    let recipient: String
+    let sender: String
+    let host: String
+    let port: Int
+    let security: String
+    let username: String
+    let password: String
+    let clusterName: String
+    let canonicalScriptPath: String
+    let scriptDisplayName: String
+    let maxRounds: Int
+    let attachedTasks: [RemoteRoundMailTaskPayload]
+}
+
+private struct RemoteTestEmailPayload: Codable {
+    let host: String
+    let port: Int
+    let security: String
+    let username: String
+    let password: String
+    let sender: String
+    let recipient: String
+    let subject: String
+    let body: String
+}
+
 private struct RemoteStatusPayload: Codable {
     let state: String
     let round: Int?
@@ -2177,6 +2542,9 @@ private struct RemoteStatusPayload: Codable {
     let error: String?
     let progress: String?
     let completedAt: String?
+    let emailSent: Bool?
+    let emailSentAt: String?
+    let emailError: String?
 
     func toSummary() -> DebugRoundSummary {
         let parsedAgent = agent.flatMap(CodingAgentKind.init(rawValue:)) ?? .codex

@@ -86,7 +86,7 @@ public struct FailedTaskSpec: Codable, Identifiable, Hashable, Sendable {
     }
 }
 
-/// Delivery state of the summary notification email sent via local `himalaya`.
+/// Delivery state of the summary notification email.
 public enum EmailDeliveryState: Codable, Hashable, Sendable {
     case pending
     case sent(Date)

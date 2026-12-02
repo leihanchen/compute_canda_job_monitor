@@ -4,7 +4,7 @@ Date: 2026-11-29 · Branch: `feat/failed-job-postprocessing` · Status: draft fo
 
 ## 1. Intent
 
-When monitored Slurm jobs fail due to bugs in user code or batch scripts, **Slurm Monitor** detects the failure, alerts the user with a 3-minute choice prompt (**Codex** or **Grok Build**), invokes the chosen coding agent directly on the cluster server to inspect logs and fix the bug, sends an email summary via local `himalaya` (configured in the author's setup for `leihan.chen@torontomu.ca`), and automatically resubmits the failed jobs via `sbatch`.
+When monitored Slurm jobs fail due to bugs in user code or batch scripts, **Slurm Monitor** detects the failure, alerts the user or immediately invokes the chosen coding agent directly on the cluster server to inspect logs and fix the bug, sends an email summary directly from the cluster login node via Python `smtplib` (even if the MacBook sleeps or disconnects mid-round, with macOS `SMTPMailer` fallback if a cluster blocks SMTP), and automatically resubmits the failed jobs via `sbatch`.
 
 **Why:** Parameter sweeps and job arrays frequently fail together from a single bug. Opening SSH sessions manually across Alliance/SciNet clusters to read `slurm-*.out`, patch scripts, and resubmit arrays is tedious. Grouping failed jobs by **`(cluster, canonicalJobScript)`** gives every batch sharing the same script **one** agent debugging session on the server, eliminating duplicate work and concurrent file edits.
 
@@ -16,7 +16,7 @@ Goals *(features and guarantees)*
 - Execute coding agents exclusively on the remote cluster login node in the job's working directory and script/repo root, never on macOS *(User decision)*.
 - Verify agent binary availability, authentication, and runtime prerequisites on the server before starting; if unavailable, fail immediately and show an in-app error prompt (`"Coding agent unavailable on <cluster>"`) with setup/login instructions *(User decision)*.
 - Cap automatic fix-and-resubmit cycles per script (default **2 rounds**), reusing the persistent agent `session_id` across rounds *(User decision)*.
-- Email the debug summary from the macOS app via the local `himalaya` CLI (`Option A`) to the user's configured recipient address *(User decision)*.
+- Email the debug summary directly from the detached cluster `runner.sh` (`helper.py` using Python stdlib `smtplib`) to the user's configured recipient address so summaries arrive immediately even while macOS is asleep, with automatic macOS `SMTPMailer` (`/usr/bin/curl`) fallback if a cluster blocks outbound SMTP ports.
 - Preserve the v0.0.0 SSH architecture: reuse live `SharedSSHTransport` (`BatchMode=yes`, `ControlMaster=no`) cleanly without killing Terminal connections, running `scancel` silently on user jobs, or triggering background Duo MFA pushes.
 
 Non-goals (this version) *(explicitly relaxing v0.0.0's "read-only panel" rule for opt-in auto-debug & `sbatch` resubmission — User decision)*
@@ -24,7 +24,7 @@ Non-goals (this version) *(explicitly relaxing v0.0.0's "read-only panel" rule f
 - ACP (`stdio` JSON-RPC) over SSH (Codex does not bundle ACP without extra Node tooling, and interactive pipes break when the laptop sleeps).
 - Auto-fixing `CANCELLED`, `TIMEOUT`, `OUT_OF_MEMORY`, or cluster hardware `NODE_FAIL` / `BOOT_FAIL` terminations (these require resource/policy adjustments rather than code patches; manual `Debug…` remains available for `TIMEOUT` and `OUT_OF_MEMORY` — *Builder's call*).
 - Interactive mid-turn chat inside the Slurm Monitor UI (only trigger, agent selection, status monitoring, cancel/retry/revert, and summary display).
-- Built-in Swift SMTP client or Keychain password UI (`himalaya` handles SMTP transport and auth).
+- Built-in Swift raw-socket SMTP client (`python3` `smtplib` on cluster login nodes and `/usr/bin/curl` SMTP/SMTPS fallback on macOS handle TLS/STARTTLS transport cleanly).
 
 Anti-goals *(failure even if technically functional)*
 - Running GPU training, `torchrun`, `srun`, or heavy CPU workloads on cluster login nodes during debugging.
@@ -49,10 +49,9 @@ Anti-goals *(failure even if technically functional)*
 | **Codex** (`codex`) | `command -v codex` and (`codex login status` exits `0` OR `OPENAI_API_KEY` / `CODEX_API_KEY` non-empty); also probes `codex sandbox -c 'sandbox_mode="workspace-write"' -C "$WORKDIR" /bin/true` *(Builder's call)* | **Round 1:** `codex exec -C "$WORKDIR" --add-dir "$EDIT_ROOT" --skip-git-repo-check -s workspace-write -c 'approval_policy="never"' --json --output-schema "$SCHEMA_FILE" -o "$RESULT_FILE" - < "$PROMPT"`<br>**Round 2+:** `codex exec resume "$THREAD_ID" --skip-git-repo-check -c 'sandbox_mode="workspace-write"' -c "writable_roots=[\"$WORKDIR\",\"$EDIT_ROOT\"]" -c 'approval_policy="never"' --json --output-schema "$SCHEMA_FILE" -o "$RESULT_FILE" - < "$PROMPT"` | Captures `thread_id` from `--json` JSONL stream (`thread.started`); reads verdict JSON matching `$SCHEMA_FILE` from `$RESULT_FILE` | Login: `codex login --device-auth` or set `OPENAI_API_KEY`. If cluster kernel blocks Codex's `workspace-write` sandbox: suggest `[Switch to Grok Build]` or opt-in Settings toggle `Allow unsandboxed Codex on restricted clusters` (`danger-full-access`) *(Builder's call)* |
 | **Grok Build** (`grok`) | `command -v grok`, credentials present (`[ -s ~/.grok/auth.json ] \|\| [ -n "${XAI_API_KEY:-}" ]`), and `grok models` exits `0` (verified to print `"You are logged in..."` non-interactively; do **not** use `grok usage --json`, which fails outside interactive sessions) | **Round 1 & Round 2+ (idempotent via `-s`):** `grok -p --cwd "$WORKDIR" --add-dir "$EDIT_ROOT" -s "smon-$SESSION_UUID" --permission-mode acceptEdits --always-approve --no-plan --output-format json --json-schema "$SCHEMA_INLINE_JSON" --prompt-file "$PROMPT"` | `--json-schema` takes an **inline JSON schema string** and implies `--output-format json`; CLI prints `{"text": "<JSON string matching schema>", "stopReason": "...", "sessionId": "...", "requestId": "..."}`. Runner unwraps `.text` and parses the structured verdict JSON | Install: `curl -fsSL https://x.ai/cli/install.sh \| bash`; Login: `grok login --device-auth` or export `XAI_API_KEY="xai-..."` |
 
-### Verified local email CLI (`himalaya` on macOS)
-- `/opt/homebrew/bin/himalaya` is installed locally with a default configured `"personal"` (`IMAP, SMTP`) account.
-- App searches `/opt/homebrew/bin/himalaya`, `/usr/local/bin/himalaya`, `~/.cargo/bin/himalaya`, and `PATH` *(Builder's call)*.
-- `himalaya template write [-a <account>] -H "To:<recipient>" -H "Subject:<subject>" "<sanitizedBody>"` piped into `himalaya template send [-a <account>]` compiles and sends MIME mail cleanly using the user's configured SMTP account. Leading `<#` sequences in plain-text bodies are escaped (`< #`) so `himalaya`'s MML parser never misinterprets log snippets as MIME directives *(Builder's call)*.
+### Verified email transport (cluster `python3` `smtplib` + macOS `/usr/bin/curl`)
+- Alliance/SciNet cluster login nodes provide CVMFS `python3` (`smtplib`, `ssl`, `email.message`) without installing any external mail CLI; macOS ships `/usr/bin/curl` with `smtp`/`smtps` protocol support.
+- No `himalaya` CLI or third-party mail dependency is used. Ephemeral `0600` `$ROUND_DIR/mail.json` credentials are deleted unconditionally inside `runner.sh`'s `cleanup()` trap (and on cancellation) as soon as the round sends or exits.
 
 ## 4. Approaches considered
 
@@ -109,12 +108,12 @@ Routine 5-minute polling (`SlurmQuery.remoteScript`) remains single-round-trip a
        ▼
 ┌──────────────────────────────────┐   verdict=fixed    ┌───────────────────────────────┐
 │ debugging (detached runner, 10s  │───────────────────▶│ fixed -> server sbatch ->     │
-│ status.json poll while awake)    │   & tasks <= 50    │ Himalaya email -> watching... │
+│ status.json poll while awake)    │   & tasks <= 50    │ cluster SMTP email -> watching│
 └──────────────────────────────────┘                    └───────────────────────────────┘
        │ unfixable / timeout / cancel / sbatch error / round >= maxRounds (2)
        ▼
 ┌──────────────────────────────────┐
-│ (auto-rollback tree + save patch)│ ──▶ needsHumanAttention -> Himalaya email (no resubmit)
+│ (auto-rollback tree + save patch)│ ──▶ cluster SMTP email (or Mac fallback) -> needsHumanAttention
 └──────────────────────────────────┘
 ```
 
@@ -124,8 +123,8 @@ Key behavioral rules:
    - If the 180s timer expires while the cluster is **not `.live`** (stale/needs login), transition to `waitingForClusterLogin` instead of firing an unattended Duo push *(Builder's call)*; notify the user, and proceed directly to `preflightChecking` with the chosen/default agent as soon as the cluster becomes `.live`.
 2. **Preflight failure (`agentUnavailable`):** Per user requirement, if `codex` or `grok` is missing, not authenticated, or (for Codex) blocked by cluster kernel sandbox restrictions, return an immediate error and display which check failed plus the install/login command. Do **not** silently fall back to the other agent — offer `[Switch to <other agent>]`, `[Retry Preflight]`, and `[Skip]`.
 3. **Completion & email ordering *(Builder's call)*:**
-   - Inside the detached runner on the server, as soon as the agent outputs `"verdict": "fixed"` (and queued tasks ≤ 50), the runner validates `scriptModified` and immediately runs `sbatch` on the server, recording the new Slurm job IDs in `status.json`. If `sbatch` itself fails, rollback edits to backup and fail the round without submitting broken jobs. This guarantees resubmission finishes even if the MacBook is asleep!
-   - When the Mac app observes `status.json == fixed` (within ≤10s active polling when live, or on wake), it submits any late-arriving pre-fix `attachedTasks` that failed while the runner was mid-flight, sends **one** `himalaya` summary email (including the new Slurm job IDs, root cause, and diff summary), and moves the session to `watchingResubmitted`.
+   - Inside the detached runner on the server, as soon as the agent outputs `"verdict": "fixed"` (and queued tasks ≤ 50), the runner validates `scriptModified` and immediately runs `sbatch` on the server, recording the new Slurm job IDs. Before writing terminal `status.json`, `cleanup()` invokes `helper.py send_round_email` via Python `smtplib` (for `fixed`, `awaiting_batch_approval`, `unfixable`, `timed_out`, or non-sandbox `failed`), writes `emailSent` / `emailSentAt` / `emailError` into `status.json`, and deletes `$ROUND_DIR/mail.json`. This guarantees both resubmission and email summary delivery finish even if the MacBook sleeps!
+   - When the Mac app observes terminal `status.json` (within ≤10s active polling when live, or on wake), it submits any late-arriving pre-fix `attachedTasks` that failed while the runner was mid-flight, marks `.sent` without duplicating if `emailSent == true` (or falls back to macOS `SMTPMailer` if `emailSent == false`), and moves the session to `watchingResubmitted` or `needsHumanAttention`.
 4. **Lineage & Round 2 vs Pre-Fix Failures *(Builder's call — accounts for Slurm `.sbatch` spooling)*:**
    - Because Slurm spools the `.sbatch` file at `submitTime` (while imported source/Python files load at `startTime`), `runner.sh` records `scriptModified: Bool` (`! cmp -s backupScript canonicalScriptPath`) in `status.json`, and the coordinator records `resubmittedJobIDs` (including `newMasterID_*` array prefixes) and `fixCompletedAt`.
    - A newly failed job of `(clusterID, canonicalScriptPath)` counts as **post-fix** (advancing to Round 2 or `needsHumanAttention`) **if and only if**:
@@ -153,17 +152,21 @@ Key behavioral rules:
   - Prompt context: canonical script path + contents, `WorkDir`, `EDIT_ROOT`, failed job ID(s), exit code(s), original `SubmitLine`, log tails, and pre-existing Round 1 summary on Round 2.
   - Hard rules in prompt: **never** launch training/compute jobs (`python train.py`, `torchrun`, `srun`), **never** run `sbatch`/`scancel` directly (the runner handles resubmission), **never** run `git reset --hard` / `git clean -fd` / `git push`, keep edits inside `WorkDir` / `EDIT_ROOT`, and perform only lightweight static checks (`bash -n`, `python3 -m py_compile`, or <10s unit checks).
 
-### 5.5 Email summary delivery via local `himalaya` (`HimalayaMailer`)
+### 5.5 Email summary delivery via remote cluster `smtplib` & macOS SMTP fallback (`SMTPMailer`)
 
-- **`AppSettings` additions** (all decoded with `decodeIfPresent` + defaults so v0.0.0 settings load unchanged):
+- **`AppSettings` & secret storage** (all `AppSettings` keys decoded with `decodeIfPresent` + defaults so older settings load unchanged):
   - `autoDebugEnabled: Bool = false`
   - `defaultCodingAgent: CodingAgentKind = .codex` (`.codex` / `.grokBuild`)
-  - `autoStartDelaySeconds: Int = 180`
+  - `autoStartDelaySeconds: Int = 0`
   - `maxAutoDebugRounds: Int = 2`
   - `allowUnsandboxedCodex: Bool = false` *(Builder's call: off by default; opt-in only if cluster kernel blocks Codex's `workspace-write` sandbox)*
-  - `notificationEmail: String = ""` *(user sets e.g. `leihan.chen@torontomu.ca` in Settings; empty disables sending while keeping all summaries in UI)*
-  - `himalayaAccount: String = ""` *(empty uses `himalaya`'s default account)*
-- **Execution (`HimalayaMailer`):** 20s timeout running `himalaya template write` → `himalaya template send` via `CommandRunner`. Non-blocking on `sbatch`; email state (`pending`, `sent(Date)`, `failed(String)`, `skippedNoEmail`) persists on the session card with `[Resend Email]` on failure.
+  - `emailNotificationsEnabled: Bool = false` *(opt-in toggle; defaults to `!notificationEmail.isEmpty` when decoding legacy settings without this key. When `false`, remote `mail.json` is omitted, outcome emails are skipped cleanly, and all configured recipient/SMTP settings + `~/.slurm-monitor/smtp-secret` remain saved)*
+  - `notificationEmail: String = ""` *(recipient address; saved even when `emailNotificationsEnabled` is `false`)*
+  - `smtpHost: String = ""`, `smtpPort: Int = 587`, `smtpSecurity: SMTPSecurity = .startTLS`, `smtpUsername: String = ""`, `smtpFromAddress: String = ""`
+  - SMTP password stored outside `UserDefaults` in `~/.slurm-monitor/smtp-secret` (`0600` inside `0700` dir via `SMTPSecretStore`), avoiding Keychain prompts across ad-hoc rebuilds.
+- **Execution (`helper.py` remote + `SMTPMailer` macOS fallback):**
+  - On round launch, an ephemeral `0600` `$ROUND_DIR/mail.json` is written outside `WorkDir`/`EDIT_ROOT`, never placed in `prompt.txt`, and unconditionally removed in `cleanup()` and `cancelScript`.
+  - On macOS (`[Resend Email]`, offline `[Send Test Email]`, or fallback when `emailSent == false`), `SMTPMailer` sends via `/usr/bin/curl --ssl-reqd --config <0600 temp file> --upload-file -` (20s timeout), deleting the temp config in `defer`. Email state (`pending`, `sent(Date)`, `failed(String)`, `skippedNoEmail`) persists on the session card.
 - **Email body contents:** Cluster name, script path, failed job IDs + exit codes, agent + round (`Codex · Round 1/2`), verdict, concise root-cause summary, modified files + `git diff --stat`, new resubmitted Slurm job ID(s) (or failure/human-attention notice), and timestamp.
 
 ### 5.6 Notifications, UI & persistence
@@ -174,19 +177,18 @@ Key behavioral rules:
   - **Tabs (`PanelView`):** `Overview | Jobs | Debug | Clusters` with an attention badge on `Debug` when sessions await choice, failed preflight, or are actively running *(Builder's call)*. Keep `JobsTab` strictly active + pending jobs as in v0.0.0 *(Builder's call)*.
   - **`OverviewTab` alert banner:** Pinned at the top when any session needs action (`awaitingUserChoice` with live `mm:ss` countdown + `[Fix with Codex (Default)]` / `[Fix with Grok Build]` / `[Skip]`; `agentUnavailable` with error + `[Switch Agent]` / `[Retry]`; or active `debugging` indicator). Also add a subtle manual `Debug…` trigger on ended failed jobs in `Recently ended`.
   - **`DebugTab`:**
-    - Active & recent debug sessions expandable cards showing attached job IDs, script path, round progress, latest progress/summary, modified files / diff, `[Revert Fix]` (for completed fixes), resubmitted job IDs, email status, and action controls (`Fix with Codex`, `Fix with Grok`, `Cancel`, `Retry`, `Approve Resubmit`, `Resend Email`, `Dismiss`).
+    - Active & recent debug sessions expandable cards showing attached job IDs, script path, round progress, latest progress/summary, modified files / diff, `[Revert Fix]` (for completed fixes), resubmitted job IDs, email status (hiding pending/skipped noise and `[Resend Email]` when `emailNotificationsEnabled` is `false`), and action controls (`Fix with Codex`, `Fix with Grok`, `Cancel`, `Retry`, `Approve Resubmit`, `Resend Email`, `Dismiss`).
     - Collapsible **Recent ended failures (7d)** section *(Builder's call)* listing ended `FAILED`, `TIMEOUT`, and `OUT_OF_MEMORY` jobs across clusters with a manual `Debug…` button (works even when `autoDebugEnabled` is `false`; prompts immediately for `Codex` vs `Grok Build` without starting a 3-minute auto-run timer).
   - **`SettingsView`:** New `Auto-Debug` section with:
-    - Toggle: `Auto-debug failed jobs`
+    - Toggle: `Automatic debugging`
     - Picker: `Default agent` (`Codex` / `Grok Build`)
-    - Stepper: `Choice timeout` (`1–10 min`, default `3 min`)
     - Stepper: `Max rounds` (`1–3`, default `2`)
     - Toggle: `Allow unsandboxed Codex on restricted clusters` *(off by default)*
-    - TextField: `Notification email` + optional `Himalaya account` + `[Send Test Email]` button + `himalaya` availability indicator.
+    - Toggle: `Send summary email` *(off by default)*. When checked, reveals recipient + SMTP sender configuration (`Host`, `Port`, `Security`, `Username`, `Password`, `From address`) with `[Save]` and `[Send Test Email]`. Once saved, collapses to a compact persistent `Saved` summary card (`To:`, `SMTP:`, `[Edit]`, `[Send Test Email]`) whose settings stay preserved even when toggled off.
 
 ## 6. Left to the builder
 
 - Exact module/file organization inside `SlurmMonitorCore` and `SlurmMonitorApp`.
 - Exact shell-quoting helpers (`sbatch` flag parser for extracting script path & stripping `--array`/`--dependency`/`--hold`, JSON/JSONL parsing in Swift, and runner script template generation).
 - Exact copy, SF Symbols, and dark/light styling inside `DebugTab` and alert cards.
-- Unit & integration test suite using `MockCommandRunner` / fake `ClusterTransport` covering: `sacct`/`scontrol` metadata parsing (including pipes in `SubmitLine` and `--wrap` rejection), array index coalescing, baseline seeding, 180s auto-start timeout & offline deferral, preflight error surfacing, Round 1/2 Slurm-spooling lineage vs pre-fix attachment, server runner script generation & rollback, `[Skip]` suppression, and `himalaya` mailer argument/MML escaping.
+- Unit & integration test suite using `FakeRunner` / `FakeTransport` / local Python STARTTLS mock SMTP server covering: `sacct`/`scontrol` metadata parsing (including pipes in `SubmitLine` and `--wrap` rejection), array index coalescing, baseline seeding, offline deferral, preflight error surfacing, Round 1/2 Slurm-spooling lineage vs pre-fix attachment, server runner script generation & rollback, `[Skip]` suppression, remote `smtplib` summary delivery & wake-up deduplication, and `SMTPMailer` / `SMTPSecretStore` behavior.

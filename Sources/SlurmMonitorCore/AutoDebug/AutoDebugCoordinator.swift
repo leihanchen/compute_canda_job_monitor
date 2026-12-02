@@ -22,10 +22,11 @@ public struct AutoDebugNotification: Equatable, Sendable {
 }
 
 /// `@MainActor` orchestrator driving failed-job detection, immediate automatic debugging or user prompts,
-/// remote coding agent runs, Slurm `.sbatch` lineage tracking, `[Skip]` suppression, and `himalaya` emails.
+/// remote coding agent runs, Slurm `.sbatch` lineage tracking, `[Skip]` suppression, and SMTP emails.
 @MainActor
 public final class AutoDebugCoordinator: ObservableObject {
     private static let remoteCommandTimeout: TimeInterval = 20
+    private static let remoteTestEmailTimeout: TimeInterval = 25
     private static let batchApproveTimeout: TimeInterval = 30
 
     @Published public private(set) var sessions: [DebugSession] = []
@@ -423,7 +424,13 @@ public final class AutoDebugCoordinator: ObservableObject {
                 }
                 let reason = "Batch resubmission failed: \(error.localizedDescription)"
                 applySuppressionAndPhase(at: currentIndex, phase: .needsHumanAttention(reason: reason))
-                await deliverOutcomeEmail(for: currentIndex, summary: summary, outcomeLabel: "failed", settings: settings)
+                await deliverOutcomeEmail(
+                    for: currentIndex,
+                    summary: summary,
+                    outcomeLabel: "failed",
+                    settings: settings,
+                    allowResendAfterSent: true
+                )
                 persistState()
                 return
             }
@@ -484,7 +491,13 @@ public final class AutoDebugCoordinator: ObservableObject {
                     appendCurrentRoundWatchedJobIDs(submittedIDs, for: sessionID)
                     let reason = "Partial batch resubmission failed on late tasks: \(error.localizedDescription)"
                     applySuppressionAndPhase(at: refreshedIndex, phase: .needsHumanAttention(reason: reason))
-                    await deliverOutcomeEmail(for: refreshedIndex, summary: summary, outcomeLabel: "failed", settings: settings)
+                    await deliverOutcomeEmail(
+                        for: refreshedIndex,
+                        summary: summary,
+                        outcomeLabel: "failed",
+                        settings: settings,
+                        allowResendAfterSent: true
+                    )
                     persistState()
                     return
                 }
@@ -521,7 +534,13 @@ public final class AutoDebugCoordinator: ObservableObject {
         sessions[currentIndex].phase = .watchingResubmitted
         sessions[currentIndex].updatedAt = now()
 
-        await deliverOutcomeEmail(for: currentIndex, summary: updatedSummary, outcomeLabel: "fixed", settings: settings)
+        await deliverOutcomeEmail(
+            for: currentIndex,
+            summary: updatedSummary,
+            outcomeLabel: "fixed",
+            settings: settings,
+            allowResendAfterSent: true
+        )
         persistState()
     }
 
@@ -701,8 +720,8 @@ public final class AutoDebugCoordinator: ObservableObject {
         }
     }
 
-    /// Sends a test summary email to verify local `himalaya` configuration from `SettingsView`.
-    public func sendTestEmail(settings: AppSettings) async {
+    /// Sends a test summary email via a live cluster login node when available, falling back to local SMTP.
+    public func sendTestEmail(clusters: [ClusterView] = [], settings: AppSettings) async {
         let recipient = settings.notificationEmail.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !recipient.isEmpty else {
             testEmailStatus = "Enter a notification email address first."
@@ -710,14 +729,55 @@ public final class AutoDebugCoordinator: ObservableObject {
         }
 
         testEmailStatus = "Sending test email..."
+        let subject = "[Slurm Monitor] Test notification email"
         let body = """
         This is a test notification from Slurm Monitor Auto-Debug.
         Timestamp: \(now().formatted(.iso8601))
         """
+
+        if let remoteConfig = mailer.remoteDeliveryConfig(for: settings) {
+            for clusterView in clusters where clusterView.config.enabled && clusterView.status == .live {
+                guard let transport = await usableTransport(for: clusterView) else { continue }
+                let script = RemoteDebugRunner.remoteTestEmailScript(
+                    config: remoteConfig,
+                    subject: subject,
+                    body: body
+                )
+                let remoteResult: Result<Void, MailerError>
+                do {
+                    let output = try await transport.run(script, timeout: Self.remoteTestEmailTimeout)
+                    remoteResult = RemoteDebugRunner.parseRemoteTestEmailOutput(output)
+                } catch {
+                    remoteResult = .failure(.commandFailed(error.localizedDescription))
+                }
+
+                switch remoteResult {
+                case .success:
+                    testEmailStatus = "Test email sent from \(clusterView.config.name) to \(recipient)."
+                    return
+                case .failure(let remoteError):
+                    let remoteReason = Self.describeMailerError(remoteError)
+                    let fallbackResult = await mailer.send(
+                        to: recipient,
+                        settings: settings,
+                        subject: subject,
+                        body: body
+                    )
+                    switch fallbackResult {
+                    case .success:
+                        testEmailStatus = "Remote send on \(clusterView.config.name) failed (\(remoteReason)); sent via Mac fallback to \(recipient)."
+                    case .failure:
+                        testEmailStatus = "Failed on \(clusterView.config.name): \(remoteReason)"
+                    }
+                    return
+                }
+            }
+        }
+
         let result = await mailer.send(
             to: recipient,
-            account: settings.himalayaAccount,
-            subject: "[Slurm Monitor] Test notification email",
+            settings: settings,
+            subject: subject,
             body: body
         )
 
@@ -1429,7 +1489,8 @@ public final class AutoDebugCoordinator: ObservableObject {
             round: currentSession.currentRound,
             plan: plan,
             allowUnsandboxedCodex: settings.allowUnsandboxedCodex,
-            previousSummary: previousSummary
+            previousSummary: previousSummary,
+            mailConfig: mailer.remoteDeliveryConfig(for: settings)
         )
 
         let launchOutput: String
@@ -1544,6 +1605,7 @@ public final class AutoDebugCoordinator: ObservableObject {
                         summary: summary
                     )
                     sessions[initialIndex].updatedAt = now()
+                    _ = recordRemoteEmailSentIfPresent(for: initialIndex, metadata: metadata)
                     notifier(
                         AutoDebugNotification(
                             title: "Approval needed on \(sessions[initialIndex].clusterName)",
@@ -1575,7 +1637,13 @@ public final class AutoDebugCoordinator: ObservableObject {
                         }
                         let reason = "Late pre-fix task resubmission failed: \(error.localizedDescription)"
                         applySuppressionAndPhase(at: refreshedIndex, phase: .needsHumanAttention(reason: reason))
-                        await deliverOutcomeEmail(for: refreshedIndex, summary: summary, outcomeLabel: "failed", settings: settings)
+                        await deliverOutcomeEmail(
+                            for: refreshedIndex,
+                            summary: summary,
+                            outcomeLabel: "failed",
+                            settings: settings,
+                            allowResendAfterSent: true
+                        )
                         return true
                     }
                 }
@@ -1586,7 +1654,13 @@ public final class AutoDebugCoordinator: ObservableObject {
             }
             sessions[refreshedIndex].phase = .watchingResubmitted
             sessions[refreshedIndex].updatedAt = now()
-            await deliverOutcomeEmail(for: refreshedIndex, summary: summary, outcomeLabel: "fixed", settings: settings)
+            await recordRemoteEmailOrDeliverFallback(
+                for: refreshedIndex,
+                metadata: metadata,
+                summary: summary,
+                outcomeLabel: "fixed",
+                settings: settings
+            )
             return true
 
         case .awaitingBatchApproval(var summary):
@@ -1603,6 +1677,13 @@ public final class AutoDebugCoordinator: ObservableObject {
                 summary: summary
             )
             sessions[initialIndex].updatedAt = now()
+            await recordRemoteEmailOrDeliverFallback(
+                for: initialIndex,
+                metadata: metadata,
+                summary: summary,
+                outcomeLabel: "awaiting approval",
+                settings: settings
+            )
             notifier(
                 AutoDebugNotification(
                     title: "Approval needed on \(sessions[initialIndex].clusterName)",
@@ -1619,7 +1700,13 @@ public final class AutoDebugCoordinator: ObservableObject {
                 ? "Agent marked failure as unfixable"
                 : summary.rootCause
             applySuppressionAndPhase(at: initialIndex, phase: .needsHumanAttention(reason: reason))
-            await deliverOutcomeEmail(for: initialIndex, summary: summary, outcomeLabel: "unfixable", settings: settings)
+            await recordRemoteEmailOrDeliverFallback(
+                for: initialIndex,
+                metadata: metadata,
+                summary: summary,
+                outcomeLabel: "unfixable",
+                settings: settings
+            )
             notifier(
                 AutoDebugNotification(
                     title: "Needs attention on \(sessions[initialIndex].clusterName)",
@@ -1661,7 +1748,13 @@ public final class AutoDebugCoordinator: ObservableObject {
             )
             sessions[initialIndex].rounds.append(summary)
             applySuppressionAndPhase(at: initialIndex, phase: .needsHumanAttention(reason: error))
-            await deliverOutcomeEmail(for: initialIndex, summary: summary, outcomeLabel: "failed", settings: settings)
+            await recordRemoteEmailOrDeliverFallback(
+                for: initialIndex,
+                metadata: metadata,
+                summary: summary,
+                outcomeLabel: "failed",
+                settings: settings
+            )
             notifier(
                 AutoDebugNotification(
                     title: "Needs attention on \(sessions[initialIndex].clusterName)",
@@ -1684,7 +1777,13 @@ public final class AutoDebugCoordinator: ObservableObject {
             )
             sessions[initialIndex].rounds.append(summary)
             applySuppressionAndPhase(at: initialIndex, phase: .needsHumanAttention(reason: reason))
-            await deliverOutcomeEmail(for: initialIndex, summary: summary, outcomeLabel: "timed out", settings: settings)
+            await recordRemoteEmailOrDeliverFallback(
+                for: initialIndex,
+                metadata: metadata,
+                summary: summary,
+                outcomeLabel: "timed out",
+                settings: settings
+            )
             notifier(
                 AutoDebugNotification(
                     title: "Needs attention on \(sessions[initialIndex].clusterName)",
@@ -1837,17 +1936,54 @@ public final class AutoDebugCoordinator: ObservableObject {
         }
     }
 
+    private func recordRemoteEmailSentIfPresent(
+        for index: Int,
+        metadata: PollStatusMetadata?
+    ) -> Bool {
+        guard metadata?.emailSent == true else { return false }
+        let sentDate = metadata?.emailSentAt.flatMap { try? Date($0, strategy: .iso8601) } ?? now()
+        sessions[index].emailState = .sent(sentDate)
+        sessions[index].updatedAt = now()
+        return true
+    }
+
+    private func recordRemoteEmailOrDeliverFallback(
+        for index: Int,
+        metadata: PollStatusMetadata?,
+        summary: DebugRoundSummary?,
+        outcomeLabel: String,
+        settings: AppSettings
+    ) async {
+        if recordRemoteEmailSentIfPresent(for: index, metadata: metadata) {
+            return
+        }
+        await deliverOutcomeEmail(
+            for: index,
+            summary: summary,
+            outcomeLabel: outcomeLabel,
+            settings: settings,
+            remoteEmailError: metadata?.emailError
+        )
+    }
+
     private func deliverOutcomeEmail(
         for index: Int,
         summary: DebugRoundSummary?,
         outcomeLabel: String,
         settings: AppSettings,
-        allowResendAfterSent: Bool = false
+        allowResendAfterSent: Bool = false,
+        remoteEmailError: String? = nil
     ) async {
         let sessionID = sessions[index].id
         guard !inFlightEmailSessionIDs.contains(sessionID) else { return }
 
         if !allowResendAfterSent, case .sent = sessions[index].emailState {
+            return
+        }
+
+        guard settings.emailNotificationsEnabled else {
+            sessions[index].emailState = .skippedNoEmail
+            sessions[index].updatedAt = now()
             return
         }
 
@@ -1864,14 +2000,14 @@ public final class AutoDebugCoordinator: ObservableObject {
         inFlightEmailSessionIDs.insert(sessionID)
         defer { inFlightEmailSessionIDs.remove(sessionID) }
 
-        let (subject, body) = HimalayaMailer.formatNotificationEmail(
+        let (subject, body) = SMTPMailer.formatNotificationEmail(
             session: sessions[index],
             summary: summary,
             outcomeLabel: outcomeLabel
         )
         let result = await mailer.send(
             to: recipient,
-            account: settings.himalayaAccount,
+            settings: settings,
             subject: subject,
             body: body
         )
@@ -1887,7 +2023,13 @@ public final class AutoDebugCoordinator: ObservableObject {
         case .success:
             sessions[refreshedIndex].emailState = .sent(now())
         case .failure(let error):
-            sessions[refreshedIndex].emailState = .failed(Self.describeMailerError(error))
+            let localMsg = Self.describeMailerError(error)
+            if let remoteErr = remoteEmailError?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !remoteErr.isEmpty {
+                sessions[refreshedIndex].emailState = .failed("Remote (\(remoteErr)); Mac fallback (\(localMsg))")
+            } else {
+                sessions[refreshedIndex].emailState = .failed(localMsg)
+            }
         }
         sessions[refreshedIndex].updatedAt = now()
     }
@@ -2184,10 +2326,12 @@ public final class AutoDebugCoordinator: ObservableObject {
 
     private static func describeMailerError(_ error: MailerError) -> String {
         switch error {
-        case .binaryNotFound:
-            return "himalaya CLI not found"
+        case .smtpNotConfigured(let message):
+            return message
         case .invalidRecipient:
             return "Invalid notification email address"
+        case .invalidSender:
+            return "Invalid SMTP sender address"
         case .commandFailed(let message):
             return message
         }
@@ -2260,4 +2404,7 @@ private struct PollStatusMetadata: Decodable, Sendable {
     let scriptModified: Bool?
     let agentSessionID: String?
     let completedAt: String?
+    let emailSent: Bool?
+    let emailSentAt: String?
+    let emailError: String?
 }

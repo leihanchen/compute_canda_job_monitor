@@ -88,19 +88,19 @@ private func formatLocalSlurmTimestamp(_ date: Date) -> String {
     let clock = IntegrationClock(t0)
     let notifications = IntegrationNotificationRecorder()
 
+    let secretStore = SMTPSecretStore(fileURL: tempDir.appendingPathComponent("smtp-secret"))
+    try secretStore.savePassword("app-secret-pw")
+
     let fakeRunner = FakeRunner()
     fakeRunner.enqueue(
-        where: { _, args, _ in args.contains("write") },
-        result: CommandResult(exitCode: 0, stdout: "From: tester@example.com\nTo: researcher@example.com\n\nBody", stderr: "", timedOut: false)
-    )
-    fakeRunner.enqueue(
-        where: { _, args, _ in args.contains("send") },
+        where: { executable, args, _ in executable == "/usr/bin/curl" && args.contains("--upload-file") },
         result: CommandResult(exitCode: 0, stdout: "", stderr: "", timedOut: false)
     )
-    let mailer = HimalayaMailer(
+    let mailer = SMTPMailer(
         runner: fakeRunner,
-        searchPaths: ["/opt/homebrew/bin/himalaya"],
-        fileExists: { $0 == "/opt/homebrew/bin/himalaya" }
+        secretStore: secretStore,
+        curlExecutablePath: "/usr/bin/curl",
+        fileExists: { $0 == "/usr/bin/curl" }
     )
 
     let stage1Slurm = """
@@ -124,7 +124,9 @@ private func formatLocalSlurmTimestamp(_ date: Date) -> String {
         "verificationNotes": "python3 -m py_compile train.py passed",
         "scriptModified": false,
         "resubmittedJobIDs": ["779"],
-        "agentSessionID": "thread-e2e-1"
+        "agentSessionID": "thread-e2e-1",
+        "emailSent": false,
+        "emailError": "Connection timed out"
     ]
 
     let transport = FakeTransport(runHandler: { script, _ in
@@ -204,7 +206,10 @@ private func formatLocalSlurmTimestamp(_ date: Date) -> String {
         autoStartDelaySeconds: 180,
         maxAutoDebugRounds: 2,
         notificationEmail: "researcher@example.com",
-        himalayaAccount: "personal"
+        smtpHost: "smtp.gmail.com",
+        smtpPort: 587,
+        smtpSecurity: .startTLS,
+        smtpUsername: "sender@gmail.com"
     )
 
     // 1. Refresh 1 returns initial failed job "700" -> baseline seeded.
@@ -236,6 +241,7 @@ private func formatLocalSlurmTimestamp(_ date: Date) -> String {
     #expect(notifications.items.contains(where: { $0.sessionID == coordinator.sessions[0].id && !$0.promptsToDebug && $0.body.contains("automatic debugging triggered with Codex") }))
     #expect(transport.scripts.contains(where: { $0.contains("command -v codex") }))
     #expect(transport.scripts.contains(where: { $0.contains("nohup bash") }))
+    #expect(transport.scripts.contains(where: { $0.contains("mail.json") }))
     #expect(coordinator.hasPendingCountdowns == false)
     #expect(coordinator.hasActiveRemoteRuns == true)
     #expect(coordinator.attentionCount == 1)
@@ -249,15 +255,16 @@ private func formatLocalSlurmTimestamp(_ date: Date) -> String {
         Issue.record("Expected .debugging(.codex, round: 1), got \(coordinator.sessions[0].phase)")
     }
 
-    // 4. Poll active runs with status.json state="fixed" + resubmittedJobIDs=["779"].
+    // 4. Poll active runs with status.json state="fixed" + emailSent=false -> falls back to local curl SMTP.
     clock.advance(by: 10)
     await coordinator.pollActiveRuns(clusters: model.clusters, settings: settings)
 
-    #expect(fakeRunner.calls.contains(where: { $0.args.contains("write") }))
-    #expect(fakeRunner.calls.contains(where: { $0.args.contains("send") }))
-    let writeCall = fakeRunner.calls.first(where: { $0.args.contains("write") })
-    #expect(writeCall?.args.contains("To:researcher@example.com") == true)
-    #expect(writeCall?.args.contains(where: { $0.contains("779") }) == true)
+    #expect(fakeRunner.calls.count == 1)
+    #expect(fakeRunner.calls[0].executable == "/usr/bin/curl")
+    #expect(fakeRunner.calls[0].args.contains("--upload-file"))
+    let mailStdin = try #require(fakeRunner.calls[0].stdin)
+    #expect(mailStdin.contains("To: researcher@example.com"))
+    #expect(mailStdin.contains("779"))
     #expect(coordinator.sessions[0].resubmittedJobIDs == ["779"])
     #expect(coordinator.sessions[0].phase == .watchingResubmitted)
     #expect(coordinator.hasActiveRemoteRuns == false)
@@ -314,27 +321,15 @@ private func formatLocalSlurmTimestamp(_ date: Date) -> String {
     let clock = IntegrationClock(t0)
     let notifications = IntegrationNotificationRecorder()
 
+    let secretStore = SMTPSecretStore(fileURL: tempDir.appendingPathComponent("smtp-secret"))
+    try secretStore.savePassword("app-secret-pw")
+
     let fakeRunner = FakeRunner()
-    fakeRunner.enqueue(
-        where: { _, args, _ in args.contains("write") },
-        result: CommandResult(exitCode: 0, stdout: "MIME", stderr: "", timedOut: false)
-    )
-    fakeRunner.enqueue(
-        where: { _, args, _ in args.contains("send") },
-        result: CommandResult(exitCode: 0, stdout: "", stderr: "", timedOut: false)
-    )
-    fakeRunner.enqueue(
-        where: { _, args, _ in args.contains("write") },
-        result: CommandResult(exitCode: 0, stdout: "MIME", stderr: "", timedOut: false)
-    )
-    fakeRunner.enqueue(
-        where: { _, args, _ in args.contains("send") },
-        result: CommandResult(exitCode: 0, stdout: "", stderr: "", timedOut: false)
-    )
-    let mailer = HimalayaMailer(
+    let mailer = SMTPMailer(
         runner: fakeRunner,
-        searchPaths: ["/opt/homebrew/bin/himalaya"],
-        fileExists: { $0 == "/opt/homebrew/bin/himalaya" }
+        secretStore: secretStore,
+        curlExecutablePath: "/usr/bin/curl",
+        fileExists: { $0 == "/usr/bin/curl" }
     )
 
     let remoteRoundDir = "/home/tester/.slurm-monitor-agent/sessions/hash901/round-1"
@@ -351,7 +346,9 @@ private func formatLocalSlurmTimestamp(_ date: Date) -> String {
         "diffExcerpt": "-#SBATCH --time=00:30:00\n+#SBATCH --time=02:00:00",
         "scriptModified": true,
         "resubmittedJobIDs": ["902"],
-        "agentSessionID": "smon-grok-1"
+        "agentSessionID": "smon-grok-1",
+        "emailSent": true,
+        "emailSentAt": "2026-12-01T12:00:00Z"
     ]
 
     let transport = FakeTransport(runHandler: { script, _ in
@@ -414,6 +411,9 @@ private func formatLocalSlurmTimestamp(_ date: Date) -> String {
             lines.append("@@POLL_END")
             return lines.joined(separator: "\n")
         }
+        if script.contains("@@EMAIL_OK") {
+            return "@@EMAIL_OK\n"
+        }
         if script.contains("@@REVERT_OK") {
             return "@@REVERT_OK\n"
         }
@@ -436,7 +436,11 @@ private func formatLocalSlurmTimestamp(_ date: Date) -> String {
     let settings = AppSettings(
         autoDebugEnabled: false,
         defaultCodingAgent: .codex,
-        notificationEmail: "you@example.com"
+        notificationEmail: "you@example.com",
+        smtpHost: "smtp.gmail.com",
+        smtpPort: 587,
+        smtpSecurity: .startTLS,
+        smtpUsername: "sender@gmail.com"
     )
 
     await model.refreshAll(.background)
@@ -471,10 +475,17 @@ private func formatLocalSlurmTimestamp(_ date: Date) -> String {
     #expect(coordinator.sessions[0].resubmittedJobIDs == ["902"])
     #expect(coordinator.sessions[0].rounds.first?.diffStat == " eval.slurm | 2 +-")
     #expect(coordinator.sessions[0].rounds.first?.diffExcerpt?.contains("--time=02:00:00") == true)
+    // Remote emailSent == true must avoid any duplicate local curl send.
+    #expect(fakeRunner.calls.isEmpty)
+    if case .sent = coordinator.sessions[0].emailState {
+    } else {
+        Issue.record("Expected .sent when remote emailSent is true")
+    }
 
-    // Test email helper from SettingsView path.
-    await coordinator.sendTestEmail(settings: settings)
-    #expect(coordinator.testEmailStatus == "Test email sent to you@example.com.")
+    // Remote test email helper from SettingsView path on live cluster.
+    await coordinator.sendTestEmail(clusters: model.clusters, settings: settings)
+    #expect(coordinator.testEmailStatus == "Test email sent from trillium to you@example.com.")
+    #expect(fakeRunner.calls.isEmpty)
 
     // Revert fix transitions to .skipped and preserves history until dismissed.
     await coordinator.revertFix(sessionID, clusters: model.clusters)

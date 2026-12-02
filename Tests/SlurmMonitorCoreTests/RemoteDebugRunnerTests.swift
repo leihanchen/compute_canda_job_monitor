@@ -996,3 +996,382 @@ import Testing
     let preservedPatch = try String(contentsOfFile: attemptedPatchPath, encoding: .utf8)
     #expect(preservedPatch == firstPatch)
 }
+
+
+@Test func parsesRemoteTestEmailOutputMarkers() {
+    #expect(RemoteDebugRunner.parseRemoteTestEmailOutput("Motd banner\n@@EMAIL_OK\n").failureValue == nil)
+    #expect(
+        RemoteDebugRunner.parseRemoteTestEmailOutput("@@EMAIL_ERR [Errno 110] Connection timed out\n").failureValue
+            == .commandFailed("[Errno 110] Connection timed out")
+    )
+    #expect(
+        RemoteDebugRunner.parseRemoteTestEmailOutput("@@EMAIL_ERR\n").failureValue
+            == .commandFailed("Remote SMTP delivery failed")
+    )
+    #expect(
+        RemoteDebugRunner.parseRemoteTestEmailOutput("").failureValue
+            == .commandFailed("No remote email response received.")
+    )
+}
+
+@Test func localBashRunnerSendsSummaryViaRemoteSMTPSupportsTestEmailAndDeletesMailSecrets() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("RemoteSMTP-\(UUID().uuidString)")
+    let home = root.appendingPathComponent("home")
+    let bin = root.appendingPathComponent("bin")
+    let work = root.appendingPathComponent("work")
+    try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    // Generate ephemeral self-signed cert with SAN=IP:127.0.0.1 for strict STARTTLS verification.
+    let certPath = root.appendingPathComponent("cert.pem").path
+    let keyPath = root.appendingPathComponent("key.pem").path
+    let certRes = await ProcessCommandRunner().run(
+        "/usr/bin/openssl",
+        [
+            "req", "-x509", "-newkey", "rsa:2048",
+            "-keyout", keyPath, "-out", certPath,
+            "-days", "1", "-nodes",
+            "-subj", "/CN=127.0.0.1",
+            "-addext", "subjectAltName=IP:127.0.0.1"
+        ],
+        stdin: nil,
+        timeout: 10
+    )
+    #expect(certRes.exitCode == 0)
+
+    // Start local Python STARTTLS mock SMTP server recording all received RFC5322 bodies.
+    let portFile = root.appendingPathComponent("smtp.port")
+    let receivedDir = root.appendingPathComponent("received")
+    try FileManager.default.createDirectory(at: receivedDir, withIntermediateDirectories: true)
+    let mockServerScript = root.appendingPathComponent("mock_smtp.py")
+    let serverPy = """
+    import os, socket, ssl, sys, threading, time
+
+    def main():
+        ppid = os.getppid()
+        def watch_parent():
+            while True:
+                time.sleep(0.5)
+                if os.getppid() != ppid:
+                    os._exit(0)
+        threading.Thread(target=watch_parent, daemon=True).start()
+
+        cert_file, key_file, port_file, out_dir = sys.argv[1:5]
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(certfile=cert_file, keyfile=key_file)
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(16)
+        port = srv.getsockname()[1]
+        with open(port_file, "w") as f:
+            f.write(str(port))
+
+        msg_idx = 0
+
+        def handle_conn(conn):
+            nonlocal msg_idx
+            try:
+                conn.settimeout(10)
+                conn.sendall(b"220 127.0.0.1 ESMTP Mock\\r\\n")
+                buf = b""
+                in_data = False
+
+                def read_line():
+                    nonlocal buf
+                    while b"\\n" not in buf:
+                        chunk = conn.recv(4096)
+                        if not chunk:
+                            return None
+                        buf += chunk
+                    line, buf = buf.split(b"\\n", 1)
+                    return line.rstrip(b"\\r")
+
+                while True:
+                    if in_data:
+                        while b"\\r\\n.\\r\\n" not in buf:
+                            chunk = conn.recv(4096)
+                            if not chunk:
+                                break
+                            buf += chunk
+                        body_bytes, _, buf = buf.partition(b"\\r\\n.\\r\\n")
+                        msg_idx += 1
+                        with open(os.path.join(out_dir, f"msg_{msg_idx}.eml"), "wb") as out_f:
+                            out_f.write(body_bytes)
+                        in_data = False
+                        conn.sendall(b"250 2.0.0 Ok: queued\\r\\n")
+                        continue
+
+                    raw_line = read_line()
+                    if raw_line is None:
+                        break
+                    cmd = raw_line.decode("utf-8", errors="replace")
+                    upper = cmd.upper()
+                    if upper.startswith("EHLO") or upper.startswith("HELO"):
+                        conn.sendall(b"250-127.0.0.1\\r\\n250-STARTTLS\\r\\n250 AUTH PLAIN LOGIN\\r\\n")
+                    elif upper == "STARTTLS":
+                        conn.sendall(b"220 2.0.0 Ready to start TLS\\r\\n")
+                        conn = ctx.wrap_socket(conn, server_side=True)
+                        buf = b""
+                    elif upper.startswith("AUTH PLAIN"):
+                        if len(cmd.split()) >= 3:
+                            conn.sendall(b"235 2.7.0 Authentication successful\\r\\n")
+                        else:
+                            conn.sendall(b"334 \\r\\n")
+                            _ = read_line()
+                            conn.sendall(b"235 2.7.0 Authentication successful\\r\\n")
+                    elif upper.startswith("AUTH LOGIN"):
+                        conn.sendall(b"334 VXNlcm5hbWU6\\r\\n")
+                        _ = read_line()
+                        conn.sendall(b"334 UGFzc3dvcmQ6\\r\\n")
+                        _ = read_line()
+                        conn.sendall(b"235 2.7.0 Authentication successful\\r\\n")
+                    elif upper.startswith("MAIL FROM:") or upper.startswith("RCPT TO:"):
+                        conn.sendall(b"250 2.1.0 Ok\\r\\n")
+                    elif upper == "DATA":
+                        conn.sendall(b"354 End data with <CR><LF>.<CR><LF>\\r\\n")
+                        in_data = True
+                    elif upper == "QUIT":
+                        conn.sendall(b"221 2.0.0 Bye\\r\\n")
+                        break
+                    else:
+                        conn.sendall(b"250 Ok\\r\\n")
+            except Exception:
+                pass
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+        while True:
+            conn, _ = srv.accept()
+            handle_conn(conn)
+
+    if __name__ == "__main__":
+        main()
+    """
+    try serverPy.write(to: mockServerScript, atomically: true, encoding: .utf8)
+
+    let serverProcess = Process()
+    serverProcess.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+    serverProcess.arguments = ["python3", mockServerScript.path, certPath, keyPath, portFile.path, receivedDir.path]
+    serverProcess.standardOutput = FileHandle.nullDevice
+    serverProcess.standardError = FileHandle.nullDevice
+    serverProcess.standardInput = FileHandle.nullDevice
+    try serverProcess.run()
+    defer {
+        if serverProcess.isRunning {
+            serverProcess.terminate()
+            serverProcess.waitUntilExit()
+        }
+    }
+
+    var smtpPort: Int?
+    for _ in 0..<50 {
+        if let raw = try? String(contentsOf: portFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+           let parsed = Int(raw) {
+            smtpPort = parsed
+            break
+        }
+        try await Task.sleep(for: .milliseconds(50))
+    }
+    let resolvedPort = try #require(smtpPort)
+
+    let mailConfig = RemoteSMTPDeliveryConfig(
+        recipient: "user@example.com",
+        sender: "sender@example.com",
+        host: "127.0.0.1",
+        port: resolvedPort,
+        security: .startTLS,
+        username: "sender@example.com",
+        password: "super-secret-smtp-password"
+    )
+
+    // 1. Test remoteTestEmailScript end-to-end against STARTTLS mock server.
+    let testScript = RemoteDebugRunner.remoteTestEmailScript(
+        config: mailConfig,
+        subject: "[Slurm Monitor] Test notification email",
+        body: "Remote cluster STARTTLS smoke check"
+    )
+    let testWrapper = "export SSL_CERT_FILE=\(ShellQuoting.singleQuote(certPath));\n\(testScript)"
+    let testRes = await ProcessCommandRunner().run("/bin/bash", ["-c", testWrapper], stdin: nil, timeout: 10)
+    #expect(testRes.exitCode == 0)
+    #expect(RemoteDebugRunner.parseRemoteTestEmailOutput(testRes.stdout).failureValue == nil)
+
+    // 2. Test runner.sh fixed + sbatch delivery via smtplib, status.json emailSent=true, no secret in prompt.txt, and mail.json cleanup.
+    let scriptFile = work.appendingPathComponent("run.sh")
+    try "#!/bin/bash\npython -c '1/0'\n".write(to: scriptFile, atomically: true, encoding: .utf8)
+
+    let mockCodex = bin.appendingPathComponent("codex")
+    let codexBody = """
+    #!/bin/bash
+    if [ "${MOCK_MODE:-fixed}" = "sleep" ]; then
+      sleep 10
+      exit 0
+    fi
+    if [ "${MOCK_MODE:-fixed}" = "unfixable" ]; then
+      OUT=""
+      while [ $# -gt 0 ]; do
+        if [ "$1" = "-o" ]; then OUT="$2"; shift 2; else shift; fi
+      done
+      echo '{"type":"thread.started","thread_id":"t-unfixable"}'
+      cat > "$OUT" <<'JSON'
+    {"verdict":"unfixable","rootCause":"missing checkpoint","summary":"cannot synthesize","filesModified":[],"verificationNotes":"checked"}
+    JSON
+      exit 0
+    fi
+    printf '#!/bin/bash\\npython -c "1/1"\\n' > "\(scriptFile.path)"
+    OUT=""
+    while [ $# -gt 0 ]; do
+      if [ "$1" = "-o" ]; then OUT="$2"; shift 2; else shift; fi
+    done
+    echo '{"type":"thread.started","thread_id":"t-smtp"}'
+    cat > "$OUT" <<'JSON'
+    {"verdict":"fixed","rootCause":"division by zero","summary":"fixed denominator","filesModified":["run.sh"],"verificationNotes":"bash -n ok"}
+    JSON
+    """
+    try codexBody.write(to: mockCodex, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockCodex.path)
+
+    let mockSbatch = bin.appendingPathComponent("sbatch")
+    try "#!/bin/bash\necho '54321;rorqual'\n".write(to: mockSbatch, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockSbatch.path)
+
+    let session = DebugSession(
+        key: SessionKey(clusterID: UUID(), canonicalScriptPath: scriptFile.path),
+        clusterName: "rorqual",
+        clusterUsername: "tester",
+        workDir: work.path,
+        editRoot: work.path,
+        phase: .preflightChecking(agent: .codex),
+        attachedTasks: [
+            FailedTaskSpec(
+                jobID: "100",
+                jobName: "train",
+                rawState: "FAILED",
+                exitCode: "1:0",
+                workDir: work.path,
+                canonicalScriptPath: scriptFile.path,
+                editRoot: work.path
+            )
+        ]
+    )
+    let cmd = "sbatch --parsable \(ShellQuoting.singleQuote(scriptFile.path))"
+    let plan = ResubmitPlan(
+        commands: [ResubmitCommand(workDir: work.path, command: cmd, sourceJobIDs: ["100"], taskCount: 1)],
+        totalTaskCount: 1,
+        requiresManualApproval: false
+    )
+    let launchScript = RemoteDebugRunner.launchRoundScript(
+        session: session,
+        agent: .codex,
+        round: 1,
+        plan: plan,
+        allowUnsandboxedCodex: false,
+        previousSummary: nil,
+        mailConfig: mailConfig
+    )
+    let envPrefix = "export HOME=\(ShellQuoting.singleQuote(home.path)); export PATH=\(ShellQuoting.singleQuote(bin.path)):\"$PATH\"; export SSL_CERT_FILE=\(ShellQuoting.singleQuote(certPath));\n"
+    let launchRes = await ProcessCommandRunner().run("/bin/bash", ["-c", envPrefix + launchScript], stdin: nil, timeout: 10)
+    #expect(launchRes.exitCode == 0)
+    let (_, r1Dir) = try RemoteDebugRunner.parseLaunchOutput(launchRes.stdout)
+
+    var r1Fixed = false
+    for _ in 0..<60 {
+        let p = await ProcessCommandRunner().run("/bin/bash", ["-c", RemoteDebugRunner.pollScript(roundDirsBySessionID: [session.id: r1Dir])], stdin: nil, timeout: 5)
+        if let st = RemoteDebugRunner.parsePollOutput(p.stdout)[session.id], case .fixed = st {
+            r1Fixed = true
+            break
+        }
+        try await Task.sleep(for: .milliseconds(100))
+    }
+    #expect(r1Fixed)
+
+    // Verify mail.json deleted, prompt.txt contains no password, status.json marks emailSent=true, and mock SMTP server got summary.
+    #expect(!FileManager.default.fileExists(atPath: "\(r1Dir)/mail.json"))
+    let promptText = try String(contentsOfFile: "\(r1Dir)/prompt.txt", encoding: .utf8)
+    #expect(!promptText.contains("super-secret-smtp-password"))
+
+    let statusData = try Data(contentsOf: URL(fileURLWithPath: "\(r1Dir)/status.json"))
+    let statusObj = try #require(try JSONSerialization.jsonObject(with: statusData) as? [String: Any])
+    #expect(statusObj["emailSent"] as? Bool == true)
+    #expect((statusObj["emailSentAt"] as? String)?.isEmpty == false)
+
+    let emlFiles = try FileManager.default.contentsOfDirectory(atPath: receivedDir.path).sorted()
+    guard emlFiles.count == 2 else {
+        Issue.record("Expected 2 emails, got \(emlFiles.count)")
+        return
+    }
+    let summaryEml = try String(contentsOf: receivedDir.appendingPathComponent(emlFiles[1]), encoding: .utf8)
+    #expect(summaryEml.contains("To: user@example.com"))
+    #expect(summaryEml.contains("From: sender@example.com"))
+    #expect(summaryEml.contains("division by zero"))
+    #expect(summaryEml.contains("54321"))
+    #expect(summaryEml.contains("Diff Stat:"))
+
+    // 3. Verify mail.json is deleted on unfixable too.
+    let unfixableLaunch = RemoteDebugRunner.launchRoundScript(
+        session: session,
+        agent: .codex,
+        round: 2,
+        plan: plan,
+        allowUnsandboxedCodex: false,
+        previousSummary: nil,
+        mailConfig: mailConfig
+    )
+    let r2Res = await ProcessCommandRunner().run(
+        "/bin/bash",
+        ["-c", envPrefix + "export MOCK_MODE=unfixable;\n" + unfixableLaunch],
+        stdin: nil,
+        timeout: 10
+    )
+    #expect(r2Res.exitCode == 0)
+    let (_, r2Dir) = try RemoteDebugRunner.parseLaunchOutput(r2Res.stdout)
+    var r2Done = false
+    for _ in 0..<60 {
+        let p = await ProcessCommandRunner().run("/bin/bash", ["-c", RemoteDebugRunner.pollScript(roundDirsBySessionID: [session.id: r2Dir])], stdin: nil, timeout: 5)
+        if let st = RemoteDebugRunner.parsePollOutput(p.stdout)[session.id], case .unfixable = st {
+            r2Done = true
+            break
+        }
+        try await Task.sleep(for: .milliseconds(100))
+    }
+    #expect(r2Done)
+    #expect(!FileManager.default.fileExists(atPath: "\(r2Dir)/mail.json"))
+    let emlAfterR2 = try FileManager.default.contentsOfDirectory(atPath: receivedDir.path).sorted()
+    #expect(emlAfterR2.count == 3)
+
+    // 4. Verify cancelScript removes mail.json and sends zero email.
+    let sleepLaunch = RemoteDebugRunner.launchRoundScript(
+        session: session,
+        agent: .codex,
+        round: 3,
+        plan: plan,
+        allowUnsandboxedCodex: false,
+        previousSummary: nil,
+        mailConfig: mailConfig
+    )
+    let r3Res = await ProcessCommandRunner().run(
+        "/bin/bash",
+        ["-c", envPrefix + "export MOCK_MODE=sleep;\n" + sleepLaunch],
+        stdin: nil,
+        timeout: 10
+    )
+    #expect(r3Res.exitCode == 0)
+    let (_, r3Dir) = try RemoteDebugRunner.parseLaunchOutput(r3Res.stdout)
+    try await Task.sleep(for: .milliseconds(250))
+
+    let cancelRes = await ProcessCommandRunner().run(
+        "/bin/bash",
+        ["-c", RemoteDebugRunner.cancelScript(remoteRoundDir: r3Dir)],
+        stdin: nil,
+        timeout: 10
+    )
+    #expect(cancelRes.exitCode == 0)
+    #expect(!FileManager.default.fileExists(atPath: "\(r3Dir)/mail.json"))
+    let emlAfterCancel = try FileManager.default.contentsOfDirectory(atPath: receivedDir.path).sorted()
+    #expect(emlAfterCancel.count == 3)
+}
