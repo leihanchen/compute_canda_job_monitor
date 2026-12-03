@@ -14,6 +14,5 @@
 
 | File | Contents |
 |---|---|
-| `SlurmMonitor-<version>-macOS.dmg` | The app (what most people want) |
-| `compute_canada_job_monitor-<version>-source.zip` | Source code at this tag (no app inside) |
-| `SHA256SUMS.txt` | Checksums for the files above |
+| `SlurmMonitor-<version>-macOS.dmg` | The app disk image |
+| `SHA256SUMS.txt` | SHA-256 checksum for the `.dmg` above |

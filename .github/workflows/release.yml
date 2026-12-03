@@ -62,12 +62,7 @@ jobs:
             -fs HFS+ -format UDZO -ov "dist/SlurmMonitor-${VERSION}-macOS.dmg"
           rm -rf "${STAGE}"
 
-          # Source: the tagged tree only (no build output).
-          git archive --format=zip \
-            --prefix="compute_canada_job_monitor-${VERSION}/" \
-            -o "dist/compute_canada_job_monitor-${VERSION}-source.zip" "${TAG}"
-
-          (cd dist && shasum -a 256 *.dmg *.zip > SHA256SUMS.txt)
+          (cd dist && shasum -a 256 *.dmg > SHA256SUMS.txt)
           ls -l dist
 
       - name: Publish GitHub release
