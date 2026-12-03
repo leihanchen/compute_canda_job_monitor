@@ -313,7 +313,7 @@ public enum RemoteDebugRunner {
             "ROUND_DIR=\"$HOME/\(roundRel)\"",
             "mkdir -p \"$STATE_ROOT/workdir-locks\" \"$SESSION_DIR\" \"$ROUND_DIR/backup\"",
             "chmod 700 \"$STATE_ROOT\" \"$STATE_ROOT/workdir-locks\" \"$SESSION_DIR\" \"$ROUND_DIR\" \"$ROUND_DIR/backup\"",
-            "rm -f \"$ROUND_DIR/status.json\" \"$ROUND_DIR/agent-result.json\" \"$ROUND_DIR/agent-raw.json\" \"$ROUND_DIR/agent-events.jsonl\" \"$ROUND_DIR/agent-stderr.log\" \"$ROUND_DIR/attempted.patch\" \"$ROUND_DIR/diff.patch\" \"$ROUND_DIR/diff.stat\" \"$ROUND_DIR/runner.log\" \"$ROUND_DIR/runner.pid\" \"$ROUND_DIR/runner.host\" \"$ROUND_DIR/heartbeat\" \"$ROUND_DIR/cancel.requested\" \"$ROUND_DIR/sbatch.out\" \"$ROUND_DIR/sbatch.err\" \"$ROUND_DIR/mail.json\" \"$ROUND_DIR/email-status.json\"",
+            "rm -f \"$ROUND_DIR/status.json\" \"$ROUND_DIR/stage.txt\" \"$ROUND_DIR/agent-result.json\" \"$ROUND_DIR/agent-raw.json\" \"$ROUND_DIR/agent-events.jsonl\" \"$ROUND_DIR/agent-stderr.log\" \"$ROUND_DIR/attempted.patch\" \"$ROUND_DIR/diff.patch\" \"$ROUND_DIR/diff.stat\" \"$ROUND_DIR/runner.log\" \"$ROUND_DIR/runner.pid\" \"$ROUND_DIR/runner.host\" \"$ROUND_DIR/heartbeat\" \"$ROUND_DIR/cancel.requested\" \"$ROUND_DIR/sbatch.out\" \"$ROUND_DIR/sbatch.err\" \"$ROUND_DIR/mail.json\" \"$ROUND_DIR/email-status.json\"",
             "rm -rf \"$ROUND_DIR/backup\" && mkdir -p \"$ROUND_DIR/backup\" && chmod 700 \"$ROUND_DIR/backup\""
         ]
 
@@ -1149,6 +1149,10 @@ public enum RemoteDebugRunner {
         DISCOVERED_SESSION_ID=""
         SANDBOX_BLOCKED=0
 
+        set_stage() {
+          printf '%s\\n' "$1" > "$ROUND_DIR/stage.txt" 2>/dev/null || true
+        }
+
         start_heartbeat() {
           local main_pid="$$"
           (
@@ -1298,6 +1302,7 @@ public enum RemoteDebugRunner {
           fi
 
           if [ "$FINAL_STATE" != "fixed" ] && [ "$FINAL_STATE" != "awaiting_batch_approval" ] && [ "$BACKUP_READY" -eq 1 ]; then
+            set_stage "Restoring workspace backup…"
             python3 "$ROUND_DIR/helper.py" rollback "$ROUND_DIR" "$SCRIPT_PATH" || true
           fi
 
@@ -1308,6 +1313,7 @@ public enum RemoteDebugRunner {
           if [ -f "$ROUND_DIR/mail.json" ] && [ "$SANDBOX_BLOCKED" -eq 0 ] && [ ! -f "$ROUND_DIR/cancel.requested" ]; then
             case "$FINAL_STATE" in
               fixed|awaiting_batch_approval|unfixable|timed_out|failed)
+                set_stage "Sending summary email…"
                 python3 "$ROUND_DIR/helper.py" send_round_email \\
                   "$ROUND_DIR" \\
                   "$FINAL_STATE" \\
@@ -1364,6 +1370,7 @@ public enum RemoteDebugRunner {
         trap on_term TERM
         trap on_int INT
 
+        set_stage "Acquiring workspace lock…"
         if ! acquire_locks; then
           FINAL_STATE="failed"
           exit 1
@@ -1371,6 +1378,7 @@ public enum RemoteDebugRunner {
 
         start_heartbeat
 
+        set_stage "Creating pre-edit backup…"
         if ! python3 "$ROUND_DIR/helper.py" backup "$BACKUP_DIR" "$SCRIPT_PATH" "$EDIT_ROOT" "$WORKDIR"; then
           FINAL_STATE="failed"
           EXIT_REASON="Failed to create pre-edit backup snapshot"
@@ -1378,6 +1386,7 @@ public enum RemoteDebugRunner {
         fi
         BACKUP_READY=1
 
+        set_stage "Running \(agent.displayName) (Round \(round))…"
         START_EPOCH="$(date +%s)"
         \(agentInvocationBlock)
         END_EPOCH="$(date +%s)"
@@ -1426,9 +1435,11 @@ public enum RemoteDebugRunner {
           fi
         fi
 
+        set_stage "Computing workspace diff…"
         python3 "$ROUND_DIR/helper.py" write_diff "$ROUND_DIR" "$SCRIPT_PATH" || true
 
         if [ "$AUTO_RESUBMIT" -eq 1 ]; then
+          set_stage "Resubmitting fixed Slurm job(s)…"
           if ! bash "$ROUND_DIR/tasks.sh" >"$ROUND_DIR/sbatch.out" 2>"$ROUND_DIR/sbatch.err"; then
             _sb_err="$(cat "$ROUND_DIR/sbatch.err" 2>/dev/null | tr '\\n' ' ' | head -c 400)"
             FINAL_STATE="failed"
@@ -1614,11 +1625,19 @@ public enum RemoteDebugRunner {
     from email.message import EmailMessage
     from email.utils import formatdate, make_msgid
 
+    EXCLUDED_DIR_NAMES = {
+        ".git", ".slurm-monitor-agent", ".codegraph",
+        ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+        "node_modules", "wandb", "hf_cache", ".cache", "local_datasets",
+        "checkpoints", "tensorboard", "triton_cache", "inductor_cache", "torch_compile_cache",
+    }
     EXCLUDED_GLOBS = (
-        "*.pt", "*.pth", "*.ckpt", "*.safetensors", "*.bin",
-        "*.h5", "*.parquet", "*.npy", "*.npz", "*.tar*", "*.zip",
-        "slurm-*.out",
+        "*.pt", "*.pth", "*.ckpt", "*.safetensors", "*.bin", "*.onnx", "*.gguf", "*.sif",
+        "*.h5", "*.hdf5", "*.parquet", "*.arrow", "*.npy", "*.npz",
+        "*.tar*", "*.zip", "*.gz", "*.bz2", "*.xz", "*.zst",
+        "slurm-*.out", "slurm-*.err", "*.out", "*.err",
     )
+    MAX_SCAN_FILES = 25000
     MAX_FILE_BYTES = 20 * 1024 * 1024
     MAX_TOTAL_BYTES = 100 * 1024 * 1024
     MAX_PATCH_BYTES = 262_144
@@ -1664,6 +1683,86 @@ public enum RemoteDebugRunner {
             if not covered:
                 minimal.append(path)
         return minimal
+
+
+    def scan_root_entries(root, allow_git=True):
+        if not root or not os.path.isdir(root):
+            return [], set(), "walk", False
+
+        if allow_git:
+            try:
+                inside = subprocess.run(
+                    ["git", "-C", root, "rev-parse", "--is-inside-work-tree"],
+                    capture_output=True, text=True, check=False, timeout=5,
+                )
+                if inside.returncode == 0 and inside.stdout.strip() == "true":
+                    ls_cmd = [
+                        "git", "-C", root, "ls-files", "-z",
+                        "--cached", "--others", "--exclude-standard",
+                    ]
+                    for ex_d in sorted(EXCLUDED_DIR_NAMES - {".git"}):
+                        ls_cmd.extend(["-x", ex_d])
+                    ls_cmd.extend(["--", "."])
+                    ls_res = subprocess.run(
+                        ls_cmd, capture_output=True, check=False, timeout=15,
+                    )
+                    if ls_res.returncode == 0:
+                        files_set = set()
+                        dirs_set = {root}
+                        truncated = False
+                        for entry in ls_res.stdout.split(b"\x00"):
+                            if not entry:
+                                continue
+                            raw_rel = entry.decode("utf-8", errors="surrogateescape")
+                            rel = os.path.normpath(raw_rel)
+                            if rel in ("", ".") or rel.startswith("..") or os.path.isabs(rel):
+                                continue
+                            parts = rel.split(os.sep)
+                            if any(p in EXCLUDED_DIR_NAMES for p in parts[:-1]):
+                                continue
+                            fname = parts[-1]
+                            if fname in EXCLUDED_DIR_NAMES or is_excluded(fname):
+                                continue
+                            full = os.path.join(root, rel)
+                            if not os.path.lexists(full):
+                                continue
+                            if os.path.isdir(full) and not os.path.islink(full):
+                                continue
+                            if len(files_set) >= MAX_SCAN_FILES:
+                                truncated = True
+                                break
+                            files_set.add(full)
+                            cur_d = os.path.dirname(full)
+                            while cur_d and len(cur_d) >= len(root) and cur_d not in dirs_set:
+                                dirs_set.add(cur_d)
+                                if cur_d == root:
+                                    break
+                                parent_d = os.path.dirname(cur_d)
+                                if parent_d == cur_d:
+                                    break
+                                cur_d = parent_d
+                        return sorted(files_set), dirs_set, "git", truncated
+            except Exception:
+                pass
+
+        dirs_set = {root}
+        files_set = set()
+        truncated = False
+        for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+            dirnames[:] = sorted(d for d in dirnames if d not in EXCLUDED_DIR_NAMES)
+            for d in dirnames:
+                dirs_set.add(os.path.join(dirpath, d))
+            for fname in sorted(filenames):
+                if fname in EXCLUDED_DIR_NAMES or is_excluded(fname):
+                    continue
+                full = os.path.join(dirpath, fname)
+                if len(files_set) >= MAX_SCAN_FILES:
+                    truncated = True
+                    break
+                files_set.add(full)
+            if truncated:
+                break
+        return sorted(files_set), dirs_set, "walk", truncated
 
 
     def cmd_merge_session(old_path, new_path):
@@ -1728,50 +1827,45 @@ public enum RemoteDebugRunner {
 
         manifest_files = []
         manifest_dirs = []
+        roots_meta = {}
         total_bytes = 0
         tar_path = os.path.join(backup_dir, "pre-tree.tar.gz")
         tar_tmp = tar_path + f".tmp.{os.getpid()}"
 
         with tarfile.open(tar_tmp, "w:gz") as tar:
             for idx, root in enumerate(roots):
-                manifest_dirs.append(root)
-                for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-                    dirnames[:] = sorted(
-                        d for d in dirnames if d not in (".git", ".slurm-monitor-agent")
-                    )
-                    for d in dirnames:
-                        manifest_dirs.append(os.path.join(dirpath, d))
+                files_list, dirs_set, scan_mode, scan_truncated = scan_root_entries(root)
+                roots_meta[root] = {"mode": scan_mode, "truncated": scan_truncated}
+                manifest_dirs.extend(dirs_set)
 
-                    for fname in sorted(filenames):
-                        full = os.path.join(dirpath, fname)
-                        rel = os.path.relpath(full, root)
-                        manifest_files.append(full)
-                        arcname = f"root_{idx}/{rel}"
-                        try:
-                            st = os.lstat(full)
-                        except OSError:
-                            continue
-                        if os.path.islink(full):
-                            try:
-                                tar.add(full, arcname=arcname, recursive=False)
-                            except OSError:
-                                pass
-                            continue
-                        if not os.path.isfile(full):
-                            continue
-                        if is_excluded(fname):
-                            continue
-                        if st.st_size >= MAX_FILE_BYTES:
-                            continue
-                        if total_bytes + st.st_size > MAX_TOTAL_BYTES:
-                            continue
+                for full in files_list:
+                    rel = os.path.relpath(full, root)
+                    manifest_files.append(full)
+                    arcname = f"root_{idx}/{rel}"
+                    try:
+                        st = os.lstat(full)
+                    except OSError:
+                        continue
+                    if os.path.islink(full):
                         try:
                             tar.add(full, arcname=arcname, recursive=False)
-                            total_bytes += st.st_size
                         except OSError:
                             pass
+                        continue
+                    if not os.path.isfile(full):
+                        continue
+                    if st.st_size >= MAX_FILE_BYTES:
+                        continue
+                    if total_bytes + st.st_size > MAX_TOTAL_BYTES:
+                        continue
+                    try:
+                        tar.add(full, arcname=arcname, recursive=False)
+                        total_bytes += st.st_size
+                    except OSError:
+                        pass
 
         os.replace(tar_tmp, tar_path)
+        write_atomic(os.path.join(backup_dir, "meta.json"), json.dumps(roots_meta, sort_keys=True))
         write_atomic(os.path.join(backup_dir, "pre-manifest.txt"), "\n".join(sorted(set(manifest_files))) + "\n")
         write_atomic(os.path.join(backup_dir, "pre-dirs.txt"), "\n".join(sorted(set(manifest_dirs))) + "\n")
 
@@ -1779,16 +1873,16 @@ public enum RemoteDebugRunner {
             try:
                 inside = subprocess.run(
                     ["git", "-C", edit_root, "rev-parse", "--is-inside-work-tree"],
-                    capture_output=True, text=True, check=False,
+                    capture_output=True, text=True, check=False, timeout=5,
                 )
                 if inside.returncode == 0 and inside.stdout.strip() == "true":
                     st_res = subprocess.run(
-                        ["git", "-C", edit_root, "status", "--porcelain"],
-                        capture_output=True, text=True, check=False,
+                        ["git", "-C", edit_root, "status", "--porcelain", "-uno"],
+                        capture_output=True, text=True, check=False, timeout=5,
                     )
                     diff_res = subprocess.run(
                         ["git", "-C", edit_root, "diff", "HEAD"],
-                        capture_output=True, text=True, check=False,
+                        capture_output=True, text=True, check=False, timeout=5,
                     )
                     write_atomic(os.path.join(backup_dir, "git-status.txt"), st_res.stdout or "")
                     write_atomic(os.path.join(backup_dir, "git-diff.patch"), (diff_res.stdout or "")[:MAX_PATCH_BYTES])
@@ -1889,40 +1983,43 @@ public enum RemoteDebugRunner {
                         patch_chunks.append("".join(udiff))
 
         # Include newly created files in patch & stat
+        roots_meta = read_json(os.path.join(backup_dir, "meta.json"), {}) or {}
         for idx, root in enumerate(roots):
             if not os.path.isdir(root):
                 continue
-            for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-                dirnames[:] = sorted(d for d in dirnames if d not in (".git", ".slurm-monitor-agent"))
-                for fname in sorted(filenames):
-                    full = os.path.join(dirpath, fname)
-                    if full in pre_manifest:
+            meta = roots_meta.get(root) if isinstance(roots_meta, dict) else None
+            prev_mode = meta.get("mode") if isinstance(meta, dict) else None
+            prev_truncated = bool(meta.get("truncated")) if isinstance(meta, dict) else False
+            if prev_truncated:
+                continue
+            cur_files, _, cur_mode, _ = scan_root_entries(root, allow_git=(prev_mode != "walk"))
+            if prev_mode == "git" and cur_mode != "git":
+                continue
+            for full in cur_files:
+                if full in pre_manifest:
+                    continue
+                rel = os.path.relpath(full, root)
+                display_name = rel if len(roots) == 1 else full
+                if os.path.islink(full) or not os.path.isfile(full):
+                    stat_lines.append(f" {display_name} | new")
+                    continue
+                try:
+                    if os.path.getsize(full) > 512 * 1024:
+                        stat_lines.append(f" {display_name} | new (large)")
                         continue
-                    rel = os.path.relpath(full, root)
-                    display_name = rel if len(roots) == 1 else full
-                    if os.path.islink(full) or not os.path.isfile(full):
-                        stat_lines.append(f" {display_name} | new")
-                        continue
-                    if is_excluded(fname):
-                        stat_lines.append(f" {display_name} | new (excluded binary/artifact)")
-                        continue
-                    try:
-                        if os.path.getsize(full) > 512 * 1024:
-                            stat_lines.append(f" {display_name} | new (large)")
-                            continue
-                        with open(full, "rb") as fh:
-                            new_bytes = fh.read()
-                    except OSError:
-                        continue
-                    new_lines = read_text_bytes(new_bytes)
-                    if new_lines is None:
-                        stat_lines.append(f" {display_name} | Bin (new)")
-                        continue
-                    udiff = list(difflib.unified_diff([], new_lines, fromfile="/dev/null", tofile=f"b/{display_name}"))
-                    ins = len(new_lines)
-                    total_ins += ins
-                    stat_lines.append(f" {display_name} | {ins} {'+' * min(ins, 20)}")
-                    patch_chunks.append("".join(udiff))
+                    with open(full, "rb") as fh:
+                        new_bytes = fh.read()
+                except OSError:
+                    continue
+                new_lines = read_text_bytes(new_bytes)
+                if new_lines is None:
+                    stat_lines.append(f" {display_name} | Bin (new)")
+                    continue
+                udiff = list(difflib.unified_diff([], new_lines, fromfile="/dev/null", tofile=f"b/{display_name}"))
+                ins = len(new_lines)
+                total_ins += ins
+                stat_lines.append(f" {display_name} | {ins} {'+' * min(ins, 20)}")
+                patch_chunks.append("".join(udiff))
 
         if stat_lines:
             summary_line = f" {len(stat_lines)} file(s) changed, {total_ins} insertion(s)(+), {total_del} deletion(s)(-)"
@@ -1944,6 +2041,7 @@ public enum RemoteDebugRunner {
     def restore_from_backup(round_dir, script_path):
         backup_dir = os.path.join(round_dir, "backup")
         roots = read_json(os.path.join(backup_dir, "roots.json"), []) or []
+        roots_meta = read_json(os.path.join(backup_dir, "meta.json"), {}) or {}
         pre_manifest = load_manifest_set(os.path.join(backup_dir, "pre-manifest.txt"))
         pre_dirs = load_manifest_set(os.path.join(backup_dir, "pre-dirs.txt"))
         tar_path = os.path.join(backup_dir, "pre-tree.tar.gz")
@@ -1951,26 +2049,38 @@ public enum RemoteDebugRunner {
         for root in roots:
             if not os.path.isdir(root):
                 continue
-            for dirpath, dirnames, filenames in os.walk(root, topdown=False, followlinks=False):
-                rel_parts = os.path.relpath(dirpath, root).split(os.sep)
-                if ".git" in rel_parts or ".slurm-monitor-agent" in rel_parts:
-                    continue
-                for fname in filenames:
-                    full = os.path.join(dirpath, fname)
-                    if full not in pre_manifest:
-                        try:
-                            os.unlink(full)
-                        except OSError:
-                            pass
-                for d in dirnames:
-                    if d in (".git", ".slurm-monitor-agent"):
-                        continue
-                    full_d = os.path.join(dirpath, d)
-                    if full_d not in pre_dirs:
-                        try:
-                            os.rmdir(full_d)
-                        except OSError:
-                            pass
+            meta = roots_meta.get(root) if isinstance(roots_meta, dict) else None
+            prev_mode = meta.get("mode") if isinstance(meta, dict) else None
+            prev_truncated = bool(meta.get("truncated")) if isinstance(meta, dict) else False
+            if prev_truncated:
+                continue
+            cur_files, cur_dirs, cur_mode, cur_truncated = scan_root_entries(root, allow_git=(prev_mode != "walk"))
+            if prev_mode == "git" and cur_mode != "git":
+                continue
+            candidate_dirs = set()
+            for full in cur_files:
+                if full not in pre_manifest:
+                    try:
+                        os.unlink(full)
+                    except OSError:
+                        pass
+                    cur_d = os.path.dirname(full)
+                    while cur_d and len(cur_d) > len(root):
+                        if cur_d not in pre_dirs:
+                            candidate_dirs.add(cur_d)
+                        parent_d = os.path.dirname(cur_d)
+                        if parent_d == cur_d:
+                            break
+                        cur_d = parent_d
+            if cur_mode == "walk" and not cur_truncated:
+                for d in cur_dirs:
+                    if d != root and d not in pre_dirs:
+                        candidate_dirs.add(d)
+            for d in sorted(candidate_dirs, key=len, reverse=True):
+                try:
+                    os.rmdir(d)
+                except OSError:
+                    pass
 
         if os.path.isfile(tar_path):
             with tarfile.open(tar_path, "r:gz") as tar:
@@ -2429,12 +2539,25 @@ public enum RemoteDebugRunner {
 
 
     def cmd_progress(round_dir):
+        stage_text = ""
+        stage_path = os.path.join(round_dir, "stage.txt")
+        if os.path.isfile(stage_path):
+            try:
+                with open(stage_path, "r", encoding="utf-8", errors="replace") as fh:
+                    stage_text = fh.read().strip().replace("\n", " ")
+            except OSError:
+                pass
+
+        if stage_text.startswith(("Computing workspace diff", "Resubmitting", "Restoring workspace", "Sending")):
+            print(stage_text[:160])
+            return
+
         events_path = os.path.join(round_dir, "agent-events.jsonl")
         if os.path.isfile(events_path):
             try:
                 with open(events_path, "r", encoding="utf-8", errors="replace") as fh:
                     lines = fh.read().splitlines()
-                for line in reversed(lines[-20:]):
+                for line in reversed(lines[-25:]):
                     line = line.strip()
                     if not line:
                         continue
@@ -2442,15 +2565,31 @@ public enum RemoteDebugRunner {
                         obj = json.loads(line)
                     except Exception:
                         continue
-                    if isinstance(obj, dict):
-                        ev_type = obj.get("type", "")
-                        item = obj.get("item") if isinstance(obj.get("item"), dict) else {}
-                        text = item.get("text") or obj.get("message") or ev_type
-                        if text:
-                            print(str(text).replace("\n", " ")[:160])
-                            return
+                    if not isinstance(obj, dict):
+                        continue
+                    ev_type = str(obj.get("type") or "")
+                    item = obj.get("item") if isinstance(obj.get("item"), dict) else {}
+                    text = item.get("text") or obj.get("message")
+                    if not text and item.get("type") == "command_execution" and item.get("command"):
+                        text = f"Running: {item.get('command')}"
+                    if not text and ev_type and ev_type not in (
+                        "thread.started",
+                        "turn.started",
+                        "item.started",
+                        "item.completed",
+                        "turn.completed",
+                    ):
+                        text = ev_type
+                    if text:
+                        print(str(text).replace("\n", " ")[:160])
+                        return
             except OSError:
                 pass
+
+        if stage_text:
+            print(stage_text[:160])
+            return
+
         log_path = os.path.join(round_dir, "runner.log")
         if os.path.isfile(log_path):
             try:

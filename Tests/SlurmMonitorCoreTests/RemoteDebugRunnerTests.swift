@@ -1562,3 +1562,181 @@ import Testing
     #expect(calls[3].contains("-C \(repo.path) ") && calls[3].contains("--add-dir \(work3.path)") && !calls[3].contains("resume"))
     #expect(calls[4].contains("-C \(repo.path) ") && calls[4].contains("--add-dir \(work3.path)") && !calls[4].contains("resume"))
 }
+
+@Test func gitRepoBackupSkipsIgnoredAndCacheTreesPreservesThemOnRollbackAndReportsStageProgress() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let home = root.appendingPathComponent("home")
+    let bin = root.appendingPathComponent("bin")
+    let repo = root.appendingPathComponent("repo")
+    let ignoredDir = repo.appendingPathComponent("ignored_data")
+    let hfCacheDir = repo.appendingPathComponent("hf_cache")
+    let wandbDir = repo.appendingPathComponent("wandb/run-1")
+    let emptyKeepDir = repo.appendingPathComponent("empty_keep")
+    for dir in [home, bin, repo, ignoredDir, hfCacheDir, wandbDir, emptyKeepDir] {
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    }
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let gitignoreFile = repo.appendingPathComponent(".gitignore")
+    let trainFile = repo.appendingPathComponent("train.py")
+    let scriptFile = repo.appendingPathComponent("run.slurm")
+    try "ignored_data/\n".write(to: gitignoreFile, atomically: true, encoding: .utf8)
+    try "print(\"orig\")\n".write(to: trainFile, atomically: true, encoding: .utf8)
+    try "#!/bin/bash\npython3 train.py\n".write(to: scriptFile, atomically: true, encoding: .utf8)
+
+    let gitInit = await ProcessCommandRunner().run(
+        "/bin/bash",
+        [
+            "-c",
+            "git -C \(ShellQuoting.singleQuote(repo.path)) init -q && git -C \(ShellQuoting.singleQuote(repo.path)) config user.email test@example.com && git -C \(ShellQuoting.singleQuote(repo.path)) config user.name Tester && git -C \(ShellQuoting.singleQuote(repo.path)) add .gitignore train.py run.slurm && git -C \(ShellQuoting.singleQuote(repo.path)) commit -q -m init",
+        ],
+        stdin: nil,
+        timeout: 10
+    )
+    #expect(gitInit.exitCode == 0)
+
+    let ignoredFile = ignoredDir.appendingPathComponent("sample.json")
+    let hfBlobFile = hfCacheDir.appendingPathComponent("blob.txt")
+    let wandbLogFile = wandbDir.appendingPathComponent("debug.log")
+    let jobErrFile = repo.appendingPathComponent("job_99.err")
+    try "{\"k\":1}\n".write(to: ignoredFile, atomically: true, encoding: .utf8)
+    try "cached weights\n".write(to: hfBlobFile, atomically: true, encoding: .utf8)
+    try "wandb log\n".write(to: wandbLogFile, atomically: true, encoding: .utf8)
+    try "slurm err\n".write(to: jobErrFile, atomically: true, encoding: .utf8)
+
+    let mockCodex = bin.appendingPathComponent("codex")
+    let codexBody = """
+    #!/bin/bash
+    echo 'print("broken")' > \(ShellQuoting.singleQuote(trainFile.path))
+    mkdir -p \(ShellQuoting.singleQuote(repo.appendingPathComponent("new_pkg").path))
+    echo 'x = 1' > \(ShellQuoting.singleQuote(repo.appendingPathComponent("new_pkg/stray.py").path))
+    OUT=""
+    while [ $# -gt 0 ]; do
+      if [ "$1" = "-o" ]; then OUT="$2"; shift 2; else shift; fi
+    done
+    echo '{"type":"thread.started","thread_id":"t-git"}'
+    echo '{"type":"turn.started"}'
+    cat > "$OUT" <<'JSON'
+    {"verdict":"unfixable","rootCause":"missing dep","summary":"cannot fix","filesModified":["train.py"],"verificationNotes":"checked"}
+    JSON
+    """
+    try codexBody.write(to: mockCodex, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockCodex.path)
+
+    let session = DebugSession(
+        key: SessionKey(clusterID: UUID(), canonicalScriptPath: scriptFile.path),
+        clusterName: "fir",
+        clusterUsername: "tester",
+        workDir: repo.path,
+        editRoot: repo.path,
+        phase: .preflightChecking(agent: .codex)
+    )
+    let plan = ResubmitPlan(commands: [], totalTaskCount: 1, requiresManualApproval: false)
+    let launchScript = RemoteDebugRunner.launchRoundScript(
+        session: session,
+        agent: .codex,
+        round: 1,
+        plan: plan,
+        allowUnsandboxedCodex: false,
+        previousSummary: nil
+    )
+
+    let wrapper = "export HOME=\(ShellQuoting.singleQuote(home.path)); export PATH=\(ShellQuoting.singleQuote(bin.path)):\"$PATH\";\n\(launchScript)"
+    let launchRes = await ProcessCommandRunner().run("/bin/bash", ["-c", wrapper], stdin: nil, timeout: 10)
+    #expect(launchRes.exitCode == 0)
+    let (_, roundDir) = try RemoteDebugRunner.parseLaunchOutput(launchRes.stdout)
+
+    var finalStatus: RemotePollStatus = .missing
+    for _ in 0..<50 {
+        let pollOut = await ProcessCommandRunner().run(
+            "/bin/bash",
+            ["-c", RemoteDebugRunner.pollScript(roundDirsBySessionID: [session.id: roundDir])],
+            stdin: nil,
+            timeout: 5
+        )
+        if let parsed = RemoteDebugRunner.parsePollOutput(pollOut.stdout)[session.id], case .unfixable = parsed {
+            finalStatus = parsed
+            break
+        }
+        try await Task.sleep(for: .milliseconds(100))
+    }
+    guard case .unfixable = finalStatus else {
+        Issue.record("Expected unfixable status, got \(finalStatus)")
+        return
+    }
+
+    // Confirm backup used git mode and excluded ignored/cache/log artifacts while backing up tracked files.
+    let metaData = try Data(contentsOf: URL(fileURLWithPath: "\(roundDir)/backup/meta.json"))
+    let metaJSON = try JSONSerialization.jsonObject(with: metaData) as? [String: [String: Any]]
+    #expect(metaJSON?.count == 1)
+    let metaEntry = try #require(metaJSON?.first)
+    #expect(
+        metaEntry.key == repo.path
+            || metaEntry.key == "/private\(repo.path)"
+            || metaEntry.key == repo.resolvingSymlinksInPath().path
+    )
+    #expect(metaEntry.value["mode"] as? String == "git")
+
+    let tarList = await ProcessCommandRunner().run("/usr/bin/tar", ["-tzf", "\(roundDir)/backup/pre-tree.tar.gz"], stdin: nil, timeout: 5)
+    #expect(tarList.exitCode == 0)
+    #expect(tarList.stdout.contains("train.py"))
+    #expect(tarList.stdout.contains("run.slurm"))
+    #expect(!tarList.stdout.contains("ignored_data"))
+    #expect(!tarList.stdout.contains("hf_cache"))
+    #expect(!tarList.stdout.contains("wandb"))
+    #expect(!tarList.stdout.contains("job_99.err"))
+
+    let manifest = try String(contentsOfFile: "\(roundDir)/backup/pre-manifest.txt", encoding: .utf8)
+    #expect(!manifest.contains("ignored_data/sample.json"))
+    #expect(!manifest.contains("hf_cache/blob.txt"))
+    #expect(!manifest.contains("wandb/run-1/debug.log"))
+    #expect(!manifest.contains("job_99.err"))
+
+    // Verify rollback restored train.py, removed new stray files/dirs, and left ignored/cache trees & empty_keep untouched.
+    #expect(try String(contentsOf: trainFile, encoding: .utf8) == "print(\"orig\")\n")
+    #expect(!FileManager.default.fileExists(atPath: repo.appendingPathComponent("new_pkg/stray.py").path))
+    #expect(!FileManager.default.fileExists(atPath: repo.appendingPathComponent("new_pkg").path))
+    #expect(FileManager.default.fileExists(atPath: ignoredFile.path))
+    #expect(FileManager.default.fileExists(atPath: hfBlobFile.path))
+    #expect(FileManager.default.fileExists(atPath: wandbLogFile.path))
+    #expect(FileManager.default.fileExists(atPath: jobErrFile.path))
+    #expect(FileManager.default.fileExists(atPath: emptyKeepDir.path))
+
+    // Verify helper.py progress prioritizes stage.txt until meaningful agent events arrive, then highlights resubmission.
+    let stageDir = root.appendingPathComponent("stage-check")
+    try FileManager.default.createDirectory(at: stageDir, withIntermediateDirectories: true)
+    let stageFile = stageDir.appendingPathComponent("stage.txt")
+    let eventsFile = stageDir.appendingPathComponent("agent-events.jsonl")
+    let helperPath = "\(roundDir)/helper.py"
+
+    func readProgress() async -> String {
+        let res = await ProcessCommandRunner().run(
+            "/usr/bin/python3",
+            [helperPath, "progress", stageDir.path],
+            stdin: nil,
+            timeout: 5
+        )
+        return res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    try "Creating pre-edit backup…\n".write(to: stageFile, atomically: true, encoding: .utf8)
+    #expect(await readProgress() == "Creating pre-edit backup…")
+
+    try "Running Codex (Round 1)…\n".write(to: stageFile, atomically: true, encoding: .utf8)
+    try "{\"type\":\"thread.started\",\"thread_id\":\"t1\"}\n{\"type\":\"turn.started\"}\n".write(
+        to: eventsFile,
+        atomically: true,
+        encoding: .utf8
+    )
+    #expect(await readProgress() == "Running Codex (Round 1)…")
+
+    try "{\"type\":\"thread.started\",\"thread_id\":\"t1\"}\n{\"type\":\"turn.started\"}\n{\"type\":\"item.started\",\"item\":{\"type\":\"command_execution\",\"command\":\"pytest -q\"}}\n".write(
+        to: eventsFile,
+        atomically: true,
+        encoding: .utf8
+    )
+    #expect(await readProgress() == "Running: pytest -q")
+
+    try "Resubmitting fixed Slurm job(s)…\n".write(to: stageFile, atomically: true, encoding: .utf8)
+    #expect(await readProgress() == "Resubmitting fixed Slurm job(s)…")
+}
