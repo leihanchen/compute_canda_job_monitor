@@ -66,6 +66,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var autoStartDelaySeconds: Int
     public var maxAutoDebugRounds: Int
     public var allowUnsandboxedCodex: Bool
+    public var shareSessionPerScript: Bool
     public var emailNotificationsEnabled: Bool
     public var notificationEmail: String
     public var smtpHost: String
@@ -84,6 +85,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         autoStartDelaySeconds: Int = 0,
         maxAutoDebugRounds: Int = 2,
         allowUnsandboxedCodex: Bool = false,
+        shareSessionPerScript: Bool = true,
         emailNotificationsEnabled: Bool? = nil,
         notificationEmail: String = "",
         smtpHost: String = "",
@@ -101,6 +103,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.autoStartDelaySeconds = autoStartDelaySeconds
         self.maxAutoDebugRounds = maxAutoDebugRounds
         self.allowUnsandboxedCodex = allowUnsandboxedCodex
+        self.shareSessionPerScript = shareSessionPerScript
         self.emailNotificationsEnabled = emailNotificationsEnabled
             ?? !notificationEmail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         self.notificationEmail = notificationEmail
@@ -121,6 +124,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         case autoStartDelaySeconds
         case maxAutoDebugRounds
         case allowUnsandboxedCodex
+        case shareSessionPerScript
         case emailNotificationsEnabled
         case notificationEmail
         case smtpHost
@@ -150,6 +154,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
             ?? defaults.maxAutoDebugRounds
         allowUnsandboxedCodex = try c.decodeIfPresent(Bool.self, forKey: .allowUnsandboxedCodex)
             ?? defaults.allowUnsandboxedCodex
+        shareSessionPerScript = try c.decodeIfPresent(Bool.self, forKey: .shareSessionPerScript)
+            ?? defaults.shareSessionPerScript
         let decodedNotificationEmail = try c.decodeIfPresent(String.self, forKey: .notificationEmail)
             ?? defaults.notificationEmail
         emailNotificationsEnabled = try c.decodeIfPresent(Bool.self, forKey: .emailNotificationsEnabled)

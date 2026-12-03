@@ -56,6 +56,7 @@ import Testing
     #expect(settings.autoStartDelaySeconds == 0)
     #expect(settings.maxAutoDebugRounds == 2)
     #expect(settings.allowUnsandboxedCodex == false)
+    #expect(settings.shareSessionPerScript == true)
     #expect(settings.emailNotificationsEnabled == false)
     #expect(settings.notificationEmail == "")
     #expect(settings.smtpHost == "")
@@ -68,8 +69,10 @@ import Testing
     let legacyWithEmail = try JSONDecoder().decode(AppSettings.self, from: Data(legacyWithEmailJSON.utf8))
     #expect(legacyWithEmail.emailNotificationsEnabled == true)
     #expect(legacyWithEmail.notificationEmail == "legacy@example.com")
+    #expect(legacyWithEmail.shareSessionPerScript == true)
 
     #expect(AppSettings().emailNotificationsEnabled == false)
+    #expect(AppSettings().shareSessionPerScript == true)
 
     var custom = AppSettings(
         autoDebugEnabled: true,
@@ -77,6 +80,7 @@ import Testing
         autoStartDelaySeconds: 300,
         maxAutoDebugRounds: 3,
         allowUnsandboxedCodex: true,
+        shareSessionPerScript: false,
         emailNotificationsEnabled: false,
         notificationEmail: "user@example.com",
         smtpHost: "smtp.gmail.com",
@@ -87,6 +91,7 @@ import Testing
     )
     let roundTrip = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(custom))
     #expect(roundTrip == custom)
+    #expect(roundTrip.shareSessionPerScript == false)
     #expect(roundTrip.emailNotificationsEnabled == false)
     #expect(roundTrip.notificationEmail == "user@example.com")
     #expect(roundTrip.smtpHost == "smtp.gmail.com")
@@ -347,4 +352,41 @@ import Testing
     #expect(loaded.seenEndedJobIDs[clusterID]?.count == 1_200)
     #expect(loaded.seenEndedJobIDs[clusterID]?.first == "active-1")
     #expect(loaded.seenEndedJobIDs[clusterID]?.last == "active-1200")
+}
+
+@Test func persistedDebugStatePreservesScriptAgentSessionsAcrossPruning() throws {
+    let legacyJSON = #"{"seenEndedJobIDs":[],"sessions":[]}"#
+    let decodedLegacy = try JSONDecoder().decode(PersistedDebugState.self, from: Data(legacyJSON.utf8))
+    #expect(decodedLegacy.scriptAgentSessions.isEmpty)
+
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = DebugSessionStore(fileURL: dir.appendingPathComponent("debug-sessions.json"))
+
+    let clusterID = UUID()
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    let key = SessionKey(clusterID: clusterID, canonicalScriptPath: "/project/train.slurm")
+    let sharedMap: [String: [CodingAgentKind: String]] = [
+        key.persistenceKey: [.codex: "thread-shared", .grokBuild: "smon-shared"]
+    ]
+
+    let expiredSessions = (0..<35).map { idx in
+        DebugSession(
+            key: SessionKey(clusterID: clusterID, canonicalScriptPath: "/project/old_\(idx).sh"),
+            clusterName: "rorqual",
+            clusterUsername: "tester",
+            workDir: "/scratch",
+            editRoot: "/project",
+            phase: .completed,
+            updatedAt: now.addingTimeInterval(-20 * 86_400)
+        )
+    }
+
+    try store.save(
+        PersistedDebugState(sessions: expiredSessions, scriptAgentSessions: sharedMap),
+        now: now
+    )
+    let loaded = try store.load()
+    #expect(loaded.sessions.isEmpty)
+    #expect(loaded.scriptAgentSessions == sharedMap)
 }

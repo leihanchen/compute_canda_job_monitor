@@ -143,6 +143,16 @@ struct SettingsView: View {
             }
 
             VStack(alignment: .leading, spacing: 4) {
+                Toggle("Share agent session per job script", isOn: $env.settings.shareSessionPerScript)
+                Text(
+                    "On by default. Jobs with the same batch script reuse one persistent Codex or Grok Build session across runs, using the script's project/repo folder as primary context."
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
                 Toggle("Allow unsandboxed Codex on restricted clusters", isOn: $env.settings.allowUnsandboxedCodex)
                 Text(
                     "Off by default. Enable only if a cluster kernel blocks Codex's workspace-write sandbox."

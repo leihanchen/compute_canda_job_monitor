@@ -404,11 +404,12 @@ private struct AutoDebugOverviewBanner: View {
             Text("Coding agent unavailable on \(info.clusterName): \(info.reason)")
                 .font(.caption.weight(.medium))
                 .foregroundStyle(.red)
+                .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
             Text(info.remediation)
                 .font(.caption2)
                 .foregroundStyle(.secondary)
-                .lineLimit(3)
+                .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 6) {
                 Button("Switch to \(other.displayName)") {
@@ -417,6 +418,14 @@ private struct AutoDebugOverviewBanner: View {
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
                 .disabled(isBusy)
+
+                if info.isSandboxRestriction && !env.settings.allowUnsandboxedCodex {
+                    Button("Enable Unsandboxed") {
+                        env.enableUnsandboxedCodexAndRetry(session.id)
+                    }
+                    .controlSize(.small)
+                    .disabled(isBusy)
+                }
 
                 Button("Retry") {
                     env.chooseAutoDebugAgent(session.id, agent: info.agent)

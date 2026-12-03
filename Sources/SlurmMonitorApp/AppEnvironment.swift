@@ -477,6 +477,16 @@ final class AppEnvironment: ObservableObject {
         updateAutoDebugLoop()
     }
 
+    func dismissAgentUnavailableAlert() {
+        autoDebug.dismissAgentUnavailableAlert()
+    }
+
+    func enableUnsandboxedCodexAndRetry(_ sessionID: UUID) {
+        autoDebug.dismissAgentUnavailableAlert()
+        settings.allowUnsandboxedCodex = true
+        chooseAutoDebugAgent(sessionID, agent: .codex)
+    }
+
     func startManualAutoDebug(cluster: ClusterConfig, job: EndedJob) {
         let key = Self.manualJobKey(clusterID: cluster.id, jobID: job.id)
         guard job.isManualDebugEligible,

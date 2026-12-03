@@ -26,6 +26,11 @@ public struct SessionKey: Codable, Hashable, Sendable {
         let name = (canonicalScriptPath as NSString).lastPathComponent
         return name.isEmpty ? canonicalScriptPath : name
     }
+
+    /// Stable key (`"<clusterID>:<scriptHash>"`) used to persist shared agent session IDs per script.
+    public var persistenceKey: String {
+        "\(clusterID.uuidString.lowercased()):\(scriptHash)"
+    }
 }
 
 /// Inspected metadata and log tail for a single failed Slurm job or array task.
@@ -114,6 +119,26 @@ public struct AgentUnavailableInfo: Error, Codable, Hashable, Sendable {
         self.reason = reason
         self.remediation = remediation
         self.isSandboxRestriction = isSandboxRestriction
+    }
+}
+
+/// Transient in-app UI error prompt surfaced when a remote coding agent fails preflight or runtime availability checks.
+public struct AgentUnavailableAlert: Identifiable, Equatable, Sendable {
+    public var id: UUID
+    public var sessionID: UUID
+    public var scriptDisplayName: String
+    public var info: AgentUnavailableInfo
+
+    public init(
+        id: UUID = UUID(),
+        sessionID: UUID,
+        scriptDisplayName: String,
+        info: AgentUnavailableInfo
+    ) {
+        self.id = id
+        self.sessionID = sessionID
+        self.scriptDisplayName = scriptDisplayName
+        self.info = info
     }
 }
 
@@ -404,13 +429,29 @@ public struct DebugSession: Codable, Identifiable, Hashable, Sendable {
 public struct PersistedDebugState: Codable, Equatable, Sendable {
     public var seenEndedJobIDs: [UUID: [String]]
     public var sessions: [DebugSession]
+    public var scriptAgentSessions: [String: [CodingAgentKind: String]]
 
     public init(
         seenEndedJobIDs: [UUID: [String]] = [:],
-        sessions: [DebugSession] = []
+        sessions: [DebugSession] = [],
+        scriptAgentSessions: [String: [CodingAgentKind: String]] = [:]
     ) {
         self.seenEndedJobIDs = seenEndedJobIDs
         self.sessions = sessions
+        self.scriptAgentSessions = scriptAgentSessions
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case seenEndedJobIDs
+        case sessions
+        case scriptAgentSessions
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        seenEndedJobIDs = try c.decodeIfPresent([UUID: [String]].self, forKey: .seenEndedJobIDs) ?? [:]
+        sessions = try c.decodeIfPresent([DebugSession].self, forKey: .sessions) ?? []
+        scriptAgentSessions = try c.decodeIfPresent([String: [CodingAgentKind: String]].self, forKey: .scriptAgentSessions) ?? [:]
     }
 }
 
@@ -536,6 +577,10 @@ public final class DebugSessionStore: Sendable {
             keptUnprunableIDs.contains($0.id) || keptTerminalIDs.contains($0.id)
         }
 
-        return PersistedDebugState(seenEndedJobIDs: cappedSeen, sessions: keptSessions)
+        return PersistedDebugState(
+            seenEndedJobIDs: cappedSeen,
+            sessions: keptSessions,
+            scriptAgentSessions: state.scriptAgentSessions
+        )
     }
 }

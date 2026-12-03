@@ -654,8 +654,26 @@ private func makeCluster(name: String = "rorqual") -> ClusterConfig {
         Issue.record("Expected .agentUnavailable for codex, got \(coordinator.sessions[0].phase)")
     }
 
-    // Explicit switch to Grok Build succeeds and launches.
+    let firstAlert = coordinator.pendingAgentUnavailableAlert
+    #expect(firstAlert?.sessionID == sessionID)
+    #expect(firstAlert?.scriptDisplayName == coordinator.sessions[0].key.scriptDisplayName)
+    #expect(firstAlert?.info.agent == .codex)
+    #expect(firstAlert?.info.clusterName == "trillium")
+    #expect(firstAlert?.info.remediation.contains("codex") == true)
+
+    coordinator.dismissAgentUnavailableAlert()
+    #expect(coordinator.pendingAgentUnavailableAlert == nil)
+
+    // Retrying while still missing re-populates pendingAgentUnavailableAlert with a new alert ID.
+    await coordinator.chooseAgent(sessionID, agent: .codex, clusters: [ClusterView(config: cluster, status: .live, snapshot: snap)], settings: settings)
+    let retriedAlert = coordinator.pendingAgentUnavailableAlert
+    #expect(retriedAlert != nil)
+    #expect(retriedAlert?.id != firstAlert?.id)
+    #expect(retriedAlert?.sessionID == sessionID)
+
+    // Explicit switch to Grok Build clears pendingAgentUnavailableAlert and launches.
     await coordinator.chooseAgent(sessionID, agent: .grokBuild, clusters: [ClusterView(config: cluster, status: .live, snapshot: snap)], settings: settings)
+    #expect(coordinator.pendingAgentUnavailableAlert == nil)
     if case .debugging(let agent, let round, _, let pid, _) = coordinator.sessions[0].phase {
         #expect(agent == .grokBuild)
         #expect(round == 1)
@@ -734,10 +752,12 @@ private func makeCluster(name: String = "rorqual") -> ClusterConfig {
         return ""
     })
 
+    let notifications = NotificationRecorder()
     let coordinator = AutoDebugCoordinator(
         store: store,
         mailer: mailer,
         transports: { _ in [transport] },
+        notifier: { notifications.record($0) },
         now: { clock.now }
     )
     let settings = AppSettings(
@@ -758,13 +778,18 @@ private func makeCluster(name: String = "rorqual") -> ClusterConfig {
     #expect(mailer.sentCalls.count == 1)
     #expect(mailer.sentCalls[0].recipient == "researcher@example.com")
     #expect(mailer.sentCalls[0].body.contains("779"))
+    #expect(notifications.items.count == 1)
+    #expect(notifications.items[0].title == "Fixed & resubmitted on \(cluster.name)")
+    #expect(notifications.items[0].body.contains("train.slurm"))
+    #expect(notifications.items[0].body.contains("779"))
+    #expect(notifications.items[0].promptsToDebug == false)
     if case .sent(let sentDate) = coordinator.sessions[0].emailState {
         #expect(sentDate == clock.now)
     } else {
         Issue.record("Expected .sent emailState, got \(coordinator.sessions[0].emailState)")
     }
 
-    // Subsequent snapshot reporting "779" COMPLETED transitions session to .completed.
+    // Subsequent snapshot reporting "779" COMPLETED transitions session to .completed and emits one completion notification.
     clock.advance(by: 60)
     let completedSnap = ClusterSnapshot(
         clusterID: cluster.id,
@@ -774,7 +799,13 @@ private func makeCluster(name: String = "rorqual") -> ClusterConfig {
         ]
     )
     await coordinator.reconcile(clusters: [ClusterView(config: cluster, status: .live, snapshot: completedSnap)], settings: settings)
+    await coordinator.reconcile(clusters: [ClusterView(config: cluster, status: .live, snapshot: completedSnap)], settings: settings)
     #expect(coordinator.sessions[0].phase == .completed)
+    #expect(notifications.items.count == 2)
+    #expect(notifications.items[1].title == "Auto-debug completed on \(cluster.name)")
+    #expect(notifications.items[1].body.contains("train.slurm"))
+    #expect(notifications.items[1].body.contains("779"))
+    #expect(notifications.items[1].promptsToDebug == false)
 }
 
 @MainActor
@@ -1626,6 +1657,14 @@ private func inspectMatches(records: [String: MockJobInspectionRecord], script: 
     } else {
         Issue.record("Expected .agentUnavailable for sandbox error, got \(coordinator.sessions[0].phase)")
     }
+
+    #expect(coordinator.pendingAgentUnavailableAlert?.sessionID == sandboxSessionID)
+    #expect(coordinator.pendingAgentUnavailableAlert?.scriptDisplayName == "s1.slurm")
+    #expect(coordinator.pendingAgentUnavailableAlert?.info.agent == .codex)
+    #expect(coordinator.pendingAgentUnavailableAlert?.info.isSandboxRestriction == true)
+
+    coordinator.skip(sandboxSessionID)
+    #expect(coordinator.pendingAgentUnavailableAlert == nil)
 
     if case .needsHumanAttention(let reason) = coordinator.sessions[1].phase {
         #expect(reason == "Missing external checkpoint")
@@ -3597,4 +3636,196 @@ private final class GateTransport: ClusterTransport, @unchecked Sendable {
 
     #expect(coordinator.sessions[0].emailState == .skippedNoEmail)
     #expect(mailer.sentCalls.isEmpty)
+}
+
+@MainActor
+@Test func shareSessionPerScriptReusesAgentSessionAcrossSeparateRunsAndRespectsToggle() async throws {
+    let (dir, store) = makeTempStore()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let cluster = makeCluster(name: "nibi")
+    let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+    let clock = MutableClock(t0)
+    let mailer = FakeSummaryMailer()
+
+    let r1Record = MockJobInspectionRecord(
+        jobID: "100",
+        workDir: "/scratch/run1",
+        canonicalScriptPath: "/project/repo/train.slurm",
+        editRoot: "/project/repo",
+        submitTime: t0.addingTimeInterval(-10)
+    )
+    let r2Record = MockJobInspectionRecord(
+        jobID: "200",
+        workDir: "/scratch/run2",
+        canonicalScriptPath: "/project/repo/train.slurm",
+        editRoot: "/project/repo",
+        submitTime: t0.addingTimeInterval(200)
+    )
+    let r3Record = MockJobInspectionRecord(
+        jobID: "300",
+        workDir: "/scratch/run3",
+        canonicalScriptPath: "/project/repo/train.slurm",
+        editRoot: "/project/repo",
+        submitTime: t0.addingTimeInterval(400)
+    )
+    let recordsByID: [String: MockJobInspectionRecord] = [
+        "100": r1Record,
+        "200": r2Record,
+        "300": r3Record
+    ]
+
+    let pollResponse = LockedValue("")
+    let launchCounter = LockedValue(0)
+    let transport = FakeTransport(runHandler: { script, _ in
+        if script.contains("@@SCONTROL") {
+            let matched = recordsByID.compactMap { jobID, record in
+                script.contains("'\(jobID)'") ? record : nil
+            }
+            return buildMetadataResponse(for: matched)
+        }
+        if script.contains("_slurm_inspect_target") {
+            let matched = recordsByID.compactMap { jobID, record in
+                script.contains("'\(jobID)'") ? record : nil
+            }
+            return buildContextResponse(for: matched)
+        }
+        if script.contains("command -v codex") {
+            return "@@PREFLIGHT_OK codex\n"
+        }
+        if script.contains("nohup bash") {
+            launchCounter.value += 1
+            return "PID=\(9000 + launchCounter.value)\nDIR=/home/tester/.slurm-monitor-agent/sessions/hash/round-\(launchCounter.value)\n"
+        }
+        if script.contains("@@POLL_ITEM") {
+            return pollResponse.value
+        }
+        return ""
+    })
+
+    let coordinator = AutoDebugCoordinator(
+        store: store,
+        mailer: mailer,
+        transports: { _ in [transport] },
+        now: { clock.now }
+    )
+    let sharedSettings = AppSettings(autoDebugEnabled: true, defaultCodingAgent: .codex)
+
+    // Baseline seed.
+    await coordinator.reconcile(
+        clusters: [ClusterView(config: cluster, status: .live, snapshot: ClusterSnapshot(clusterID: cluster.id, fetchedAt: t0))],
+        settings: sharedSettings
+    )
+
+    // Run 1: job 100 in /scratch/run1 launches fresh in EDIT_ROOT=/project/repo and learns "thread-shared-1".
+    clock.advance(by: 10)
+    let snap1 = ClusterSnapshot(
+        clusterID: cluster.id,
+        fetchedAt: clock.now,
+        ended: [EndedJob(id: "100", name: "train", state: .failed, exitCode: "1:0", endTime: clock.now, rawState: "FAILED")]
+    )
+    await coordinator.reconcile(clusters: [ClusterView(config: cluster, status: .live, snapshot: snap1)], settings: sharedSettings)
+
+    let run1Launch = try #require(transport.scripts.last(where: { $0.contains("nohup bash") }))
+    #expect(run1Launch.contains("codex exec -C \"$EDIT_ROOT\" --add-dir \"$WORKDIR\""))
+    #expect(run1Launch.contains("EDIT_ROOT='/project/repo'"))
+    #expect(run1Launch.contains("WORKDIR='/scratch/run1'"))
+    #expect(coordinator.sessions.count == 1)
+    let run1ID = coordinator.sessions[0].id
+
+    pollResponse.value = try encodePollResponse([
+        (
+            sessionID: run1ID,
+            jsonPayload: [
+                "state": "fixed",
+                "round": 1,
+                "agent": "codex",
+                "verdict": "fixed",
+                "rootCause": "bug 1",
+                "summary": "fixed 1",
+                "filesModified": ["train.slurm"],
+                "verificationNotes": "ok",
+                "resubmittedJobIDs": ["101"],
+                "agentSessionID": "thread-shared-1"
+            ]
+        )
+    ])
+    clock.advance(by: 15)
+    await coordinator.pollActiveRuns(clusters: [ClusterView(config: cluster, status: .live, snapshot: snap1)], settings: sharedSettings)
+
+    clock.advance(by: 60)
+    let snap1Done = ClusterSnapshot(
+        clusterID: cluster.id,
+        fetchedAt: clock.now,
+        ended: snap1.ended + [EndedJob(id: "101", name: "train", state: .completed, exitCode: "0:0", endTime: clock.now, rawState: "COMPLETED")]
+    )
+    await coordinator.reconcile(clusters: [ClusterView(config: cluster, status: .live, snapshot: snap1Done)], settings: sharedSettings)
+    #expect(coordinator.sessions[0].phase == .completed)
+    #expect((try store.load()).scriptAgentSessions[coordinator.sessions[0].key.persistenceKey]?[.codex] == "thread-shared-1")
+
+    // Run 2: later failure job 200 in /scratch/run2 archives Run 1 and resumes "thread-shared-1" at Round 1.
+    clock.set(t0.addingTimeInterval(220))
+    let launchCountBeforeR2 = transport.scripts.count
+    let snap2 = ClusterSnapshot(
+        clusterID: cluster.id,
+        fetchedAt: clock.now,
+        ended: snap1Done.ended + [EndedJob(id: "200", name: "train", state: .failed, exitCode: "1:0", endTime: clock.now, rawState: "FAILED")]
+    )
+    await coordinator.reconcile(clusters: [ClusterView(config: cluster, status: .live, snapshot: snap2)], settings: sharedSettings)
+
+    let run2Session = try #require(coordinator.sessions.first(where: { !$0.isArchived && $0.id != run1ID }))
+    let run2Launch = try #require(
+        Array(transport.scripts.dropFirst(launchCountBeforeR2)).first(where: { $0.contains("nohup bash") })
+    )
+    #expect(run2Session.currentRound == 1)
+    #expect(run2Launch.contains("codex exec resume 'thread-shared-1'"))
+    #expect(run2Launch.contains("EDIT_ROOT='/project/repo'"))
+    #expect(run2Launch.contains("WORKDIR='/scratch/run2'"))
+
+    pollResponse.value = try encodePollResponse([
+        (
+            sessionID: run2Session.id,
+            jsonPayload: [
+                "state": "fixed",
+                "round": 1,
+                "agent": "codex",
+                "verdict": "fixed",
+                "rootCause": "bug 2",
+                "summary": "fixed 2",
+                "filesModified": ["train.slurm"],
+                "verificationNotes": "ok",
+                "resubmittedJobIDs": ["201"],
+                "agentSessionID": "thread-shared-1"
+            ]
+        )
+    ])
+    clock.advance(by: 15)
+    await coordinator.pollActiveRuns(clusters: [ClusterView(config: cluster, status: .live, snapshot: snap2)], settings: sharedSettings)
+
+    clock.advance(by: 60)
+    let snap2Done = ClusterSnapshot(
+        clusterID: cluster.id,
+        fetchedAt: clock.now,
+        ended: snap2.ended + [EndedJob(id: "201", name: "train", state: .completed, exitCode: "0:0", endTime: clock.now, rawState: "COMPLETED")]
+    )
+    await coordinator.reconcile(clusters: [ClusterView(config: cluster, status: .live, snapshot: snap2Done)], settings: sharedSettings)
+
+    // Run 3: disabling shareSessionPerScript starts Round 1 fresh without resuming thread-shared-1.
+    var unsharedSettings = sharedSettings
+    unsharedSettings.shareSessionPerScript = false
+    clock.set(t0.addingTimeInterval(420))
+    let launchCountBeforeR3 = transport.scripts.count
+    let snap3 = ClusterSnapshot(
+        clusterID: cluster.id,
+        fetchedAt: clock.now,
+        ended: snap2Done.ended + [EndedJob(id: "300", name: "train", state: .failed, exitCode: "1:0", endTime: clock.now, rawState: "FAILED")]
+    )
+    await coordinator.reconcile(clusters: [ClusterView(config: cluster, status: .live, snapshot: snap3)], settings: unsharedSettings)
+
+    let run3Launch = try #require(
+        Array(transport.scripts.dropFirst(launchCountBeforeR3)).first(where: { $0.contains("nohup bash") })
+    )
+    #expect(run3Launch.contains("codex exec -C \"$EDIT_ROOT\" --add-dir \"$WORKDIR\""))
+    #expect(!run3Launch.contains("codex exec resume"))
+    #expect(!run3Launch.contains("'thread-shared-1'"))
 }

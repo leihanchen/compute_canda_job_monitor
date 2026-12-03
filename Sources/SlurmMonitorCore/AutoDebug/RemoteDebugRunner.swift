@@ -152,8 +152,8 @@ public enum RemoteDebugRunner {
         You are debugging a failed Slurm batch job on cluster '\(session.clusterName)'.
         Round: \(round) of \(session.maxRounds)
         Canonical script path: \(session.key.canonicalScriptPath)
-        Working directory (WorkDir): \(session.workDir)
-        Editable codebase root (EDIT_ROOT): \(session.editRoot)
+        Primary project folder (cwd / EDIT_ROOT): \(session.editRoot)
+        Job execution directory (WorkDir): \(session.workDir)
         """)
 
         sections.append("""
@@ -161,7 +161,7 @@ public enum RemoteDebugRunner {
         1. NEVER run training, evaluation, or heavy CPU/GPU workloads on the login node (including `python train.py`, `torchrun`, `srun`, or long-running simulations).
         2. NEVER run `sbatch` or `scancel` directly — the runner handles Slurm resubmission automatically after your verdict.
         3. NEVER run `git reset --hard`, `git clean -fd`, or `git push`.
-        4. Keep all file edits inside WorkDir (`\(session.workDir)`) and/or EDIT_ROOT (`\(session.editRoot)`).
+        4. Keep all file edits inside EDIT_ROOT (`\(session.editRoot)`) and/or WorkDir (`\(session.workDir)`).
         5. Restrict local verification to inspecting files and lightweight syntax/compile or <10s unit checks (e.g., `bash -n`, `python3 -m py_compile`).
         6. Inspect `\(session.key.canonicalScriptPath)` and the referenced source files, diagnose the root cause, fix the bug if safely fixable in code/script, and output ONLY JSON matching the required schema. If the failure is due to missing external data/credentials, hardware problems, or cannot be fixed safely without user intervention, set `"verdict": "unfixable"` and explain why.
         """)
@@ -190,7 +190,7 @@ public enum RemoteDebugRunner {
                 let argsDesc = task.scriptArgs.isEmpty ? "(none)" : task.scriptArgs.joined(separator: " ")
                 let logsDesc = task.logPaths.isEmpty ? "(none)" : task.logPaths.joined(separator: ", ")
                 let submitDesc = task.submitLine ?? "(unknown)"
-                taskLines.append("- Job \(task.jobID) (\(task.jobName)) state=\(task.rawState) exitCode=\(task.exitCode) submitLine=`\(submitDesc)` args=[\(argsDesc)] logs=[\(logsDesc)]")
+                taskLines.append("- Job \(task.jobID) (\(task.jobName)) state=\(task.rawState) exitCode=\(task.exitCode) workDir=`\(task.workDir)` submitLine=`\(submitDesc)` args=[\(argsDesc)] logs=[\(logsDesc)]")
                 let trimmedTail = task.logTail.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmedTail.isEmpty {
                     if seenTails[trimmedTail] == nil {
@@ -231,6 +231,7 @@ public enum RemoteDebugRunner {
         plan: ResubmitPlan,
         allowUnsandboxedCodex: Bool,
         previousSummary: DebugRoundSummary?,
+        shareSessionPerScript: Bool = false,
         mailConfig: RemoteSMTPDeliveryConfig? = nil
     ) -> String {
         let effectiveWorkDir = session.workDir.isEmpty ? (session.editRoot.isEmpty ? "." : session.editRoot) : session.workDir
@@ -239,10 +240,32 @@ public enum RemoteDebugRunner {
         let scriptHash = session.key.scriptHash
         let prompt = buildPrompt(session: session, round: round, previousSummary: previousSummary)
         let lockNames = lockFileNames(editRoot: effectiveEditRoot, workDir: effectiveWorkDir, fallbackHash: scriptHash)
+        let normalizedEditRoot = normalizeDirectoryString(effectiveEditRoot)
+        let normalizedWorkDir = normalizeDirectoryString(effectiveWorkDir)
+        var seenTaskDirs: Set<String> = []
+        var additionalTaskWorkDirs: [String] = []
+        for task in session.attachedTasks {
+            let dir = normalizeDirectoryString(task.workDir)
+            guard !dir.isEmpty,
+                  dir != normalizedEditRoot,
+                  dir != normalizedWorkDir,
+                  !seenTaskDirs.contains(dir)
+            else {
+                continue
+            }
+            seenTaskDirs.insert(dir)
+            additionalTaskWorkDirs.append(dir)
+            if additionalTaskWorkDirs.count >= 10 {
+                break
+            }
+        }
+        additionalTaskWorkDirs.sort()
         let autoResubmitFlag = plan.requiresManualApproval ? "0" : "1"
         let explicitAgentSessionID = session.agentSessionID(for: agent)
-        let grokSessionID = (agent == .grokBuild ? explicitAgentSessionID : nil)
-            ?? "smon-\(scriptHash)-\(session.id.uuidString.prefix(8).lowercased())"
+        let fallbackGrokID = shareSessionPerScript
+            ? "smon-\(scriptHash)"
+            : "smon-\(scriptHash)-\(session.id.uuidString.prefix(8).lowercased())"
+        let grokSessionID = (agent == .grokBuild ? explicitAgentSessionID : nil) ?? fallbackGrokID
 
         let sessionRel = "\(stateRootRelative)/sessions/\(scriptHash)"
         let roundRel = "\(sessionRel)/round-\(round)"
@@ -278,6 +301,8 @@ public enum RemoteDebugRunner {
             allowUnsandboxedCodex: allowUnsandboxedCodex,
             explicitThreadID: explicitAgentSessionID,
             allowServerSessionFallback: allowServerSessionFallback,
+            shareSessionPerScript: shareSessionPerScript,
+            additionalTaskWorkDirs: additionalTaskWorkDirs,
             grokSessionID: grokSessionID
         )
 
@@ -303,10 +328,14 @@ public enum RemoteDebugRunner {
             lines.append("chmod 600 \"$ROUND_DIR/mail.json\"")
         }
 
-        // Preserve any prior per-agent session IDs in session.json if Swift didn't carry one.
         lines.append(heredocWrite(content: sessionJSON, target: "\"$SESSION_DIR/session.json.new\"", label: "SESSION"))
-        lines.append("python3 \"$ROUND_DIR/helper.py\" merge_session \"$SESSION_DIR/session.json\" \"$SESSION_DIR/session.json.new\"")
-        lines.append("rm -f \"$SESSION_DIR/session.json.new\"")
+        if round > 1 || shareSessionPerScript {
+            // Preserve prior per-agent session IDs in session.json across rounds or shared script runs.
+            lines.append("python3 \"$ROUND_DIR/helper.py\" merge_session \"$SESSION_DIR/session.json\" \"$SESSION_DIR/session.json.new\"")
+            lines.append("rm -f \"$SESSION_DIR/session.json.new\"")
+        } else {
+            lines.append("mv -f \"$SESSION_DIR/session.json.new\" \"$SESSION_DIR/session.json\"")
+        }
 
         // Write initial running status.json synchronously so immediate polls never observe `.missing`.
         lines.append(heredocWrite(content: initialStatusJSON, target: "\"$ROUND_DIR/status.json.init\"", label: "STATUS_INIT"))
@@ -1063,6 +1092,8 @@ public enum RemoteDebugRunner {
         allowUnsandboxedCodex: Bool,
         explicitThreadID: String?,
         allowServerSessionFallback: Bool,
+        shareSessionPerScript: Bool,
+        additionalTaskWorkDirs: [String],
         grokSessionID: String
     ) -> String {
         let lockArrayLiteral = lockNames.map(ShellQuoting.singleQuote).joined(separator: " ")
@@ -1074,6 +1105,8 @@ public enum RemoteDebugRunner {
             allowUnsandboxedCodex: allowUnsandboxedCodex,
             explicitThreadID: explicitThreadID,
             allowServerSessionFallback: allowServerSessionFallback,
+            shareSessionPerScript: shareSessionPerScript,
+            additionalTaskWorkDirs: additionalTaskWorkDirs,
             grokSessionID: grokSessionID
         )
 
@@ -1419,65 +1452,137 @@ public enum RemoteDebugRunner {
         allowUnsandboxedCodex: Bool,
         explicitThreadID: String?,
         allowServerSessionFallback: Bool,
+        shareSessionPerScript: Bool,
+        additionalTaskWorkDirs: [String],
         grokSessionID: String
     ) -> String {
+        let addDirArgs = (["\"$WORKDIR\""] + additionalTaskWorkDirs.map(ShellQuoting.singleQuote))
+            .map { "--add-dir \($0)" }
+            .joined(separator: " ")
+
         switch agent {
         case .codex:
             let sandboxName = allowUnsandboxedCodex ? "danger-full-access" : "workspace-write"
-            let writableList = Array(Set([workDir, editRoot].filter { !$0.isEmpty })).sorted()
+            let writableList = Array(Set(([editRoot, workDir] + additionalTaskWorkDirs).filter { !$0.isEmpty })).sorted()
             let tomlRoots = writableList.map(tomlQuotedString).joined(separator: ",")
             let sandboxModeArg = ShellQuoting.singleQuote("sandbox_mode=\"\(sandboxName)\"")
             let writableRootsArg = ShellQuoting.singleQuote("writable_roots=[\(tomlRoots)]")
             let approvalArg = ShellQuoting.singleQuote("approval_policy=\"never\"")
-
-            let trimmedExplicit = explicitThreadID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if round > 1 && !trimmedExplicit.isEmpty {
-                let quotedThread = ShellQuoting.singleQuote(trimmedExplicit)
-                return """
-                cd "$WORKDIR" || true
-                run_agent_with_timeout codex exec resume \(quotedThread) --skip-git-repo-check -c \(sandboxModeArg) -c \(writableRootsArg) -c \(approvalArg) --json --output-schema "$SCHEMA_FILE" -o "$RESULT_FILE" - < "$PROMPT_FILE" > "$EVENTS_FILE" 2> "$STDERR_FILE" &
-                AGENT_CHILD_PID=$!
-                wait "$AGENT_CHILD_PID"
-                AGENT_RC=$?
-                AGENT_CHILD_PID=""
-                """
-            }
-
-            if round > 1 && allowServerSessionFallback {
-                return """
-                THREAD_ID="$(python3 "$ROUND_DIR/helper.py" read_session_id "$SESSION_DIR/session.json" "codex" 2>/dev/null || true)"
-                if [ -n "$THREAD_ID" ]; then
-                  cd "$WORKDIR" || true
-                  run_agent_with_timeout codex exec resume "$THREAD_ID" --skip-git-repo-check -c \(sandboxModeArg) -c \(writableRootsArg) -c \(approvalArg) --json --output-schema "$SCHEMA_FILE" -o "$RESULT_FILE" - < "$PROMPT_FILE" > "$EVENTS_FILE" 2> "$STDERR_FILE" &
-                else
-                  run_agent_with_timeout codex exec -C "$WORKDIR" --add-dir "$EDIT_ROOT" --skip-git-repo-check -s \(sandboxName) -c \(approvalArg) --json --output-schema "$SCHEMA_FILE" -o "$RESULT_FILE" - < "$PROMPT_FILE" > "$EVENTS_FILE" 2> "$STDERR_FILE" &
-                fi
-                AGENT_CHILD_PID=$!
-                wait "$AGENT_CHILD_PID"
-                AGENT_RC=$?
-                AGENT_CHILD_PID=""
-                """
-            }
-
-            return """
-            run_agent_with_timeout codex exec -C "$WORKDIR" --add-dir "$EDIT_ROOT" --skip-git-repo-check -s \(sandboxName) -c \(approvalArg) --json --output-schema "$SCHEMA_FILE" -o "$RESULT_FILE" - < "$PROMPT_FILE" > "$EVENTS_FILE" 2> "$STDERR_FILE" &
+            let freshExecBlock = """
+            run_agent_with_timeout codex exec -C "$EDIT_ROOT" \(addDirArgs) --skip-git-repo-check -s \(sandboxName) -c \(approvalArg) --json --output-schema "$SCHEMA_FILE" -o "$RESULT_FILE" - < "$PROMPT_FILE" > "$EVENTS_FILE" 2> "$STDERR_FILE" &
             AGENT_CHILD_PID=$!
             wait "$AGENT_CHILD_PID"
             AGENT_RC=$?
             AGENT_CHILD_PID=""
             """
 
+            let trimmedExplicit = explicitThreadID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if round > 1 && !trimmedExplicit.isEmpty {
+                return codexResumeInvocationBlock(
+                    threadRef: ShellQuoting.singleQuote(trimmedExplicit),
+                    sandboxModeArg: sandboxModeArg,
+                    writableRootsArg: writableRootsArg,
+                    approvalArg: approvalArg,
+                    fallbackBlock: nil
+                )
+            }
+
+            if round > 1 && allowServerSessionFallback {
+                let resumeBlock = codexResumeInvocationBlock(
+                    threadRef: "\"$THREAD_ID\"",
+                    sandboxModeArg: sandboxModeArg,
+                    writableRootsArg: writableRootsArg,
+                    approvalArg: approvalArg,
+                    fallbackBlock: nil
+                )
+                return """
+                THREAD_ID="$(python3 "$ROUND_DIR/helper.py" read_session_id "$SESSION_DIR/session.json" "codex" 2>/dev/null || true)"
+                if [ -n "$THREAD_ID" ]; then
+                \(indentedLines(resumeBlock, by: 2))
+                else
+                \(indentedLines(freshExecBlock, by: 2))
+                fi
+                """
+            }
+
+            if round == 1 && shareSessionPerScript {
+                if !trimmedExplicit.isEmpty {
+                    return codexResumeInvocationBlock(
+                        threadRef: ShellQuoting.singleQuote(trimmedExplicit),
+                        sandboxModeArg: sandboxModeArg,
+                        writableRootsArg: writableRootsArg,
+                        approvalArg: approvalArg,
+                        fallbackBlock: freshExecBlock
+                    )
+                }
+                if allowServerSessionFallback {
+                    let resumeBlock = codexResumeInvocationBlock(
+                        threadRef: "\"$THREAD_ID\"",
+                        sandboxModeArg: sandboxModeArg,
+                        writableRootsArg: writableRootsArg,
+                        approvalArg: approvalArg,
+                        fallbackBlock: freshExecBlock
+                    )
+                    return """
+                    THREAD_ID="$(python3 "$ROUND_DIR/helper.py" read_session_id "$SESSION_DIR/session.json" "codex" 2>/dev/null || true)"
+                    if [ -n "$THREAD_ID" ]; then
+                    \(indentedLines(resumeBlock, by: 2))
+                    else
+                    \(indentedLines(freshExecBlock, by: 2))
+                    fi
+                    """
+                }
+            }
+
+            return freshExecBlock
+
         case .grokBuild:
             let quotedSession = ShellQuoting.singleQuote(grokSessionID)
             let quotedSchema = ShellQuoting.singleQuote(verdictJSONSchema)
             return """
-            run_agent_with_timeout grok -p --cwd "$WORKDIR" --add-dir "$EDIT_ROOT" -s \(quotedSession) --permission-mode acceptEdits --always-approve --no-plan --output-format json --json-schema \(quotedSchema) --prompt-file "$PROMPT_FILE" > "$RAW_FILE" 2> "$STDERR_FILE" &
+            run_agent_with_timeout grok -p --cwd "$EDIT_ROOT" \(addDirArgs) -s \(quotedSession) --permission-mode acceptEdits --always-approve --no-plan --output-format json --json-schema \(quotedSchema) --prompt-file "$PROMPT_FILE" > "$RAW_FILE" 2> "$STDERR_FILE" &
             AGENT_CHILD_PID=$!
             wait "$AGENT_CHILD_PID"
             AGENT_RC=$?
             AGENT_CHILD_PID=""
             """
         }
+    }
+
+    private static func codexResumeInvocationBlock(
+        threadRef: String,
+        sandboxModeArg: String,
+        writableRootsArg: String,
+        approvalArg: String,
+        fallbackBlock: String?
+    ) -> String {
+        var lines: [String] = [
+            "cd \"$EDIT_ROOT\" || true",
+            "run_agent_with_timeout codex exec resume \(threadRef) --skip-git-repo-check -c \(sandboxModeArg) -c \(writableRootsArg) -c \(approvalArg) --json --output-schema \"$SCHEMA_FILE\" -o \"$RESULT_FILE\" - < \"$PROMPT_FILE\" > \"$EVENTS_FILE\" 2> \"$STDERR_FILE\" &",
+            "AGENT_CHILD_PID=$!",
+            "wait \"$AGENT_CHILD_PID\"",
+            "AGENT_RC=$?",
+            "AGENT_CHILD_PID=\"\""
+        ]
+        if let fallbackBlock {
+            lines.append("""
+            if [ "$AGENT_RC" -ne 0 ] && [ "$AGENT_RC" -ne 124 ] && [ "$AGENT_RC" -ne 137 ] && [ "$AGENT_RC" -ne 143 ] && [ "$AGENT_RC" -ne 130 ] && [ ! -s "$RESULT_FILE" ] && [ ! -f "$ROUND_DIR/cancel.requested" ]; then
+              if [ "$ALLOW_UNSANDBOXED" -ne 0 ] || ! python3 "$ROUND_DIR/helper.py" has_sandbox_error "$STDERR_FILE" "$EVENTS_FILE"; then
+                rm -f "$RESULT_FILE" "$EVENTS_FILE" "$STDERR_FILE"
+            \(indentedLines(fallbackBlock, by: 4))
+              fi
+            fi
+            """)
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private static func indentedLines(_ block: String, by spaces: Int) -> String {
+        let prefix = String(repeating: " ", count: spaces)
+        return block
+            .split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+            .map { prefix + $0 }
+            .joined(separator: "\n")
     }
 
     private static let base64EncodeHelper = """

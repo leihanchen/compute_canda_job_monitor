@@ -14,6 +14,7 @@ private enum PanelTab: String, CaseIterable, Identifiable {
 private enum PanelSheet: Identifiable {
     case addCluster
     case login
+    case agentUnavailable(AgentUnavailableAlert)
 
     var id: String {
         switch self {
@@ -21,6 +22,8 @@ private enum PanelSheet: Identifiable {
             return "addCluster"
         case .login:
             return "login"
+        case .agentUnavailable(let alert):
+            return "agentUnavailable-\(alert.id.uuidString)"
         }
     }
 }
@@ -199,6 +202,9 @@ struct PanelView: View {
                 if env.activeLoginState != nil {
                     return .login
                 }
+                if let alert = env.autoDebug.pendingAgentUnavailableAlert {
+                    return .agentUnavailable(alert)
+                }
                 return nil
             },
             set: { newValue in
@@ -207,6 +213,8 @@ struct PanelView: View {
                         env.isAddingCluster = false
                     } else if env.activeLoginState != nil {
                         env.cancelLogin()
+                    } else {
+                        env.dismissAgentUnavailableAlert()
                     }
                 }
             }
@@ -225,6 +233,9 @@ struct PanelView: View {
             } else {
                 EmptyView()
             }
+
+        case .agentUnavailable(let alert):
+            AgentUnavailableSheet(alert: alert)
         }
     }
 
@@ -243,5 +254,107 @@ struct PanelView: View {
             return "Updated —"
         }
         return "Updated \(Dashboard.ageText(now.timeIntervalSince(latest)))"
+    }
+}
+
+private struct AgentUnavailableSheet: View {
+    @EnvironmentObject private var env: AppEnvironment
+
+    let alert: AgentUnavailableAlert
+
+    @State private var copiedInstructions = false
+
+    var body: some View {
+        let otherAgent: CodingAgentKind = (alert.info.agent == .codex) ? .grokBuild : .codex
+
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.title3)
+                    .foregroundStyle(.red)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(alert.info.agent.displayName) Unavailable on \(alert.info.clusterName)")
+                        .font(.headline)
+                    Text("Script: \(alert.scriptDisplayName)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+
+            Text(alert.info.reason)
+                .font(.caption)
+                .foregroundStyle(.red)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Card("How to fix on \(alert.info.clusterName)") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(alert.info.remediation)
+                        .font(.system(.caption2, design: .monospaced))
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    HStack {
+                        Button {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(alert.info.remediation, forType: .string)
+                            copiedInstructions = true
+                        } label: {
+                            Label(
+                                copiedInstructions ? "Copied" : "Copy Instructions",
+                                systemImage: copiedInstructions ? "checkmark" : "doc.on.doc"
+                            )
+                        }
+                        .controlSize(.small)
+                        Spacer()
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Button("Switch to \(otherAgent.displayName)") {
+                        env.dismissAgentUnavailableAlert()
+                        env.chooseAutoDebugAgent(alert.sessionID, agent: otherAgent)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+
+                    if alert.info.isSandboxRestriction && !env.settings.allowUnsandboxedCodex {
+                        Button("Enable Unsandboxed & Retry") {
+                            env.enableUnsandboxedCodexAndRetry(alert.sessionID)
+                        }
+                        .controlSize(.small)
+                    }
+
+                    Spacer(minLength: 0)
+                }
+
+                HStack(spacing: 6) {
+                    Button("Retry") {
+                        env.dismissAgentUnavailableAlert()
+                        env.chooseAutoDebugAgent(alert.sessionID, agent: alert.info.agent)
+                    }
+                    .controlSize(.small)
+
+                    Button("Skip") {
+                        env.skipAutoDebug(alert.sessionID)
+                    }
+                    .controlSize(.small)
+
+                    Spacer()
+
+                    Button("Dismiss", role: .cancel) {
+                        env.dismissAgentUnavailableAlert()
+                    }
+                    .controlSize(.small)
+                    .keyboardShortcut(.cancelAction)
+                }
+            }
+        }
+        .padding(16)
+        .frame(width: 360)
     }
 }

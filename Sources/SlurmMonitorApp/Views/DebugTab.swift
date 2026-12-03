@@ -703,6 +703,14 @@ private struct DebugSessionCard: View {
                 .controlSize(.small)
                 .disabled(isBusy)
 
+                if info.isSandboxRestriction && !env.settings.allowUnsandboxedCodex {
+                    Button("Enable Unsandboxed") {
+                        env.enableUnsandboxedCodexAndRetry(session.id)
+                    }
+                    .controlSize(.small)
+                    .disabled(isBusy)
+                }
+
                 Button("Retry") {
                     env.chooseAutoDebugAgent(session.id, agent: info.agent)
                 }
@@ -787,11 +795,11 @@ private struct DebugSessionCard: View {
     private var expandedDetails: some View {
         VStack(alignment: .leading, spacing: 6) {
             detailField("Script", session.key.canonicalScriptPath, monospaced: true)
-            if !session.workDir.isEmpty {
-                detailField("Work dir", session.workDir, monospaced: true)
+            if !session.editRoot.isEmpty {
+                detailField("Project folder", session.editRoot, monospaced: true)
             }
-            if !session.editRoot.isEmpty, session.editRoot != session.workDir {
-                detailField("Edit root", session.editRoot, monospaced: true)
+            if !session.workDir.isEmpty, session.workDir != session.editRoot {
+                detailField("Job work dir", session.workDir, monospaced: true)
             }
             if !session.resubmittedJobIDs.isEmpty {
                 detailField("Resubmitted", session.resubmittedJobIDs.joined(separator: ", "), monospaced: true)

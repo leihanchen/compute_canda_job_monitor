@@ -109,8 +109,7 @@ import Testing
     #expect(prompt.contains("git push"))
 
     let codexRound1 = RemoteDebugRunner.launchRoundScript(session: session, agent: .codex, round: 1, plan: plan, allowUnsandboxedCodex: false, previousSummary: nil)
-    #expect(codexRound1.contains("codex exec "))
-    #expect(codexRound1.contains("--add-dir"))
+    #expect(codexRound1.contains("codex exec -C \"$EDIT_ROOT\" --add-dir \"$WORKDIR\""))
     #expect(codexRound1.contains("-s workspace-write"))
     #expect(codexRound1.contains("timeout -k 10 900"))
     #expect(codexRound1.contains("workdir-locks/"))
@@ -119,14 +118,23 @@ import Testing
     #expect(codexRound1Unsandboxed.contains("-s danger-full-access"))
 
     let codexResume = RemoteDebugRunner.launchRoundScript(session: session, agent: .codex, round: 2, plan: plan, allowUnsandboxedCodex: false, previousSummary: prevSummary)
+    #expect(codexResume.contains("cd \"$EDIT_ROOT\""))
     #expect(codexResume.contains("codex exec resume"))
     #expect(codexResume.contains("writable_roots"))
     #expect(codexResume.contains("approval_policy=\"never\""))
 
-    let grokScript = RemoteDebugRunner.launchRoundScript(session: session, agent: .grokBuild, round: 1, plan: plan, allowUnsandboxedCodex: false, previousSummary: nil)
+    var grokFreshSession = session
+    grokFreshSession.agentSessionID = nil
+    grokFreshSession.agentSessionIDsByAgent = [:]
+
+    let grokScript = RemoteDebugRunner.launchRoundScript(session: grokFreshSession, agent: .grokBuild, round: 1, plan: plan, allowUnsandboxedCodex: false, previousSummary: nil)
+    #expect(grokScript.contains("grok -p --cwd \"$EDIT_ROOT\" --add-dir \"$WORKDIR\""))
     #expect(grokScript.contains("--output-format json"))
     #expect(grokScript.contains("--json-schema"))
-    #expect(grokScript.contains("grok -p"))
+    #expect(grokScript.contains("smon-\(grokFreshSession.key.scriptHash)-\(grokFreshSession.id.uuidString.prefix(8).lowercased())"))
+
+    let grokShared = RemoteDebugRunner.launchRoundScript(session: grokFreshSession, agent: .grokBuild, round: 1, plan: plan, allowUnsandboxedCodex: false, previousSummary: nil, shareSessionPerScript: true)
+    #expect(grokShared.contains("-s 'smon-\(grokFreshSession.key.scriptHash)'"))
 }
 
 @Test func localBashRunnerRollsBackEditsAndDeletesStrayFilesOnUnfixable() async throws {
@@ -1374,4 +1382,183 @@ import Testing
     #expect(!FileManager.default.fileExists(atPath: "\(r3Dir)/mail.json"))
     let emlAfterCancel = try FileManager.default.contentsOfDirectory(atPath: receivedDir.path).sorted()
     #expect(emlAfterCancel.count == 3)
+}
+
+@Test func localBashRunnerSharesAgentSessionAcrossRunsUsesEditRootCwdAndRecoversExpiredThread() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).resolvingSymlinksInPath()
+    let home = root.appendingPathComponent("home")
+    let bin = root.appendingPathComponent("bin")
+    let repo = root.appendingPathComponent("project-repo")
+    let work1 = root.appendingPathComponent("scratch-work-1")
+    let work2 = root.appendingPathComponent("scratch-work-2")
+    let work3 = root.appendingPathComponent("scratch-work-3")
+    for dir in [home, bin, repo, work1, work2, work3] {
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    }
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let scriptFile = repo.appendingPathComponent("train.slurm")
+    try "#!/bin/bash\necho ok\n".write(to: scriptFile, atomically: true, encoding: .utf8)
+
+    let argsLog = root.appendingPathComponent("codex-calls.log")
+    let mockCodex = bin.appendingPathComponent("codex")
+    let codexBody = """
+    #!/bin/bash
+    printf 'cwd=%s args=%s\\n' "$(pwd)" "$*" >> "\(argsLog.path)"
+    if printf '%s' "$*" | grep -q 'resume thread-expired'; then
+      echo "session not found" >&2
+      exit 1
+    fi
+    OUT=""
+    ARGS="$*"
+    while [ $# -gt 0 ]; do
+      if [ "$1" = "-o" ]; then OUT="$2"; shift 2; else shift; fi
+    done
+    if printf '%s' "$ARGS" | grep -q 'resume'; then
+      echo '{"type":"thread.started","thread_id":"thread-shared-1"}'
+    elif [ "${MOCK_FRESH_ID:-}" != "" ]; then
+      echo "{\\"type\\":\\"thread.started\\",\\"thread_id\\":\\"$MOCK_FRESH_ID\\"}"
+    else
+      echo '{"type":"thread.started","thread_id":"thread-shared-1"}'
+    fi
+    cat > "$OUT" <<'JSON'
+    {"verdict":"fixed","rootCause":"bug","summary":"fixed","filesModified":["train.slurm"],"verificationNotes":"ok"}
+    JSON
+    """
+    try codexBody.write(to: mockCodex, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockCodex.path)
+
+    let mockSbatch = bin.appendingPathComponent("sbatch")
+    try "#!/bin/bash\necho '801'\n".write(to: mockSbatch, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockSbatch.path)
+
+    let clusterID = UUID()
+    let key = SessionKey(clusterID: clusterID, canonicalScriptPath: scriptFile.path)
+    let envPrefix = "export HOME=\(ShellQuoting.singleQuote(home.path)); export PATH=\(ShellQuoting.singleQuote(bin.path)):\"$PATH\";\n"
+
+    func runAndAwaitFixed(session: DebugSession, extraEnv: String = "") async throws -> (roundDir: String, agentSessionID: String?) {
+        let plan = ResubmitPlan(
+            commands: [ResubmitCommand(workDir: session.workDir, command: "sbatch --parsable \(ShellQuoting.singleQuote(scriptFile.path))", sourceJobIDs: ["1"], taskCount: 1)],
+            totalTaskCount: 1,
+            requiresManualApproval: false
+        )
+        let launch = RemoteDebugRunner.launchRoundScript(
+            session: session,
+            agent: .codex,
+            round: 1,
+            plan: plan,
+            allowUnsandboxedCodex: false,
+            previousSummary: nil,
+            shareSessionPerScript: true
+        )
+        let res = await ProcessCommandRunner().run("/bin/bash", ["-c", envPrefix + extraEnv + launch], stdin: nil, timeout: 10)
+        #expect(res.exitCode == 0)
+        let (_, roundDir) = try RemoteDebugRunner.parseLaunchOutput(res.stdout)
+        for _ in 0..<50 {
+            let pollOut = await ProcessCommandRunner().run(
+                "/bin/bash",
+                ["-c", RemoteDebugRunner.pollScript(roundDirsBySessionID: [session.id: roundDir])],
+                stdin: nil,
+                timeout: 5
+            )
+            if let status = RemoteDebugRunner.parsePollOutput(pollOut.stdout)[session.id], case .fixed = status {
+                let statusData = try Data(contentsOf: URL(fileURLWithPath: "\(roundDir)/status.json"))
+                let statusJSON = try JSONSerialization.jsonObject(with: statusData) as? [String: Any]
+                return (roundDir, statusJSON?["agentSessionID"] as? String)
+            }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        Issue.record("Timed out waiting for fixed poll status")
+        return (roundDir, nil)
+    }
+
+    // Run 1: starts fresh in repo dir with work1 in --add-dir and records thread-shared-1.
+    let s1 = DebugSession(
+        key: key,
+        clusterName: "rorqual",
+        clusterUsername: "tester",
+        workDir: work1.path,
+        editRoot: repo.path,
+        phase: .preflightChecking(agent: .codex)
+    )
+    let (_, r1ID) = try await runAndAwaitFixed(session: s1)
+    #expect(r1ID == "thread-shared-1")
+
+    // Run 2: brand new DebugSession (different UUID, same script) discovers thread-shared-1 from session.json and resumes in repo dir with work2 in writable_roots.
+    let s2 = DebugSession(
+        key: key,
+        clusterName: "rorqual",
+        clusterUsername: "tester",
+        workDir: work2.path,
+        editRoot: repo.path,
+        phase: .preflightChecking(agent: .codex)
+    )
+    let (_, r2ID) = try await runAndAwaitFixed(session: s2)
+    #expect(r2ID == "thread-shared-1")
+
+    // Run 3: explicit expired thread fails resume cleanly and falls back to fresh codex exec in repo dir.
+    let s3 = DebugSession(
+        key: key,
+        clusterName: "rorqual",
+        clusterUsername: "tester",
+        workDir: work3.path,
+        editRoot: repo.path,
+        phase: .preflightChecking(agent: .codex),
+        agentSessionIDsByAgent: [.codex: "thread-expired"]
+    )
+    let (_, r3ID) = try await runAndAwaitFixed(session: s3, extraEnv: "export MOCK_FRESH_ID=thread-recovered-2;\n")
+    #expect(r3ID == "thread-recovered-2")
+
+    // Run 4: shareSessionPerScript == false ignores saved session IDs and starts fresh.
+    let s4 = DebugSession(
+        key: key,
+        clusterName: "rorqual",
+        clusterUsername: "tester",
+        workDir: work3.path,
+        editRoot: repo.path,
+        phase: .preflightChecking(agent: .codex)
+    )
+    let s4Launch = RemoteDebugRunner.launchRoundScript(
+        session: s4,
+        agent: .codex,
+        round: 1,
+        plan: ResubmitPlan(commands: [], totalTaskCount: 1, requiresManualApproval: true),
+        allowUnsandboxedCodex: false,
+        previousSummary: nil,
+        shareSessionPerScript: false
+    )
+    let s4Res = await ProcessCommandRunner().run(
+        "/bin/bash",
+        ["-c", envPrefix + "export MOCK_FRESH_ID=thread-fresh-4;\n" + s4Launch],
+        stdin: nil,
+        timeout: 10
+    )
+    #expect(s4Res.exitCode == 0)
+    let (_, s4Dir) = try RemoteDebugRunner.parseLaunchOutput(s4Res.stdout)
+    for _ in 0..<50 {
+        let p = await ProcessCommandRunner().run(
+            "/bin/bash",
+            ["-c", RemoteDebugRunner.pollScript(roundDirsBySessionID: [s4.id: s4Dir])],
+            stdin: nil,
+            timeout: 5
+        )
+        if let status = RemoteDebugRunner.parsePollOutput(p.stdout)[s4.id], case .awaitingBatchApproval = status {
+            let statusData = try Data(contentsOf: URL(fileURLWithPath: "\(s4Dir)/status.json"))
+            let statusJSON = try JSONSerialization.jsonObject(with: statusData) as? [String: Any]
+            #expect(statusJSON?["agentSessionID"] as? String == "thread-fresh-4")
+            break
+        }
+        try await Task.sleep(for: .milliseconds(100))
+    }
+
+    let calls = try String(contentsOf: argsLog, encoding: .utf8)
+        .split(whereSeparator: \.isNewline)
+        .map(String.init)
+    #expect(calls.count == 5)
+    #expect(calls[0].contains("-C \(repo.path) ") && calls[0].contains("--add-dir \(work1.path)"))
+    #expect(!calls[0].contains("resume"))
+    #expect(calls[1].contains("cwd=\(repo.path) ") && calls[1].contains("exec resume thread-shared-1") && calls[1].contains(work2.path))
+    #expect(calls[2].contains("exec resume thread-expired"))
+    #expect(calls[3].contains("-C \(repo.path) ") && calls[3].contains("--add-dir \(work3.path)") && !calls[3].contains("resume"))
+    #expect(calls[4].contains("-C \(repo.path) ") && calls[4].contains("--add-dir \(work3.path)") && !calls[4].contains("resume"))
 }

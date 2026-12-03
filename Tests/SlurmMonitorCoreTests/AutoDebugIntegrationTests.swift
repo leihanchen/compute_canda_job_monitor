@@ -269,6 +269,11 @@ private func formatLocalSlurmTimestamp(_ date: Date) -> String {
     #expect(coordinator.sessions[0].phase == .watchingResubmitted)
     #expect(coordinator.hasActiveRemoteRuns == false)
     #expect(coordinator.bannerSessions.isEmpty)
+    #expect(notifications.items.contains(where: {
+        $0.sessionID == coordinator.sessions[0].id
+            && $0.title.hasPrefix("Fixed & resubmitted on ")
+            && $0.body.contains("779")
+    }))
     if case .sent = coordinator.sessions[0].emailState {
         // Expected sent email state
     } else {
@@ -293,6 +298,11 @@ private func formatLocalSlurmTimestamp(_ date: Date) -> String {
     #expect(coordinator.sessions[0].phase == .completed)
     #expect(coordinator.activeSessions.isEmpty)
     #expect(coordinator.historySessions.count == 1)
+    #expect(notifications.items.contains(where: {
+        $0.sessionID == coordinator.sessions[0].id
+            && $0.title.hasPrefix("Auto-debug completed on ")
+            && $0.body.contains("779")
+    }))
 
     let reloaded = AutoDebugCoordinator(
         store: debugStore,

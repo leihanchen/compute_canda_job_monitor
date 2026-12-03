@@ -31,6 +31,7 @@ public final class AutoDebugCoordinator: ObservableObject {
 
     @Published public private(set) var sessions: [DebugSession] = []
     @Published public private(set) var testEmailStatus: String?
+    @Published public private(set) var pendingAgentUnavailableAlert: AgentUnavailableAlert?
 
     public let mailer: SummaryMailer
 
@@ -41,6 +42,7 @@ public final class AutoDebugCoordinator: ObservableObject {
     private let maxResubmitsPerRound: Int
 
     private var seenEndedJobIDs: [UUID: [String]] = [:]
+    private var scriptAgentSessions: [String: [CodingAgentKind: String]] = [:]
     private var activeSnapshotEndedIDs: [UUID: Set<String>] = [:]
     private var hasCompletedInitialReconcile = false
     private var inFlightInspectionJobIDs: [UUID: Set<String>] = [:]
@@ -119,6 +121,20 @@ public final class AutoDebugCoordinator: ObservableObject {
 
         let loaded = (try? store.load()) ?? PersistedDebugState()
         self.seenEndedJobIDs = loaded.seenEndedJobIDs
+        var seededScriptSessions = loaded.scriptAgentSessions
+        for session in loaded.sessions.sorted(by: { $0.updatedAt < $1.updatedAt }) {
+            let persistenceKey = session.key.persistenceKey
+            for agentKind in CodingAgentKind.allCases {
+                guard loaded.scriptAgentSessions[persistenceKey]?[agentKind] == nil,
+                      let id = session.agentSessionID(for: agentKind),
+                      !id.isEmpty
+                else {
+                    continue
+                }
+                seededScriptSessions[persistenceKey, default: [:]][agentKind] = id
+            }
+        }
+        self.scriptAgentSessions = seededScriptSessions
         // Recover transient `.preflightChecking` interrupted by restart and strip any legacy countdown deadlines.
         self.sessions = loaded.sessions.map { session in
             guard !session.isArchived else { return session }
@@ -304,6 +320,8 @@ public final class AutoDebugCoordinator: ObservableObject {
             return
         }
 
+        clearAgentUnavailableAlertIfMatching(sessionID)
+
         guard let clusterView = enabledLiveCluster(for: sessions[index].key.clusterID, in: clusters) else {
             transitionToWaitingForClusterLogin(at: index, agent: agent)
             persistState()
@@ -320,6 +338,7 @@ public final class AutoDebugCoordinator: ObservableObject {
         else {
             return
         }
+        clearAgentUnavailableAlertIfMatching(sessionID)
         bumpGeneration(for: sessionID)
         applySuppressionAndPhase(at: index, phase: .skipped(reason: "Skipped by user"))
         persistState()
@@ -332,6 +351,7 @@ public final class AutoDebugCoordinator: ObservableObject {
         else {
             return
         }
+        clearAgentUnavailableAlertIfMatching(sessionID)
 
         switch sessions[index].phase {
         case .awaitingUserChoice, .waitingForClusterLogin, .preflightChecking, .agentUnavailable:
@@ -533,6 +553,13 @@ public final class AutoDebugCoordinator: ObservableObject {
 
         sessions[currentIndex].phase = .watchingResubmitted
         sessions[currentIndex].updatedAt = now()
+        let fixedNotification = Self.fixedAndResubmittedNotification(
+            for: sessions[currentIndex],
+            agent: updatedSummary.agent,
+            round: round,
+            resubmittedJobIDs: updatedSummary.resubmittedJobIDs,
+            rootCause: updatedSummary.rootCause
+        )
 
         await deliverOutcomeEmail(
             for: currentIndex,
@@ -541,6 +568,7 @@ public final class AutoDebugCoordinator: ObservableObject {
             settings: settings,
             allowResendAfterSent: true
         )
+        notifier(fixedNotification)
         persistState()
     }
 
@@ -626,10 +654,22 @@ public final class AutoDebugCoordinator: ObservableObject {
     /// Hides `sessionID` from `activeSessions`/`historySessions` while retaining `< 14d` suppression metadata.
     public func dismiss(_ sessionID: UUID) {
         guard let index = sessions.firstIndex(where: { $0.id == sessionID }) else { return }
+        clearAgentUnavailableAlertIfMatching(sessionID)
         bumpGeneration(for: sessionID)
         sessions[index].isArchived = true
         sessions[index].updatedAt = now()
         persistState()
+    }
+
+    /// Clears the currently displayed in-app agent-unavailable error prompt.
+    public func dismissAgentUnavailableAlert() {
+        pendingAgentUnavailableAlert = nil
+    }
+
+    private func clearAgentUnavailableAlertIfMatching(_ sessionID: UUID) {
+        if pendingAgentUnavailableAlert?.sessionID == sessionID {
+            pendingAgentUnavailableAlert = nil
+        }
     }
 
     /// Opens a manual no-countdown debug prompt for any `.failed`, `.timeout`, or `.outOfMemory` job.
@@ -711,6 +751,7 @@ public final class AutoDebugCoordinator: ObservableObject {
                 maxRounds: max(1, settings.maxAutoDebugRounds),
                 phase: .awaitingUserChoice(deadline: nil, isManual: true),
                 attachedTasks: [task],
+                agentSessionIDsByAgent: settings.shareSessionPerScript ? sharedAgentSessionIDs(for: key) : [:],
                 emailState: .pending,
                 createdAt: currentNow,
                 updatedAt: currentNow
@@ -978,6 +1019,7 @@ public final class AutoDebugCoordinator: ObservableObject {
                 maxRounds: max(1, settings.maxAutoDebugRounds),
                 phase: .awaitingUserChoice(deadline: nil, isManual: false),
                 attachedTasks: [task],
+                agentSessionIDsByAgent: settings.shareSessionPerScript ? sharedAgentSessionIDs(for: key) : [:],
                 emailState: .pending,
                 createdAt: currentNow,
                 updatedAt: currentNow
@@ -1270,6 +1312,26 @@ public final class AutoDebugCoordinator: ObservableObject {
         return "\(name) (\(tasks.count) tasks: \(first.jobID)…, exit \(first.exitCode))"
     }
 
+    private static func fixedAndResubmittedNotification(
+        for session: DebugSession,
+        agent: CodingAgentKind,
+        round: Int,
+        resubmittedJobIDs: [String],
+        rootCause: String
+    ) -> AutoDebugNotification {
+        let jobsText = resubmittedJobIDs.isEmpty
+            ? "resubmitted"
+            : "resubmitted job(s) \(resubmittedJobIDs.joined(separator: ", "))"
+        let trimmedCause = rootCause.trimmingCharacters(in: .whitespacesAndNewlines)
+        let causeSuffix = trimmedCause.isEmpty ? "" : " — \(trimmedCause)"
+        return AutoDebugNotification(
+            title: "Fixed & resubmitted on \(session.clusterName)",
+            body: "\(session.key.scriptDisplayName) (\(agent.displayName) Round \(round)/\(session.maxRounds)): \(jobsText)\(causeSuffix)",
+            sessionID: session.id,
+            promptsToDebug: false
+        )
+    }
+
     private func checkWatchingCompletions(
         for clusterID: UUID,
         snapshot: ClusterSnapshot,
@@ -1359,6 +1421,15 @@ public final class AutoDebugCoordinator: ObservableObject {
             if allIDsHaveCompletedMatch {
                 sessions[index].phase = .completed
                 sessions[index].updatedAt = now()
+                let jobsText = watchedIDs.joined(separator: ", ")
+                notifier(
+                    AutoDebugNotification(
+                        title: "Auto-debug completed on \(sessions[index].clusterName)",
+                        body: "\(sessions[index].key.scriptDisplayName) — resubmitted job(s) \(jobsText) completed.",
+                        sessionID: sessionID,
+                        promptsToDebug: false
+                    )
+                )
                 didMutate = true
             }
         }
@@ -1460,6 +1531,11 @@ public final class AutoDebugCoordinator: ObservableObject {
         case .failure(let unavailableInfo):
             sessions[postPreflightIndex].phase = .agentUnavailable(unavailableInfo)
             sessions[postPreflightIndex].updatedAt = now()
+            pendingAgentUnavailableAlert = AgentUnavailableAlert(
+                sessionID: sessionID,
+                scriptDisplayName: sessions[postPreflightIndex].key.scriptDisplayName,
+                info: unavailableInfo
+            )
             notifier(
                 AutoDebugNotification(
                     title: "Coding agent unavailable on \(clusterView.config.name)",
@@ -1482,7 +1558,20 @@ public final class AutoDebugCoordinator: ObservableObject {
         )
         let previousSummary = currentSession.currentRound > 1 ? currentSession.rounds.last : nil
         var launchSession = currentSession
-        launchSession.agentSessionID = currentSession.agentSessionID(for: agent)
+        if currentSession.currentRound > 1 {
+            launchSession.agentSessionID = currentSession.agentSessionID(for: agent)
+        } else if settings.shareSessionPerScript {
+            let sharedID = currentSession.agentSessionID(for: agent)
+                ?? sharedAgentSessionIDs(for: currentSession.key)[agent]
+            launchSession.agentSessionID = sharedID
+            if let sharedID, !sharedID.isEmpty {
+                launchSession.agentSessionIDsByAgent[agent] = sharedID
+                sessions[postPreflightIndex].agentSessionIDsByAgent[agent] = sharedID
+            }
+        } else {
+            launchSession.agentSessionID = nil
+            launchSession.agentSessionIDsByAgent = [:]
+        }
         let launchScript = RemoteDebugRunner.launchRoundScript(
             session: launchSession,
             agent: agent,
@@ -1490,6 +1579,7 @@ public final class AutoDebugCoordinator: ObservableObject {
             plan: plan,
             allowUnsandboxedCodex: settings.allowUnsandboxedCodex,
             previousSummary: previousSummary,
+            shareSessionPerScript: settings.shareSessionPerScript,
             mailConfig: mailer.remoteDeliveryConfig(for: settings)
         )
 
@@ -1554,6 +1644,7 @@ public final class AutoDebugCoordinator: ObservableObject {
         if let discoveredAgentSessionID = metadata?.agentSessionID, !discoveredAgentSessionID.isEmpty {
             sessions[initialIndex].agentSessionID = discoveredAgentSessionID
             sessions[initialIndex].agentSessionIDsByAgent[agent] = discoveredAgentSessionID
+            scriptAgentSessions[sessions[initialIndex].key.persistenceKey, default: [:]][agent] = discoveredAgentSessionID
         }
         if let modified = metadata?.scriptModified {
             sessions[initialIndex].scriptModified = sessions[initialIndex].scriptModified || modified
@@ -1654,6 +1745,13 @@ public final class AutoDebugCoordinator: ObservableObject {
             }
             sessions[refreshedIndex].phase = .watchingResubmitted
             sessions[refreshedIndex].updatedAt = now()
+            let fixedNotification = Self.fixedAndResubmittedNotification(
+                for: sessions[refreshedIndex],
+                agent: agent,
+                round: round,
+                resubmittedJobIDs: summary.resubmittedJobIDs,
+                rootCause: summary.rootCause
+            )
             await recordRemoteEmailOrDeliverFallback(
                 for: refreshedIndex,
                 metadata: metadata,
@@ -1661,6 +1759,7 @@ public final class AutoDebugCoordinator: ObservableObject {
                 outcomeLabel: "fixed",
                 settings: settings
             )
+            notifier(fixedNotification)
             return true
 
         case .awaitingBatchApproval(var summary):
@@ -1727,6 +1826,11 @@ public final class AutoDebugCoordinator: ObservableObject {
                 )
                 sessions[initialIndex].phase = .agentUnavailable(info)
                 sessions[initialIndex].updatedAt = now()
+                pendingAgentUnavailableAlert = AgentUnavailableAlert(
+                    sessionID: sessionID,
+                    scriptDisplayName: sessions[initialIndex].key.scriptDisplayName,
+                    info: info
+                )
                 notifier(
                     AutoDebugNotification(
                         title: "Coding agent unavailable on \(sessions[initialIndex].clusterName)",
@@ -2034,6 +2138,28 @@ public final class AutoDebugCoordinator: ObservableObject {
         sessions[refreshedIndex].updatedAt = now()
     }
 
+    private func sharedAgentSessionIDs(for key: SessionKey) -> [CodingAgentKind: String] {
+        var merged: [CodingAgentKind: String] = [:]
+        for session in sessions
+            .filter({ $0.key == key })
+            .sorted(by: { $0.updatedAt < $1.updatedAt }) {
+            for agentKind in CodingAgentKind.allCases {
+                if let id = session.agentSessionID(for: agentKind), !id.isEmpty {
+                    merged[agentKind] = id
+                }
+            }
+        }
+        if let stored = scriptAgentSessions[key.persistenceKey] {
+            for (agentKind, id) in stored {
+                let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    merged[agentKind] = trimmed
+                }
+            }
+        }
+        return merged
+    }
+
     private func openSessionIndex(for key: SessionKey) -> Int? {
         sessions.firstIndex { session in
             guard !session.isArchived, session.key == key else { return false }
@@ -2281,7 +2407,11 @@ public final class AutoDebugCoordinator: ObservableObject {
                 additionalIDs: []
             )
         }
-        let state = PersistedDebugState(seenEndedJobIDs: seenEndedJobIDs, sessions: sessions)
+        let state = PersistedDebugState(
+            seenEndedJobIDs: seenEndedJobIDs,
+            sessions: sessions,
+            scriptAgentSessions: scriptAgentSessions
+        )
         try? store.save(state, now: now(), protectedEndedIDs: protected)
     }
 
