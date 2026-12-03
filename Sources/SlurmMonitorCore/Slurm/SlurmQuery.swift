@@ -152,7 +152,8 @@ public enum SlurmQuery {
             state: JobState(slurm: fields[2]),
             exitCode: fields[3],
             endTime: SlurmTime.date(fields[4]),
-            elapsed: SlurmTime.duration(fields[5])
+            elapsed: SlurmTime.duration(fields[5]),
+            rawState: SlurmTime.nonNullToken(fields[2])
         )
     }
 

@@ -23,8 +23,9 @@ Slurm Monitor logs in **once per cluster**, keeps that authenticated SSH connect
 - **Floating panel** (Zest-style), resizable from the bottom-right grip:
   - **Overview:** totals and GPUs in use, *Ending soon*, *Waiting* (reason + estimated start), *Recently ended (last 3)* with final state, and a cluster status grid.
   - **Jobs:** every queued/running job grouped by cluster, with time bars, resources and expandable details.
+  - **Debug:** failed-job debugging sessions (Codex or Grok Build on the cluster), live runner stage progress, root-cause summaries, unified diffs, one-click **Revert Fix**, collapsible **History**, and **Recent ended failures (7d)** with manual **Debug…**.
   - **Clusters:** connection status, error hints, **Log in**, edit/remove, add cluster.
-- **Read-only:** it never cancels, holds or modifies jobs.
+- **Read-only by default:** monitoring never cancels, holds, or modifies jobs unless you explicitly click **Debug…** or enable **Automatic debugging**.
 - **One shared connection per cluster:** reuses your existing `ControlMaster` sockets if you have them, so a login in Terminal or in the app saves a login in the other.
 - **Keep-alive:** SSH keep-alives every 30 s, a background refresh every 5 min, and an optional *Stay awake while plugged in* mode.
 - **Built-in Alliance presets:** nibi, fir, narval, rorqual, trillium, trillium-gpu, tamia, killarney. Any other Slurm cluster reachable over SSH works too.
@@ -104,7 +105,42 @@ Use **Skip this cluster** or **Stop** at any time. Clusters you skip show *needs
 - After a long sleep, a closed lid or a Wi-Fi/VPN change, connections can't survive (a new MFA login is required). Affected clusters turn **◐ stale**, keep showing their last jobs, and wait for you to click **Log in** (or **Log in to stale clusters**).
 - Status dots: **●** live · **◐** stale (with age) · **○** needs login, needs SSH key, no access, unreachable or MFA failed.
 
+## Failed-Job Debugging (Auto-Debug)
+
+Slurm Monitor can inspect failed jobs on a **● live** cluster, run a coding agent (`codex` or `grok`) on the cluster login node against your project folder, roll back on failure, and resubmit fixed Slurm jobs.
+
+### 1. Cluster prerequisites
+
+Install and authenticate at least one supported coding agent CLI on each cluster you want to debug:
+
+- **Codex CLI (`codex`):** install (e.g. `npm install -g @openai/codex`) and run `codex login --device-auth`, or export `OPENAI_API_KEY` in `~/.bash_profile`.
+- **Grok Build CLI (`grok`):** install via `curl -fsSL https://x.ai/cli/install.sh | bash` and run `grok login --device-auth`, or export `XAI_API_KEY="xai-..."` in `~/.bash_profile`.
+
+If the chosen CLI is missing, unauthenticated, or blocked by cluster sandbox restrictions, Slurm Monitor shows an **Agent Unavailable** prompt in the UI with **Copy Instructions**, **Switch to Grok Build** / **Switch to Codex**, **Enable Unsandboxed & Retry** (for Codex sandbox blocks), **Retry**, and **Skip**.
+
+### 2. Starting a debug session (Manual vs Automatic)
+
+- **Manual (`Automatic debugging` Off — default):**
+  - Newly ended `FAILED` batch-script jobs trigger a macOS notification and a **CHOICE** card in **Overview** / **Debug** with **Fix with Codex**, **Fix with Grok**, and **Skip**.
+  - Any `FAILED`, `TIMEOUT`, or `OUT_OF_MEMORY` job from the last 7 days can also be started manually from **Debug → Recent ended failures (7d)** by clicking **Debug…** while the cluster is **● live**.
+- **Automatic (`Automatic debugging` On):**
+  - Newly ended `FAILED` batch-script jobs immediately launch your **Default agent** on the cluster (no countdown) and send a notification. (`TIMEOUT`, `OUT_OF_MEMORY`, `CANCELLED`, `NODE_FAIL`, and `PREEMPTED` are never auto-launched; `TIMEOUT` and `OUT_OF_MEMORY` remain available via manual **Debug…**.)
+  - Failed array tasks or sibling jobs sharing the same canonical batch script on a cluster are grouped into one session.
+
+### 3. How a debugging round works & UI controls
+
+- **Detached runner & live stages:** Runs detached on the cluster login node under `~/.slurm-monitor-agent/` (so it survives Mac sleep or disconnects) and reports live stage progress in the **Debug** card (`Acquiring workspace lock…`, `Creating pre-edit backup…`, `Running Codex / Grok Build (Round N)…`, live commands/messages, `Computing workspace diff…`, `Resubmitting fixed Slurm job(s)…`, `Sending summary email…`).
+- **Fast pre-edit backup & automatic rollback:** Snapshots source and tracked files in the project root, skipping `.gitignore`d paths and heavy ML cache/checkpoint/log trees (such as `hf_cache/`, `wandb/`, `checkpoints/`, `*.pt`, `*.safetensors`, `*.out`, and `*.err`). If the agent reports `unfixable`, fails, times out (15 min/round), or you click **Cancel**, all edits are rolled back automatically.
+- **Project root context & shared sessions:** Runs the agent in the detected project/repo root (`editRoot`) with the job's working directory attached. When **Share agent session per job script** is on (default), jobs with the same batch script reuse one persistent agent session across runs (automatically starting fresh if an older thread expired).
+- **Resubmission, multi-round watching & notifications:**
+  - Fixes covering up to **50** failed tasks are resubmitted automatically via `sbatch` (coalescing array tasks); batches over 50 wait in **APPROVAL** for **Approve Resubmit**.
+  - Resubmitted jobs are tracked in **WATCHING**: when all finish `COMPLETED`, the session moves to **FIXED**; if a resubmitted job fails again and rounds remain (up to **Max rounds**), the next round starts automatically.
+  - Sends macOS notifications when a fix is resubmitted, when resubmitted jobs complete, or when human attention is needed.
+  - Expand any card in **Debug** or **History** to inspect root cause, modified files, diff stats/excerpts, and resubmitted job IDs, or click **Revert Fix** to restore the pre-edit snapshot.
+
 ## Settings (⚙)
+
+### General
 
 | Setting | Default | What it does |
 |---|---|---|
@@ -115,6 +151,17 @@ Use **Skip this cluster** or **Stop** at any time. Clusters you skip show *needs
 
 Panel size: drag the grip in the bottom-right corner; double-click it to reset.
 
+### Auto-Debug
+
+| Setting | Default | What it does |
+|---|---|---|
+| Automatic debugging | Off | Immediately starts your default coding agent on newly failed (`FAILED`) batch-script jobs. When off, notifies you so you can choose an agent or skip. |
+| Default agent | Codex | Coding agent (`Codex` or `Grok Build`) used for automatic runs and highlighted on **CHOICE** cards. |
+| Max rounds | 2 | Maximum fix-and-resubmit rounds (`1–3`) before marking a session as needing human attention. |
+| Share agent session per job script | On | Reuses a single persistent Codex or Grok Build session across jobs with the same batch script, using the script's project/repo folder as primary context. |
+| Allow unsandboxed Codex on restricted clusters | Off | Runs Codex without its `workspace-write` sandbox if a cluster kernel blocks unprivileged Landlock/namespaces. |
+| Send summary email | Off | Optional. Sends a round summary directly from the cluster login node via SMTP (works even while your Mac sleeps, with a local macOS fallback). Enter recipient email plus SMTP **Host**, **Port** (`587` STARTTLS or `465` SSL/TLS), **Security**, **Username**, **Password** (app password), and optional **From address**, then click **Save** (use **Send Test Email** to verify, or **Edit** on the saved card to update). |
+
 ## Files
 
 | Path | Contents |
@@ -123,6 +170,9 @@ Panel size: drag the grip in the bottom-right corner; double-click it to reset.
 | `~/.slurm-monitor/cache/` | Last known job snapshot per cluster (shown while offline) |
 | `~/.slurm-monitor/ssh_config` | App-generated SSH config (derived from your `~/.ssh/config` via `ssh -G`) |
 | `~/.slurm-monitor/cm-*` | App-owned connection sockets (when you don't already have a `ControlPath`) |
+| `~/.slurm-monitor/debug-sessions.json` | Saved debug sessions, history, and shared per-script agent session IDs |
+| `~/.slurm-monitor/smtp-secret` | Optional SMTP password (`0600` permissions on your Mac; copied ephemerally per round and deleted on the cluster after sending) |
+| `~/.slurm-monitor-agent/` *(on cluster)* | Remote round state, workspace locks, pre-edit backups, diffs, and detached runner logs |
 
 To reset the app completely: quit it and delete `~/.slurm-monitor`.
 
@@ -140,6 +190,8 @@ To reset the app completely: quit it and delete `~/.slurm-monitor`.
 | *needs SSH key* | Upload your public key in CCDB (CCDB → SSH Keys) and wait for it to propagate. |
 | *no access* | Request access to that cluster in CCDB (needed for Trillium). |
 | *MFA failed* | The Duo request was denied or timed out. Click **Log in** again. |
+| *Coding agent unavailable* | Install `codex` or `grok` on the cluster login node and authenticate (`codex login --device-auth` or `grok login --device-auth`), or click **Copy Instructions** / **Switch to …** in the alert. |
+| *Codex sandbox blocked* | Switch to **Grok Build**, or enable **Allow unsandboxed Codex on restricted clusters** in **Settings (⚙)**. |
 | Clusters go stale often | Turn on **Stay awake while plugged in**. Network changes and long sleeps always need a new login. |
 | App won't open after download | Remove the quarantine flag (see Install, step 3). |
 | Crash | Send `~/Library/Logs/DiagnosticReports/SlurmMonitorApp-*.ips` with your bug report. |

@@ -5,6 +5,7 @@ import SwiftUI
 private enum PanelTab: String, CaseIterable, Identifiable {
     case overview = "Overview"
     case jobs = "Jobs"
+    case debug = "Debug"
     case clusters = "Clusters"
 
     var id: String { rawValue }
@@ -13,6 +14,7 @@ private enum PanelTab: String, CaseIterable, Identifiable {
 private enum PanelSheet: Identifiable {
     case addCluster
     case login
+    case agentUnavailable(AgentUnavailableAlert)
 
     var id: String {
         switch self {
@@ -20,11 +22,13 @@ private enum PanelSheet: Identifiable {
             return "addCluster"
         case .login:
             return "login"
+        case .agentUnavailable(let alert):
+            return "agentUnavailable-\(alert.id.uuidString)"
         }
     }
 }
 
-/// Floating menu-bar panel hosting Overview, Jobs, and Clusters tabs plus settings and quit controls.
+/// Floating menu-bar panel hosting Overview, Jobs, Debug, and Clusters tabs plus settings and quit controls.
 struct PanelView: View {
     @EnvironmentObject private var env: AppEnvironment
 
@@ -48,7 +52,7 @@ struct PanelView: View {
                 } else {
                     Picker("Section", selection: $selectedTab) {
                         ForEach(PanelTab.allCases) { tab in
-                            Text(tab.rawValue).tag(tab)
+                            Text(tabLabel(for: tab)).tag(tab)
                         }
                     }
                     .pickerStyle(.segmented)
@@ -132,14 +136,28 @@ struct PanelView: View {
     private func tabContent(now: Date) -> some View {
         switch selectedTab {
         case .overview:
-            OverviewTab(now: now) {
-                selectedTab = .jobs
-            }
+            OverviewTab(
+                now: now,
+                onSelectJobsTab: { selectedTab = .jobs },
+                onSelectDebugTab: { selectedTab = .debug },
+                onSelectClustersTab: { selectedTab = .clusters }
+            )
         case .jobs:
             JobsTab(now: now)
+        case .debug:
+            DebugTab(now: now) {
+                selectedTab = .clusters
+            }
         case .clusters:
             ClustersTab(now: now)
         }
+    }
+
+    private func tabLabel(for tab: PanelTab) -> String {
+        if tab == .debug, env.autoDebug.attentionCount > 0 {
+            return "Debug (\(env.autoDebug.attentionCount))"
+        }
+        return tab.rawValue
     }
 
     private var footer: some View {
@@ -184,6 +202,9 @@ struct PanelView: View {
                 if env.activeLoginState != nil {
                     return .login
                 }
+                if let alert = env.autoDebug.pendingAgentUnavailableAlert {
+                    return .agentUnavailable(alert)
+                }
                 return nil
             },
             set: { newValue in
@@ -192,6 +213,8 @@ struct PanelView: View {
                         env.isAddingCluster = false
                     } else if env.activeLoginState != nil {
                         env.cancelLogin()
+                    } else {
+                        env.dismissAgentUnavailableAlert()
                     }
                 }
             }
@@ -210,6 +233,9 @@ struct PanelView: View {
             } else {
                 EmptyView()
             }
+
+        case .agentUnavailable(let alert):
+            AgentUnavailableSheet(alert: alert)
         }
     }
 
@@ -228,5 +254,107 @@ struct PanelView: View {
             return "Updated —"
         }
         return "Updated \(Dashboard.ageText(now.timeIntervalSince(latest)))"
+    }
+}
+
+private struct AgentUnavailableSheet: View {
+    @EnvironmentObject private var env: AppEnvironment
+
+    let alert: AgentUnavailableAlert
+
+    @State private var copiedInstructions = false
+
+    var body: some View {
+        let otherAgent: CodingAgentKind = (alert.info.agent == .codex) ? .grokBuild : .codex
+
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.title3)
+                    .foregroundStyle(.red)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(alert.info.agent.displayName) Unavailable on \(alert.info.clusterName)")
+                        .font(.headline)
+                    Text("Script: \(alert.scriptDisplayName)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+
+            Text(alert.info.reason)
+                .font(.caption)
+                .foregroundStyle(.red)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Card("How to fix on \(alert.info.clusterName)") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(alert.info.remediation)
+                        .font(.system(.caption2, design: .monospaced))
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    HStack {
+                        Button {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(alert.info.remediation, forType: .string)
+                            copiedInstructions = true
+                        } label: {
+                            Label(
+                                copiedInstructions ? "Copied" : "Copy Instructions",
+                                systemImage: copiedInstructions ? "checkmark" : "doc.on.doc"
+                            )
+                        }
+                        .controlSize(.small)
+                        Spacer()
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Button("Switch to \(otherAgent.displayName)") {
+                        env.dismissAgentUnavailableAlert()
+                        env.chooseAutoDebugAgent(alert.sessionID, agent: otherAgent)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+
+                    if alert.info.isSandboxRestriction && !env.settings.allowUnsandboxedCodex {
+                        Button("Enable Unsandboxed & Retry") {
+                            env.enableUnsandboxedCodexAndRetry(alert.sessionID)
+                        }
+                        .controlSize(.small)
+                    }
+
+                    Spacer(minLength: 0)
+                }
+
+                HStack(spacing: 6) {
+                    Button("Retry") {
+                        env.dismissAgentUnavailableAlert()
+                        env.chooseAutoDebugAgent(alert.sessionID, agent: alert.info.agent)
+                    }
+                    .controlSize(.small)
+
+                    Button("Skip") {
+                        env.skipAutoDebug(alert.sessionID)
+                    }
+                    .controlSize(.small)
+
+                    Spacer()
+
+                    Button("Dismiss", role: .cancel) {
+                        env.dismissAgentUnavailableAlert()
+                    }
+                    .controlSize(.small)
+                    .keyboardShortcut(.cancelAction)
+                }
+            }
+        }
+        .padding(16)
+        .frame(width: 360)
     }
 }
