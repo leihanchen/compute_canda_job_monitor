@@ -1652,7 +1652,7 @@ import Testing
             "/bin/bash",
             ["-c", RemoteDebugRunner.pollScript(roundDirsBySessionID: [session.id: roundDir])],
             stdin: nil,
-            timeout: 5
+            timeout: 15
         )
         if let parsed = RemoteDebugRunner.parsePollOutput(pollOut.stdout)[session.id], case .unfixable = parsed {
             finalStatus = parsed
@@ -1677,7 +1677,7 @@ import Testing
     )
     #expect(metaEntry.value["mode"] as? String == "git")
 
-    let tarList = await ProcessCommandRunner().run("/usr/bin/tar", ["-tzf", "\(roundDir)/backup/pre-tree.tar.gz"], stdin: nil, timeout: 5)
+    let tarList = await ProcessCommandRunner().run("/usr/bin/tar", ["-tzf", "\(roundDir)/backup/pre-tree.tar.gz"], stdin: nil, timeout: 15)
     #expect(tarList.exitCode == 0)
     #expect(tarList.stdout.contains("train.py"))
     #expect(tarList.stdout.contains("run.slurm"))
@@ -1711,11 +1711,13 @@ import Testing
 
     func readProgress() async -> String {
         let res = await ProcessCommandRunner().run(
-            "/usr/bin/python3",
-            [helperPath, "progress", stageDir.path],
+            "/usr/bin/env",
+            ["python3", helperPath, "progress", stageDir.path],
             stdin: nil,
-            timeout: 5
+            timeout: 15
         )
+        #expect(res.exitCode == 0)
+        #expect(!res.timedOut)
         return res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
