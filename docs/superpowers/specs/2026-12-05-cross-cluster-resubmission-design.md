@@ -14,7 +14,7 @@ Goals *(features and guarantees)*
 - An opt-in Settings toggle for automatic cross-cluster resubmission, off by default, with a wait-time picker of **12h, 18h, 24h, 36h, and 48h** (default **24h**) *(User decision; 18h and 36h are Builder's fill-ins between 12h and 48h, accepted in part 1)*.
 - A one-time **Globus sign-in** from Settings. Transfers run through the `globus` CLI on the Mac, cluster-to-cluster, so the data does not pass through the Mac *(User decision)*.
 - Choose the target **live** at move time: among enabled, logged-in clusters other than the source, pick the earliest estimated start from `sbatch --test-only` that also has enough free space **and** free file count on `diskusage_report` *(User decision)*.
-- Mirror the **same absolute path** on the destination. Globus syncs with checksums and **never deletes** files already at the destination. Skip a cluster if that path cannot be created (for example a `/project/def-xxx` allocation that does not exist there) *(User decision)*.
+- Map the repository path by **storage root**, not by copying the absolute path: the path is classified as the source cluster's home, a `/project/<group>`, or scratch, and re-rooted onto the same root on the destination with the same remainder (home is `/home/leihan` on one cluster and `/home/l/leihan` on another). A path outside every known root is not resubmitted. Globus syncs with checksums and **never deletes** files already at the destination. Skip a cluster if the mapped path cannot be created there, or if the group allocation does not exist on it *(User decision, revised from "mirror the same absolute path")*.
 - After a successful submit, **keep both jobs queued** and `scancel` the other as soon as either starts. The side that started first wins. Array jobs move and cancel as one unit. A job moves at most once; a copy is never moved on to a third cluster *(User decision)*.
 - On any failed step: always post a macOS notification. Optionally also email the address already stored in `AppSettings.notificationEmail`, behind a new checkbox **Email me when a resubmission fails**, disabled when that address is empty, reusing `SMTPMailer` *(User decision)*.
 - Persist every in-flight move so an app restart resumes the same step and never starts a second transfer or `sbatch` for that job.
@@ -58,7 +58,7 @@ Code facts *(inspected in this repo at `2e954a3`, the base of `feature/cross-clu
 Alliance / Globus facts *(verify during implementation; do not treat the CLI spelling below as already locked)*
 - Every Alliance and SciNet cluster the presets list exposes a Globus collection, but **collection UUIDs are not recorded in this repo** and are **not invented here**. They are resolved at runtime from a builder-filled mapping (preset name / host → collection ID), optionally refreshed or overridden by a `globus` lookup such as endpoint / collection search. A cluster with no resolved collection cannot be a source or a destination.
 - The `globus` CLI (`globus-cli`) is expected to be installed on the Mac and already stores its own tokens after `globus login` (typically under the user's Globus config, not in `~/.slurm-monitor`). The app shells out through `CommandRunner`; it does not embed a Globus SDK or copy tokens into the app's store.
-- Intended transfer semantics, to be confirmed against the installed `globus --version`: a recursive sync at checksum level, **without** any delete-extra-files flag. In current `globus-cli` this is commonly `globus transfer --recursive --sync-level checksum SRC_COLLECTION:PATH DST_COLLECTION:PATH` and then polling with `globus task show` / `globus task wait`. Prefer machine-readable output if the installed CLI supports it (`--format json` or equivalent). **Verify the exact flags, operand order, and JSON shape before coding them in.**
+- Intended transfer semantics, to be confirmed against the installed CLI (`globus version`; this CLI has no `--version` flag): a recursive sync at checksum level, **without** any delete-extra-files flag. In current `globus-cli` this is commonly `globus transfer --recursive --sync-level checksum SRC_COLLECTION:PATH DST_COLLECTION:PATH` and then polling with `globus task show` / `globus task wait`. Prefer machine-readable output if the installed CLI supports it (`--format json` or equivalent). **Verify the exact flags, operand order, and JSON shape before coding them in.**
 - `sbatch --test-only` is a dry-run: it prints an estimated start (or a rejection) and does not queue a job. Exact wording differs across Slurm versions. The parser is written against captured Alliance samples and is verified on at least one live cluster before release.
 - `diskusage_report` is the Alliance command that prints space **and** file-count usage for home, scratch, and project filesystems. Exact column layout varies and must be parsed from captured samples, matching the row whose mount contains the destination path. Alliance enforces both quotas; a tree of small files can exhaust file count while still having free space.
 
@@ -129,6 +129,16 @@ The transferred tree is **`editRoot` in full**, including `.git` when it is pres
 
 After reading the script, scan non-comment lines (including `#SBATCH` directives) for absolute path tokens that do not sit under `editRoot`. Also warn if `WorkDir` itself is outside `editRoot`. A warning posts a macOS notification and is stored on the move for the Jobs badge; it does **not** fail the move and does **not** send the failure email. Only the repository is copied; those outside paths will not appear on the destination.
 
+**Storage roots and path mapping.** Before a target is chosen, classify the repository's logical path (the path the user sees, derived from `WorkDir`) against the source cluster's storage roots:
+
+- the cluster's `$HOME` (for example `/home/leihan` on one cluster, `/home/l/leihan` on another);
+- `/project/<group>` (for example `/project/def-xxx`), including the `~/projects/<group>` symlinks and the physical path behind them;
+- the scratch directory (`$SCRATCH`, `~/scratch` or `/scratch/<user>`).
+
+Each cluster's roots are discovered once over ssh (`echo $HOME`, and `readlink -f` on the project and scratch directories) and cached per cluster. The root with the longest matching prefix wins, so `~/projects/def-xxx/...` is project storage, not home. A path outside every known root is ineligible: the move fails with a notification and nothing is resubmitted (§5.9). Otherwise the destination path is the destination cluster's root of the same kind (same group for a project) plus the same relative remainder.
+
+Paths in the `sbatch` submission that point inside the source root are rewritten the same way: `--chdir`/`WorkDir`, the script path, and `--output`/`--error`. Script contents are not rewritten; absolute paths in the script body that the mapping would change, or that sit outside the repository, still produce the warning above. Known limit: Slurm does not create a missing `--output`/`--error` directory, so a log directory outside the copied repository must already exist on the destination.
+
 If inspect fails (no script, no `editRoot`, unusable `--wrap` submit, transport error), the move is marked `failed`, the original job is left alone, and §5.9 fires. The one-move token is consumed.
 
 ### 5.5 Choosing the target (`TargetPicker`)
@@ -149,9 +159,9 @@ If no cluster remains, the move is `failed`, the original job is left alone, and
 
 ### 5.6 Transfer (`GlobusTransfer`)
 
-After a target is chosen, create the destination directory if needed (`mkdir -p` of the mirrored `editRoot` on the destination via `ClusterTransport`), then start **one** Globus transfer:
+After a target is chosen, create the destination directory if needed (`mkdir -p` of the mapped `editRoot` on the destination via `ClusterTransport`), then start **one** Globus transfer:
 
-- source collection + absolute `editRoot` → destination collection + the same absolute path;
+- source collection + absolute `editRoot` → destination collection + the mapped path (§5.4);
 - recursive, checksum sync;
 - **no** delete-extra-files option;
 - record the Globus task id in `ResubmitStore` **before** considering the transfer started.
@@ -162,7 +172,7 @@ On success, go to §5.7. On failure, stall, or missing CLI / expired session mid
 
 ### 5.7 Submit on the destination
 
-Only after Globus reports success. Via the destination `ClusterTransport`, run the rebuilt `sbatch --parsable` from the same absolute `WorkDir` on the destination, with the same flags and the **full** array range and throttle. If `WorkDir` sits inside `editRoot`, it is part of the transferred tree. If it does not (already warned in §5.4), `sbatch` still uses that same absolute path, which may be missing on the destination — that is the warned limitation, not a reason to pick a different work directory. Capture the new job id (the array master for an array). Persist it before any later step. Both jobs are now queued; the move enters `racing`.
+Only after Globus reports success. Via the destination `ClusterTransport`, run the rebuilt `sbatch --parsable` from the mapped `WorkDir` on the destination (§5.4; the script path and `--output`/`--error` are re-rooted too), with the same flags and the **full** array range and throttle. If `WorkDir` sits inside `editRoot`, it is part of the transferred tree. If it does not (already warned in §5.4), `sbatch` still uses its mapped path (unchanged when it is outside the source root), which may be missing on the destination — that is the warned limitation, not a reason to pick a different work directory. Capture the new job id (the array master for an array). Persist it before any later step. Both jobs are now queued; the move enters `racing`.
 
 If `sbatch` is rejected or times out: leave the original job alone, mark the move `failed`, and fire §5.9. Do not invent a retry against a different cluster.
 
@@ -194,7 +204,7 @@ Do not email warnings about outside-repo paths, and do not email a successful ra
 
 ### 5.10 Persistence and restart
 
-`ResubmitStore` writes atomically after every step change. A record includes: identity key, source and destination cluster ids, `editRoot` and `WorkDir`, script path, array range if any, Globus task id, original and copy job ids, current step, last error, the outside-path warning if any, and timestamps.
+`ResubmitStore` writes atomically after every step change. A record includes: identity key, source and destination cluster ids, `editRoot` and `WorkDir`, the path mapping chosen for the destination, script path, array range if any, Globus task id, original and copy job ids, current step, last error, the outside-path warning if any, and timestamps.
 
 On load:
 
@@ -235,6 +245,7 @@ Step-by-step tests *(FakeTransport, FakeRunner, MutableClock)*
 - `scancel` failure is retried on the next reconcile and notifies.
 - A copy is never selected as the source of a new move.
 - Outside-repo path warning notifies and does not fail the move.
+- Path mapping: `/home/leihan` → `/home/l/leihan`, `/project/<group>` and scratch cases, aliases (physical and `~/projects/<group>` paths), outside-root rejection, a group missing on the destination, and the rewritten `sbatch` submission.
 
 Settings tests
 - New fields load and save through `AppSettings`.
@@ -244,7 +255,7 @@ What tests cannot cover
 - A real Globus transfer and a real `sbatch` on Alliance cannot run in CI. The spec ends with this manual checklist, run once on a small test repo and a cheap job:
   1. Confirm `globus login` from Settings and a resolved collection for two live clusters.
   2. Enable the feature. Use the test-only short-interval hook (launch argument or environment variable, **not** a shipped Settings option) so the wait is seconds, not 12 hours.
-  3. Submit a cheap pending job whose repo is small and whose script uses only paths under the repo. Confirm the folder appears at the same absolute path on the target, the copy is queued with the same flags, and `scancel` of the loser fires when one starts.
+  3. Submit a cheap pending job whose repo is small and whose script uses only paths under the repo. Confirm the folder appears at the mapped path on the target (same remainder under the target's home, project or scratch root), the copy is queued with the same flags, and `scancel` of the loser fires when one starts.
   4. Repeat with an array of two tasks, and once with a script that references an outside path (warning only).
   5. Force a failure (Globus signed out, or a destination with no matching path) and confirm the notification, the optional email, and that the original job is still pending.
 

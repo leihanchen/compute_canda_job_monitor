@@ -41,7 +41,7 @@
 2. **Never cancel the original early.** No `scancel` exists before `.racing`; a rejected or failed submit leaves the original untouched (tests in Tasks 9 and 10).
 3. **Start estimates across clusters.** Wait is `--test-only` start minus *that cluster's own* `date`, so clusters in different time zones rank correctly (Task 7).
 4. **Unknown is not gone.** A Slurm error while looking up a job parses to `nil` (retry), never `.gone` (which would end the race with both copies still queued) (Task 6).
-5. **Symlinked project paths.** The mirrored path is the *logical* path the user sees (for example `/project/def-pi/...`), derived from `WorkDir`; the physical `realpath` root is only used for sizing (Task 6).
+5. **Paths are mapped by storage root, not mirrored.** The repository's logical path (what the user sees, for example `/project/def-pi/...`, derived from `WorkDir`) is classified as home, project or scratch on the source cluster and re-rooted onto the same root on the destination (`/home/leihan/x` on one cluster becomes `/home/l/leihan/x` on another). The physical `realpath` root is used for sizing and as an alias when classifying; a path outside every root is never resubmitted (Tasks 6, 7 and 9).
 6. **`--comment` override.** The idempotency tag is inserted after the user's own flags so a user `--comment` cannot hide it (Task 6).
 
 ---
@@ -59,7 +59,7 @@ Sources/SlurmMonitorCore/
     ResubmitModels.swift                        # ResubmitStep, ResubmitSide, ResubmitMove, PersistedResubmitState, ResubmitStore
     ResubmitParsers.swift                       # TestOnlyResult, SbatchTestOnlyParser, DiskUsageRow, DiskUsageReportParser
     GlobusTransfer.swift                        # GlobusError, statuses, GlobusCollections, GlobusOutputParser, GlobusTransferring, GlobusTransfer
-    ResubmitRemote.swift                        # remote script builders/parsers, ResubmitPaths (mirrored path, submit command, outside-path scan)
+    ResubmitRemote.swift                        # remote script builders/parsers, storage roots + PathMapping, ResubmitPaths (mapping, submit command, outside-path scan)
     TargetPicker.swift                          # PickRequest, TargetSelection, TargetPickError, TargetPicker
     ResubmitEligibility.swift                   # EligibleJob, ResubmitEligibility, RaceAction, RaceDecision
     ResubmitCoordinator.swift                   # @MainActor pipeline: inspect, pick, transfer, submit, race, cancel, failure reporting
@@ -167,7 +167,8 @@ if [ -n "$FINISHED_JOB_ID" ]; then
 else
     echo "No completed job in the last 7 days: skipped side-state-finished.txt (rerun after any job completes)" >&2
 fi
-save side-state-unknown.txt side_state 1
+# Job 1 can exist in a cluster's accounting history, so use an id that was never handed out.
+save side-state-unknown.txt side_state 67108000
 
 echo
 echo "Done. Review every file for anything private, then copy them into"
@@ -204,7 +205,7 @@ redact() {
         -e 's/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/me@example.com/g'
 }
 
-"$GLOBUS" --version 2>&1 | redact > "$OUT/globus-version.txt"
+"$GLOBUS" version 2>&1 | redact > "$OUT/globus-version.txt"
 "$GLOBUS" whoami 2>&1 | redact > "$OUT/globus-whoami.txt"
 "$GLOBUS" transfer --help 2>&1 | redact > "$OUT/globus-transfer-help.txt"
 
@@ -269,9 +270,15 @@ to make a test pass. If a cluster's real output changes, re-capture and update t
 | `squeue-sample.txt` | the app's own `squeue -o` format | job-id shapes (`ResubmitEligibility.masterID`) |
 | `scontrol-show-pending-job.txt` | `scontrol show job -o <pending id>` | confirms `SubmitLine=` exists for pending jobs |
 | `side-state-pending.txt`, `side-state-finished.txt`, `side-state-unknown.txt` | `ResubmitRemote.sideStateScript` commands | `ResubmitRemote.parseSideState` |
-| `globus-version.txt`, `globus-whoami.txt`, `globus-transfer-help.txt` | `globus` | reference for flags |
+| `globus-version.txt`, `globus-whoami.txt`, `globus-transfer-help.txt` | `globus version` (this CLI has no `--version`), `globus whoami`, `globus transfer --help` | reference for flags |
 | `globus-transfer-submit.json` | `globus transfer ... --format json` | `GlobusOutputParser.parseSubmit` |
 | `globus-task-show-active.json`, `globus-task-show-succeeded.json` | `globus task show --format json` | `GlobusOutputParser.parseTask` |
+
+Redaction: Globus identity, collection, endpoint and task IDs are replaced by placeholder UUIDs (`00000000-0000-4000-8000-...`), the Globus username by `u_testuser`, the Unix uid by `1000000`; the capture scripts already replace the cluster username (`tester`), the allocation (`aip-pi`) and email addresses.
+
+`side-state-unknown.txt` uses job id 67108000: the first capture used id 1, which exists in the cluster's accounting history and parsed as a started job.
+
+`side-state-finished.txt` is absent: no job had finished in the 7-day accounting window when the cluster samples were captured. The tests that read it need a finished-job capture (run any tiny job, wait for it to finish, rerun `capture-cluster-fixtures.sh` with `PENDING_JOB_ID` set) before they can pass.
 
 Optional: capture a second cluster into `Fixtures/<cluster-name>/` (same file names). Tests only read the
 top-level files; the second set is for comparing formats between clusters.
@@ -1212,7 +1219,7 @@ cd "$WT" && git add Sources/SlurmMonitorCore/Resubmit/ResubmitParsers.swift Test
   - `enum GlobusOutputParser` (`parseSubmit`, `parseTask`)
   - `protocol GlobusTransferring: Sendable` and `struct GlobusTransfer: GlobusTransferring`
 
-**Fixture gate:** the argument list in `startTransfer` (`transfer --recursive --sync-level checksum --label … --format json SRC DST`) is what the spec calls "verify before coding in". Compare it with `globus-transfer-help.txt` and the working capture command from Task 1. If a flag differs, change `args` and the `globusStartTransferRunsARecursiveChecksumSyncAndParsesTheTask` expectation together. Never add a flag that deletes destination files.
+**Fixture gate:** the argument list in `startTransfer` (`transfer --recursive --sync-level checksum --label … --format json SRC DST`) is what the spec calls "verify before coding in". Compare it with `globus-transfer-help.txt` and the working capture command from Task 1. If a flag differs, change `args` and the `globusStartTransferRunsARecursiveChecksumSyncAndParsesTheTask` expectation together. Never add a flag that deletes destination files. Capture the CLI version with `globus version`: this CLI has no `--version` flag (Task 1's script already uses the subcommand), and nothing in `GlobusTransfer` reads the version output.
 
 - [ ] **Step 1: Write the failing tests.** Create `Tests/SlurmMonitorCoreTests/GlobusTransferTests.swift`:
 
@@ -1630,18 +1637,22 @@ cd "$WT" && git add Sources/SlurmMonitorCore/Resubmit/GlobusTransfer.swift Tests
 **Files:**
 - Create: `Sources/SlurmMonitorCore/Resubmit/ResubmitRemote.swift`
 - Create: `Tests/SlurmMonitorCoreTests/ResubmitRemoteTests.swift`
+- Modify: `Sources/SlurmMonitorCore/Resubmit/ResubmitModels.swift` (Task 3's file: `ResubmitMove` gains `pathMapping`)
 
 **Interfaces:**
 - Consumes: `ShellQuoting` and `SbatchCommandBuilder.buildResubmitPlan(for:)` / `FailedTaskSpec` (existing `SbatchCommandBuilder.swift`), `ActiveJob`, `JobState(slurm:)`, `SlurmTime.date(_:)`, `ResubmitMove` (Task 3), `DiskUsageRow`/`SbatchTestOnlyParser`/`TestOnlyResult` (Task 4), `GlobusError` (Task 5), fixtures `side-state-*.txt`.
 - Produces:
   - `struct TestOnlyRequest` (`init(job: ActiveJob)`, `arguments`, `slurmDuration`)
   - `struct RepoProbe`, `enum PathState`, `struct CandidateProbe`, `enum SideState` (`pending, started(Date?), gone`), `enum ScancelResult`, `enum SubmitResult`
-  - `enum ResubmitRemote`: `repoProbeScript/parseRepoProbe`, `candidateProbeScript/parseCandidateProbe`, `mkdirScript/parseOK`, `submitScript/parseSubmit`, `scancelScript/parseScancel`, `sideStateScript/parseSideState`
-  - `enum ResubmitPaths`: `mirroredScriptPath`, `arrayRange(fromSubmitLine:)`, `outsidePaths(inScript:roots:)`, `submitCommand(for:)`
+  - `struct StorageRoot`, `struct StorageRoots` (`root(forKey:)`, `root(containing:)`), `struct PathMapping` (`apply`, `rewrite`; `Codable`), `enum PathMappingError`, `actor StorageRootsCache`
+  - `enum ResubmitRemote`: `repoProbeScript/parseRepoProbe`, `storageRootsScript/parseStorageRoots`, `candidateProbeScript/parseCandidateProbe`, `mkdirScript/parseOK`, `submitScript/parseSubmit`, `scancelScript/parseScancel`, `sideStateScript/parseSideState`
+  - `enum ResubmitPaths`: `logicalScriptPath`, `mapping(for:from:to:)`, `rewriteSubmitLine(_:using:)`, `arrayRange(fromSubmitLine:)`, `outsidePaths(inScript:roots:)`, `submitCommand(for:)`
+  - `ResubmitMove.pathMapping: PathMapping?` (set by Task 9 once a destination is chosen; `submitCommand` returns `nil` without it)
 
 Design notes that the tests lock in:
 - **Estimates:** the candidate probe prints the cluster's own `date` so Task 7 can compute *wait = start − that cluster's now* (no time-zone skew). The dry run uses `--wrap=true` and omits `--partition` so it never depends on the script existing and each cluster picks its own partition.
-- **Logical vs physical root:** `repoProbeScript` walks up from `WorkDir` and returns the first ancestor whose `readlink -f` equals the inspected (physical) `editRoot`. That ancestor is the path the user sees (for example `/project/def-pi/repo`), and it is the mirrored path on the destination.
+- **Logical vs physical root:** `repoProbeScript` walks up from `WorkDir` and returns the first ancestor whose `readlink -f` equals the inspected (physical) `editRoot`. That ancestor is the path the user sees (for example `/project/def-pi/repo`); it is classified against the cluster's storage roots (next bullet) to find its place on the destination.
+- **Storage roots and path mapping (replaces "mirror the same absolute path"):** clusters keep the same storage under different paths (home is `/home/leihan` on one and `/home/l/leihan` on another), so a path is never copied verbatim. `storageRootsScript` runs once per cluster (cached in `StorageRootsCache`) and prints `key|path|physical` for `$HOME`, scratch (`$SCRATCH`, `~/scratch`, `/scratch/$USER`) and every named `/project/<group>` or `~/projects/<group>` directory; numeric directories are physical project ids, not groups. Keys (`home`, `scratch`, `project/<group>`) match across clusters; the physical `readlink -f` path and the `~/projects/<group>` symlink are aliases of the same root. `ResubmitPaths.mapping` picks the root with the longest matching prefix, so `~/projects/def-pi/x` is project storage, not home, and returns `PathMapping(sourcePrefixes:destinationRoot:)`; a path outside every root is `outsideKnownRoots` (not resubmitted) and a key the destination lacks, such as an allocation the user is not in, is `missingOnDestination` (that cluster is skipped). `submitCommand` re-roots the work directory, the script and the `--chdir`/`-D`, `--output`/`-o` and `--error`/`-e` options that sit before the script; script contents and arguments after the script are never rewritten. Known limit: Slurm does not create a missing `--output` directory, so a log directory outside the copied repository must already exist on the destination.
 - **Idempotent submit:** `submitScript` first looks in `squeue` for a job whose comment is `smon-move:<uuid>` and reuses it; otherwise it runs `sbatch --parsable`. The tag is inserted *after* the user's own flags so a user `--comment` cannot override it.
 - **Unknown is not gone:** `parseSideState` returns `nil` when `squeue`/`sacct` printed an error other than "Invalid job id", so a flaky controller never ends a race with both copies queued.
 
@@ -1697,6 +1708,7 @@ private func pendingMove() -> ResubmitMove {
     move.scriptArgs = ["--lr", "1e-4"]
     move.submitLine = "sbatch -J train --array=0-99%10 /project/def-pi/repo/train.slurm --lr 1e-4"
     move.arrayRange = "0-99%10"
+    move.pathMapping = PathMapping(sourcePrefixes: ["/project/def-pi"], destinationRoot: "/project/def-pi")
     return move
 }
 
@@ -1887,16 +1899,16 @@ private func pendingMove() -> ResubmitMove {
 
 // MARK: Paths and submit command
 
-@Test func mirroredScriptPathReRootsOntoTheLogicalRoot() {
+@Test func logicalScriptPathReRootsOntoTheLogicalRoot() {
     #expect(
-        ResubmitPaths.mirroredScriptPath(
+        ResubmitPaths.logicalScriptPath(
             canonicalScript: "/lustre/project/123/repo/train.slurm",
             physicalRoot: "/lustre/project/123/repo",
             logicalRoot: "/project/def-pi/repo"
         ) == "/project/def-pi/repo/train.slurm"
     )
     #expect(
-        ResubmitPaths.mirroredScriptPath(canonicalScript: "/other/x.sh", physicalRoot: "/a", logicalRoot: "/b") == "/other/x.sh"
+        ResubmitPaths.logicalScriptPath(canonicalScript: "/other/x.sh", physicalRoot: "/a", logicalRoot: "/b") == "/other/x.sh"
     )
 }
 
@@ -1949,11 +1961,146 @@ private func pendingMove() -> ResubmitMove {
     #expect(!command.contains("--array"))
 }
 
-@Test func submitCommandNeedsTheInspectedPaths() {
+@Test func submitCommandNeedsTheInspectedPathsAndTheMapping() {
     var move = pendingMove()
     move.scriptPath = nil
-
     #expect(ResubmitPaths.submitCommand(for: move) == nil)
+
+    move = pendingMove()
+    move.pathMapping = nil
+    #expect(ResubmitPaths.submitCommand(for: move) == nil)
+}
+
+// MARK: Storage roots and path mapping
+
+private let nibiRoots = StorageRoots([
+    StorageRoot(key: "home", path: "/home/leihan"),
+    StorageRoot(key: "scratch", path: "/scratch/leihan", aliases: ["/lustre07/scratch/leihan"]),
+    StorageRoot(key: "project/def-pi", path: "/project/def-pi", aliases: ["/lustre06/project/6012345", "/home/leihan/projects/def-pi"])
+])
+
+private let tamiaRoots = StorageRoots([
+    StorageRoot(key: "home", path: "/home/l/leihan"),
+    StorageRoot(key: "scratch", path: "/scratch/l/leihan"),
+    StorageRoot(key: "project/def-pi", path: "/project/def-pi", aliases: ["/lustre09/project/6099999"])
+])
+
+private func mapped(_ path: String, from source: StorageRoots = nibiRoots, to destination: StorageRoots = tamiaRoots) -> String? {
+    guard case .success(let mapping) = ResubmitPaths.mapping(for: path, from: source, to: destination) else { return nil }
+    return mapping.apply(path)
+}
+
+@Test func storageRootsScriptListsHomeScratchAndNamedProjectDirectories() throws {
+    let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).resolvingSymlinksInPath()
+    defer { try? FileManager.default.removeItem(at: base) }
+    let home = base.appendingPathComponent("home/tester").path
+    let physical = base.appendingPathComponent("lustre/project/6012345").path
+    for directory in [home + "/projects", physical, base.path + "/lustre/project/6000000", base.path + "/lustre/scratch/tester"] {
+        try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+    }
+    try FileManager.default.createSymbolicLink(atPath: home + "/projects/def-pi", withDestinationPath: physical)
+    try FileManager.default.createSymbolicLink(atPath: home + "/projects/6000000", withDestinationPath: base.path + "/lustre/project/6000000")
+    try FileManager.default.createSymbolicLink(atPath: home + "/scratch", withDestinationPath: base.path + "/lustre/scratch/tester")
+
+    let output = try runBash("HOME='\(home)'\nSCRATCH=''\nUSER=nobody\n" + ResubmitRemote.storageRootsScript())
+    let roots = try #require(ResubmitRemote.parseStorageRoots(output))
+
+    #expect(roots.root(forKey: "home") == StorageRoot(key: "home", path: home, aliases: []))
+    #expect(roots.root(forKey: "scratch") == StorageRoot(key: "scratch", path: home + "/scratch", aliases: [base.path + "/lustre/scratch/tester"]))
+    #expect(roots.root(forKey: "project/def-pi") == StorageRoot(key: "project/def-pi", path: home + "/projects/def-pi", aliases: [physical]))
+    #expect(roots.roots.map(\.key) == ["home", "scratch", "project/def-pi"])
+}
+
+@Test func storageRootsParserKeepsEveryAliasAndNeedsAHomeAndAnEnd() throws {
+    let output = """
+    @@ROOTS
+    home|/home/l/leihan|/home/l/leihan
+    scratch|/scratch/l/leihan|/lustre07/scratch/leihan
+    project/def-pi|/project/def-pi|/lustre06/project/6012345
+    project/def-pi|/home/l/leihan/projects/def-pi|/lustre06/project/6012345
+    @@END
+    """
+
+    let roots = try #require(ResubmitRemote.parseStorageRoots(output))
+
+    #expect(roots.root(forKey: "scratch")?.aliases == ["/lustre07/scratch/leihan"])
+    #expect(roots.root(forKey: "project/def-pi") == StorageRoot(
+        key: "project/def-pi",
+        path: "/project/def-pi",
+        aliases: ["/lustre06/project/6012345", "/home/l/leihan/projects/def-pi"]
+    ))
+    #expect(ResubmitRemote.parseStorageRoots(output.replacingOccurrences(of: "@@END", with: "")) == nil)
+    #expect(ResubmitRemote.parseStorageRoots("@@ROOTS\nscratch|/scratch/l/leihan|\n@@END\n") == nil)
+}
+
+@Test func homeMapsOntoTheDestinationsHomeEvenWhenItsPathDiffers() {
+    #expect(mapped("/home/leihan/work/repo") == "/home/l/leihan/work/repo")
+    #expect(mapped("/home/leihan") == "/home/l/leihan")
+}
+
+@Test func projectAndScratchPathsKeepTheirRemainderUnderTheMatchingRoot() {
+    #expect(mapped("/project/def-pi/leihan/repo") == "/project/def-pi/leihan/repo")
+    #expect(mapped("/lustre06/project/6012345/leihan/repo") == "/project/def-pi/leihan/repo")
+    #expect(mapped("/scratch/leihan/run1") == "/scratch/l/leihan/run1")
+    #expect(mapped("/lustre07/scratch/leihan/run1") == "/scratch/l/leihan/run1")
+}
+
+@Test func theProjectsSymlinkUnderHomeCountsAsProjectStorageNotHome() {
+    #expect(mapped("/home/leihan/projects/def-pi/repo") == "/project/def-pi/repo")
+}
+
+@Test func pathsOutsideEveryKnownRootAreRejected() {
+    for path in ["/tmp/repo", "/home/leihan2/repo", "/project/def-other/repo", "/scratch/someone/repo", "relative/repo"] {
+        #expect(ResubmitPaths.mapping(for: path, from: nibiRoots, to: tamiaRoots) == .failure(.outsideKnownRoots(path)))
+    }
+}
+
+@Test func aGroupAllocationMissingOnTheDestinationIsRejected() {
+    let noProject = StorageRoots([StorageRoot(key: "home", path: "/home/l/leihan")])
+
+    #expect(
+        ResubmitPaths.mapping(for: "/project/def-pi/repo", from: nibiRoots, to: noProject) == .failure(.missingOnDestination("project/def-pi"))
+    )
+    #expect(PathMappingError.missingOnDestination("project/def-pi").message == "no project/def-pi storage on this cluster")
+}
+
+@Test func pathMappingLeavesPathsOutsideTheSourceRootAlone() throws {
+    let mapping = try #require(try? ResubmitPaths.mapping(for: "/home/leihan/repo", from: nibiRoots, to: tamiaRoots).get())
+
+    #expect(mapping.rewrite("/home/leihan/repo/x") == "/home/l/leihan/repo/x")
+    #expect(mapping.rewrite("/home/leihan2/x") == "/home/leihan2/x")
+    #expect(mapping.rewrite("/scratch/leihan/x") == "/scratch/leihan/x")
+    #expect(mapping.rewrite("logs/%j.out") == "logs/%j.out")
+}
+
+@Test func rewriteSubmitLineReRootsOnlyThePathOptionsBeforeTheScript() throws {
+    let mapping = try #require(try? ResubmitPaths.mapping(for: "/home/leihan/repo", from: nibiRoots, to: tamiaRoots).get())
+    let line = "sbatch -J train --chdir=/home/leihan/repo --output=/home/leihan/repo/logs/%j.out -e /home/leihan/err.txt -o /scratch/leihan/out.txt "
+        + "/home/leihan/repo/train.slurm -o /home/leihan/keep.txt"
+
+    let rewritten = ResubmitPaths.rewriteSubmitLine(line, using: mapping)
+
+    #expect(ShellQuoting.tokenize(rewritten) == [
+        "sbatch", "-J", "train", "--chdir=/home/l/leihan/repo", "--output=/home/l/leihan/repo/logs/%j.out",
+        "-e", "/home/l/leihan/err.txt", "-o", "/scratch/leihan/out.txt",
+        "/home/leihan/repo/train.slurm", "-o", "/home/leihan/keep.txt"
+    ])
+    #expect(ResubmitPaths.rewriteSubmitLine("sbatch --wrap='sleep 1'", using: mapping) == "sbatch --wrap='sleep 1'")
+}
+
+@Test func submitCommandMovesTheWorkDirScriptAndLogPathsOntoTheDestinationRoot() throws {
+    var move = pendingMove()
+    move.editRoot = "/home/leihan/repo"
+    move.workDir = "/home/leihan/repo/run"
+    move.scriptPath = "/home/leihan/repo/train.slurm"
+    move.submitLine = "sbatch -J train --array=0-99%10 --output=/home/leihan/repo/logs/%j.out /home/leihan/repo/train.slurm --lr 1e-4"
+    move.pathMapping = try #require(try? ResubmitPaths.mapping(for: "/home/leihan/repo", from: nibiRoots, to: tamiaRoots).get())
+
+    let command = try #require(ResubmitPaths.submitCommand(for: move))
+
+    #expect(command.contains("'--output=/home/l/leihan/repo/logs/%j.out'"))
+    #expect(command.contains("'/home/l/leihan/repo/train.slurm' '--lr' '1e-4'"))
+    #expect(!command.contains("/home/leihan/"))
 }
 
 // MARK: Real samples (Task 1 fixtures)
@@ -2092,6 +2239,102 @@ public enum SubmitResult: Equatable, Sendable {
     case error(String)
 }
 
+/// One place a cluster keeps the user's files, with every spelling of its path.
+public struct StorageRoot: Equatable, Sendable {
+    /// Matches across clusters: `home`, `scratch`, or `project/<group>` (for example `project/def-pi`).
+    public var key: String
+    /// The path the user sees: `$HOME`, the scratch directory, or `/project/<group>`.
+    public var path: String
+    /// Other paths to the same directory: its `readlink -f` result and `~/projects/<group>`.
+    public var aliases: [String]
+
+    public init(key: String, path: String, aliases: [String] = []) {
+        self.key = key
+        self.path = path
+        self.aliases = aliases
+    }
+
+    var prefixes: [String] { [path] + aliases }
+}
+
+/// Where a cluster keeps the user's files, found once per cluster over ssh.
+public struct StorageRoots: Equatable, Sendable {
+    public var roots: [StorageRoot]
+
+    public init(_ roots: [StorageRoot] = []) {
+        self.roots = roots
+    }
+
+    public func root(forKey key: String) -> StorageRoot? {
+        roots.first { $0.key == key }
+    }
+
+    /// The root containing `path`. The longest matching prefix wins, so `~/projects/def-pi/x` is project storage, not home.
+    public func root(containing path: String) -> StorageRoot? {
+        var best: (root: StorageRoot, length: Int)?
+        for root in roots {
+            for prefix in root.prefixes where ResubmitPaths.isInside(path, prefix) && prefix.count > (best?.length ?? -1) {
+                best = (root, prefix.count)
+            }
+        }
+        return best?.root
+    }
+}
+
+/// Re-roots paths from a source cluster's storage root onto the matching root of the destination
+/// (for example `/home/leihan` on one cluster becomes `/home/l/leihan` on another).
+public struct PathMapping: Codable, Equatable, Sendable {
+    public var sourcePrefixes: [String]
+    public var destinationRoot: String
+
+    public init(sourcePrefixes: [String], destinationRoot: String) {
+        self.sourcePrefixes = sourcePrefixes
+        self.destinationRoot = destinationRoot
+    }
+
+    /// `path` on the destination, or `nil` when it is not inside the source root.
+    public func apply(_ path: String) -> String? {
+        let inside = sourcePrefixes.filter { ResubmitPaths.isInside(path, $0) }
+        guard let prefix = inside.max(by: { $0.count < $1.count }) else { return nil }
+        return destinationRoot + path.dropFirst(prefix.count)
+    }
+
+    /// Like `apply`, but leaves paths outside the source root (and relative paths) unchanged.
+    public func rewrite(_ path: String) -> String {
+        apply(path) ?? path
+    }
+}
+
+public enum PathMappingError: Error, Equatable, Sendable {
+    case outsideKnownRoots(String)
+    case missingOnDestination(String)
+
+    public var message: String {
+        switch self {
+        case .outsideKnownRoots(let path):
+            return "\(path) is outside the home, project and scratch storage"
+        case .missingOnDestination(let key):
+            return "no \(key) storage on this cluster"
+        }
+    }
+}
+
+/// Remembers each cluster's storage roots, so the ssh probe runs once per cluster.
+public actor StorageRootsCache {
+    private var byCluster: [UUID: StorageRoots] = [:]
+
+    public init() {}
+
+    /// Cached roots, or a fresh probe over `transport`; `nil` when the probe output was incomplete.
+    public func roots(for config: ClusterConfig, transport: ClusterTransport, timeout: TimeInterval) async throws -> StorageRoots? {
+        if let cached = byCluster[config.id] { return cached }
+        let output = try await transport.run(ResubmitRemote.storageRootsScript(), timeout: timeout)
+        guard let roots = ResubmitRemote.parseStorageRoots(output) else { return nil }
+        byCluster[config.id] = roots
+        return roots
+    }
+}
+
 /// Remote shell script builders and parsers for the cross-cluster resubmission pipeline.
 public enum ResubmitRemote {
     private static func q(_ value: String) -> String {
@@ -2157,6 +2400,51 @@ public enum ResubmitRemote {
         guard sawEnd, let bytes, let files else { return nil }
         let text = Data(base64Encoded: scriptB64).flatMap { String(data: $0, encoding: .utf8) } ?? ""
         return RepoProbe(bytes: bytes, fileCount: files, logicalRoot: logical, scriptText: text)
+    }
+
+    // MARK: Storage roots
+
+    /// Lists `key|path|readlink -f path` for home, scratch and every project directory (`/project/<group>`, `~/projects/<group>`).
+    public static func storageRootsScript() -> String {
+        #"""
+        echo '@@ROOTS'
+        emit() { [ -d "$2" ] && echo "$1|$2|$(readlink -f "$2" 2>/dev/null)"; return 0; }
+        emit home "$HOME"
+        emit scratch "$SCRATCH"
+        emit scratch "$HOME/scratch"
+        emit scratch "/scratch/$USER"
+        for d in /project/* "$HOME"/projects/*; do
+          case "${d##*/}" in *[!0-9]*) emit "project/${d##*/}" "$d" ;; esac
+        done
+        echo '@@END'
+        """#
+    }
+
+    /// The first line for a key sets its path; later lines (and every physical path) become aliases.
+    public static func parseStorageRoots(_ output: String) -> StorageRoots? {
+        var order: [String] = []
+        var byKey: [String: StorageRoot] = [:]
+        var inRoots = false
+        var sawEnd = false
+
+        for raw in output.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line == "@@ROOTS" { inRoots = true; continue }
+            if line == "@@END" { sawEnd = true; continue }
+            let fields = line.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+            guard inRoots, fields.count == 3, fields[1].hasPrefix("/") else { continue }
+            let key = fields[0]
+            if byKey[key] == nil {
+                order.append(key)
+                byKey[key] = StorageRoot(key: key, path: fields[1])
+            }
+            for path in fields[1...] where path.hasPrefix("/") && path != byKey[key]?.path && byKey[key]?.aliases.contains(path) == false {
+                byKey[key]?.aliases.append(path)
+            }
+        }
+
+        guard sawEnd, byKey["home"] != nil else { return nil }
+        return StorageRoots(order.compactMap { byKey[$0] })
     }
 
     // MARK: Candidate probe
@@ -2347,12 +2635,51 @@ public enum ResubmitRemote {
     }
 }
 
-/// Mirrored-path and submit-command helpers.
+/// Path-mapping and submit-command helpers.
 public enum ResubmitPaths {
+    /// `true` when `path` is `prefix` or sits below it.
+    static func isInside(_ path: String, _ prefix: String) -> Bool {
+        path == prefix || path.hasPrefix(prefix + "/")
+    }
+
     /// Re-roots `canonicalScript` from the physical repo root onto the logical one.
-    public static func mirroredScriptPath(canonicalScript: String, physicalRoot: String, logicalRoot: String) -> String {
+    public static func logicalScriptPath(canonicalScript: String, physicalRoot: String, logicalRoot: String) -> String {
         guard canonicalScript.hasPrefix(physicalRoot + "/") else { return canonicalScript }
         return logicalRoot + canonicalScript.dropFirst(physicalRoot.count)
+    }
+
+    /// Maps `path` from the source cluster's storage root onto the same root of the destination.
+    public static func mapping(
+        for path: String,
+        from source: StorageRoots,
+        to destination: StorageRoots
+    ) -> Result<PathMapping, PathMappingError> {
+        guard let root = source.root(containing: path) else { return .failure(.outsideKnownRoots(path)) }
+        guard let target = destination.root(forKey: root.key) else { return .failure(.missingOnDestination(root.key)) }
+        return .success(PathMapping(sourcePrefixes: root.prefixes, destinationRoot: target.path))
+    }
+
+    /// Re-roots the path options of a submit line (`--chdir`/`-D`, `--output`/`-o`, `--error`/`-e`) that sit before the script.
+    public static func rewriteSubmitLine(_ submitLine: String, using mapping: PathMapping) -> String {
+        guard case .script(_, let scriptArgs) = SbatchCommandBuilder.extractScript(submitLine: submitLine, scontrolCommand: nil) else {
+            return submitLine
+        }
+        var tokens = ShellQuoting.tokenize(submitLine)
+        let scriptIndex = tokens.count - scriptArgs.count - 1
+        let longFlags = ["--chdir=", "--output=", "--error="]
+        let separateFlags: Set<String> = ["--chdir", "-D", "--output", "-o", "--error", "-e"]
+
+        var index = 0
+        while index < scriptIndex {
+            if let prefix = longFlags.first(where: { tokens[index].hasPrefix($0) }) {
+                tokens[index] = prefix + mapping.rewrite(String(tokens[index].dropFirst(prefix.count)))
+            } else if separateFlags.contains(tokens[index]), index + 1 < scriptIndex {
+                tokens[index + 1] = mapping.rewrite(tokens[index + 1])
+                index += 1
+            }
+            index += 1
+        }
+        return tokens.map(ShellQuoting.singleQuote).joined(separator: " ")
     }
 
     /// Extracts the value of `-a`, `--array`, or `--array=` from a submit line.
@@ -2388,20 +2715,24 @@ public enum ResubmitPaths {
         return found.sorted()
     }
 
-    /// Builds the quoted `sbatch --parsable ...` command for the copy, tagged with the move's comment.
+    /// Builds the quoted `sbatch --parsable ...` command for the copy on the destination, tagged with the move's comment.
+    /// The work directory, script and path options are re-rooted with the move's `pathMapping`.
     public static func submitCommand(for move: ResubmitMove) -> String? {
-        guard let scriptPath = move.scriptPath, let workDir = move.workDir, let editRoot = move.editRoot else {
+        guard let source = move.scriptPath, let workDir = move.workDir, let editRoot = move.editRoot,
+              let mapping = move.pathMapping
+        else {
             return nil
         }
+        let scriptPath = mapping.rewrite(source)
         let task = FailedTaskSpec(
             jobID: move.originalJobID,
             jobName: move.jobName,
             rawState: "PENDING",
             exitCode: "0:0",
-            workDir: workDir,
+            workDir: mapping.rewrite(workDir),
             canonicalScriptPath: scriptPath,
-            editRoot: editRoot,
-            submitLine: move.submitLine,
+            editRoot: mapping.rewrite(editRoot),
+            submitLine: move.submitLine.map { rewriteSubmitLine($0, using: mapping) },
             scriptArgs: move.scriptArgs,
             arrayMasterID: move.arrayRange == nil ? nil : move.originalJobID,
             arrayTaskIndex: move.arrayRange
@@ -2422,6 +2753,25 @@ public enum ResubmitPaths {
 }
 ```
 
+**Task 3 follow-up (same commit):** add the mapping to `ResubmitMove` in `Sources/SlurmMonitorCore/Resubmit/ResubmitModels.swift`. A restart must submit with the same re-rooting the transfer used, so the mapping is persisted with the move. `PathMapping` is `Codable`, so the synthesized coding keeps working and an older store file without the key still decodes (`nil`). The same edit corrects the two doc comments that still say "mirrored":
+
+```diff
+-    /// Script path under the mirrored (logical) repository root.
++    /// Script path under the logical repository root on the source cluster.
+     public var scriptPath: String?
+...
+-    /// Mirrored (logical) repository root used on both clusters.
++    /// Logical repository root on the source cluster.
+     public var editRoot: String?
+     public var workDir: String?
++    /// Re-roots source paths onto the destination cluster's matching storage root; set once a destination is chosen.
++    public var pathMapping: PathMapping?
+...
+         self.editRoot = nil
+         self.workDir = nil
++        self.pathMapping = nil
+```
+
 **Fixture gate:** the markers (`@@NOW`, `@@DISK`, …) and the `squeue -j`/`sacct -j` field lists are ours; the *content* between markers is real command output. If `fixtureSideStateOutputsParseToTheExpectedStates` fails, adjust `parseSideState` (for example the "Invalid job id" wording) to the captured text and update the matching synthetic test.
 
 - [ ] **Step 4: Run to verify it passes.**
@@ -2430,13 +2780,14 @@ public enum ResubmitPaths {
 ```bash
 swt --filter ResubmitRemoteTests
 ```
-Expected: `Test run with 23 tests in 0 suites passed` (22 synthetic + 1 fixture test).
+Expected: `Test run with 33 tests in 0 suites passed` (32 synthetic + 1 fixture test).
 
 - [ ] **Step 5: Commit.**
 
 
 ```bash
-cd "$WT" && git add Sources/SlurmMonitorCore/Resubmit/ResubmitRemote.swift Tests/SlurmMonitorCoreTests/ResubmitRemoteTests.swift \
+cd "$WT" && git add Sources/SlurmMonitorCore/Resubmit/ResubmitRemote.swift Sources/SlurmMonitorCore/Resubmit/ResubmitModels.swift \
+  Tests/SlurmMonitorCoreTests/ResubmitRemoteTests.swift \
   && git commit -m "feat(resubmit): add remote probe, submit, cancel, and side-state scripts with parsers"
 ```
 
@@ -2449,14 +2800,14 @@ cd "$WT" && git add Sources/SlurmMonitorCore/Resubmit/ResubmitRemote.swift Tests
 - Create: `Tests/SlurmMonitorCoreTests/TargetPickerTests.swift`
 
 **Interfaces:**
-- Consumes: `ClusterView`, `ClusterStatus`, `ClusterConfig`, `ConnectionChain(_:).firstUsable()`, `ClusterTransport.run(_:timeout:)` (existing); `GlobusCollections` (Task 5); `ResubmitRemote.candidateProbeScript/parseCandidateProbe`, `TestOnlyRequest` (Task 6); `DiskUsageReportParser.row(for:in:)` (Task 4); `FakeTransport` (existing).
+- Consumes: `ClusterView`, `ClusterStatus`, `ClusterConfig`, `ConnectionChain(_:).firstUsable()`, `ClusterTransport.run(_:timeout:)` (existing); `GlobusCollections` (Task 5); `ResubmitRemote.candidateProbeScript/parseCandidateProbe`, `TestOnlyRequest`, `StorageRoots`, `StorageRootsCache`, `PathMapping`, `ResubmitPaths.mapping` (Task 6); `DiskUsageReportParser.row(for:in:)` (Task 4); `FakeTransport` (existing).
 - Produces:
-  - `struct PickRequest` (`destinationPath`, `repoBytes`, `repoFiles`, `test: TestOnlyRequest`)
-  - `struct TargetSelection` (`cluster`, `collectionID`, `estimatedWait`, `freeBytes`)
+  - `struct PickRequest` (`sourcePath`, `sourceRoots`, `repoBytes`, `repoFiles`, `test: TestOnlyRequest`)
+  - `struct TargetSelection` (`cluster`, `collectionID`, `destinationPath`, `mapping`, `estimatedWait`, `freeBytes`)
   - `struct TargetPickError: Error` (`reasons`, `summary`)
   - `struct TargetPicker: Sendable` with `pick(request:source:clusters:) async -> Result<TargetSelection, TargetPickError>`
 
-Rules implemented (spec §5.5): candidates are enabled, `.live`, not the source, and have a Globus collection; each runs one combined probe (path check, `diskusage_report`, `sbatch --test-only`); a candidate must have free space ≥ repo size + 1 GiB **and** free files ≥ repo files + 1,000; rank by shortest wait, then most free space, then name. Nothing is created on a candidate during picking.
+Rules implemented (spec §5.5): candidates are enabled, `.live`, not the source, and have a Globus collection; each reads its storage roots (cached per cluster) and maps the repository path onto the matching root (no matching root, such as a missing group allocation, skips it), then runs one combined probe for the *mapped* path (path check, `diskusage_report`, `sbatch --test-only`); a candidate must have free space ≥ repo size + 1 GiB **and** free files ≥ repo files + 1,000; rank by shortest wait, then most free space, then name. Nothing is created on a candidate during picking.
 
 - [ ] **Step 1: Write the failing tests.** Create `Tests/SlurmMonitorCoreTests/TargetPickerTests.swift`:
 
@@ -2476,6 +2827,7 @@ private struct Candidate {
     var path = "EXISTS"
     var disk = "/project (group def-pi)   100GB/1TB   10/1000k"
     var testOnly = "sbatch: Job 1 to start at 2026-12-05T12:00:00 using 1 processors on nodes n1 in partition p"
+    var roots = "home|/home/t/tester|\nproject/def-pi|/project/def-pi|"
 }
 
 private func probeOutput(_ candidate: Candidate) -> String {
@@ -2511,7 +2863,8 @@ private func rig(_ candidates: [Candidate], collections: [String: String]? = nil
         )
         views.append(ClusterView(config: config, status: candidate.status))
         let output = probeOutput(candidate)
-        transports[config.id] = FakeTransport(runHandler: { _, _ in output })
+        let roots = "@@ROOTS\n\(candidate.roots)\n@@END\n"
+        transports[config.id] = FakeTransport(runHandler: { script, _ in script.contains("@@ROOTS") ? roots : output })
     }
     let mapping = collections ?? Dictionary(uniqueKeysWithValues: (candidates + [Candidate(name: "source")]).map { ($0.name, "col-\($0.name)") })
     let lookup = transports
@@ -2523,7 +2876,11 @@ private func rig(_ candidates: [Candidate], collections: [String: String]? = nil
     return Rig(views: views, picker: picker, source: source)
 }
 
-private let request = PickRequest(destinationPath: repoPath, repoBytes: 1_000_000, repoFiles: 100, test: TestOnlyRequest())
+private let sourceRoots = StorageRoots([
+    StorageRoot(key: "home", path: "/home/tester"),
+    StorageRoot(key: "project/def-pi", path: "/project/def-pi")
+])
+private let request = PickRequest(sourcePath: repoPath, sourceRoots: sourceRoots, repoBytes: 1_000_000, repoFiles: 100, test: TestOnlyRequest())
 
 @Test func pickerChoosesTheShortestWaitUsingEachClustersOwnClock() async throws {
     let rig = rig([
@@ -2536,7 +2893,24 @@ private let request = PickRequest(destinationPath: repoPath, repoBytes: 1_000_00
 
     #expect(selection.cluster.name == "beta")
     #expect(selection.collectionID == "col-beta")
+    #expect(selection.destinationPath == repoPath)
     #expect(selection.estimatedWait == 3_600)
+}
+
+@Test func pickerMapsTheRepositoryOntoTheCandidatesMatchingRoot() async throws {
+    let rig = rig([Candidate(name: "alpha", disk: "/home (user tester)   1GB/50GB   10/500k")])
+    let homeRequest = PickRequest(
+        sourcePath: "/home/tester/repo",
+        sourceRoots: sourceRoots,
+        repoBytes: 1_000_000,
+        repoFiles: 100,
+        test: TestOnlyRequest()
+    )
+
+    let selection = try await rig.picker.pick(request: homeRequest, source: rig.source, clusters: rig.views).get()
+
+    #expect(selection.destinationPath == "/home/t/tester/repo")
+    #expect(selection.mapping.apply("/home/tester/repo/run") == "/home/t/tester/repo/run")
 }
 
 @Test func pickerBreaksTiesWithTheMostFreeSpace() async throws {
@@ -2560,9 +2934,11 @@ private let request = PickRequest(destinationPath: repoPath, repoBytes: 1_000_00
         Candidate(name: "full", disk: "/project (group def-pi)   1TB/1TB   10/1000k"),
         Candidate(name: "toomanyfiles", disk: "/project (group def-pi)   1GB/1TB   999999/1000k"),
         Candidate(name: "nodisk", disk: "/scratch (user tester)   1GB/1TB   1/1000k"),
-        Candidate(name: "rejected", testOnly: "sbatch: error: Invalid account")
+        Candidate(name: "rejected", testOnly: "sbatch: error: Invalid account"),
+        Candidate(name: "noallocation", roots: "home|/home/t/tester|")
     ], collections: [
-        "offline": "c", "disabled": "c", "blocked": "c", "full": "c", "toomanyfiles": "c", "nodisk": "c", "rejected": "c"
+        "offline": "c", "disabled": "c", "blocked": "c", "full": "c", "toomanyfiles": "c", "nodisk": "c", "rejected": "c",
+        "noallocation": "c"
     ])
 
     let result = await rig.picker.pick(request: request, source: rig.source, clusters: rig.views)
@@ -2570,6 +2946,7 @@ private let request = PickRequest(destinationPath: repoPath, repoBytes: 1_000_00
     #expect(result.failureValue?.reasons.sorted() == [
         "blocked: cannot create /project/def-pi/repo",
         "full: not enough free space",
+        "noallocation: no project/def-pi storage on this cluster",
         "nocollection: no Globus collection configured",
         "nodisk: no diskusage_report row covers /project/def-pi/repo",
         "offline: not logged in",
@@ -2620,13 +2997,16 @@ import Foundation
 
 /// What the picker needs to know about the job being moved.
 public struct PickRequest: Equatable, Sendable {
-    public var destinationPath: String
+    /// The repository root on the source cluster, and where that cluster keeps the user's files.
+    public var sourcePath: String
+    public var sourceRoots: StorageRoots
     public var repoBytes: Int64
     public var repoFiles: Int
     public var test: TestOnlyRequest
 
-    public init(destinationPath: String, repoBytes: Int64, repoFiles: Int, test: TestOnlyRequest) {
-        self.destinationPath = destinationPath
+    public init(sourcePath: String, sourceRoots: StorageRoots, repoBytes: Int64, repoFiles: Int, test: TestOnlyRequest) {
+        self.sourcePath = sourcePath
+        self.sourceRoots = sourceRoots
         self.repoBytes = repoBytes
         self.repoFiles = repoFiles
         self.test = test
@@ -2636,6 +3016,9 @@ public struct PickRequest: Equatable, Sendable {
 public struct TargetSelection: Equatable, Sendable {
     public var cluster: ClusterConfig
     public var collectionID: String
+    /// The repository root on the destination, and the mapping that produced it.
+    public var destinationPath: String
+    public var mapping: PathMapping
     /// Slurm's estimated wait: `--test-only` start minus the cluster's own clock.
     public var estimatedWait: TimeInterval
     public var freeBytes: Double
@@ -2657,6 +3040,7 @@ public struct TargetPicker: Sendable {
 
     private let transports: @Sendable (ClusterConfig) -> [ClusterTransport]
     private let collections: GlobusCollections
+    private let rootsCache: StorageRootsCache
     private let marginBytes: Double
     private let marginFiles: Int
     private let timeout: TimeInterval
@@ -2665,6 +3049,7 @@ public struct TargetPicker: Sendable {
     public init(
         transports: @escaping @Sendable (ClusterConfig) -> [ClusterTransport],
         collections: GlobusCollections,
+        rootsCache: StorageRootsCache = StorageRootsCache(),
         marginBytes: Double = TargetPicker.defaultMarginBytes,
         marginFiles: Int = TargetPicker.defaultMarginFiles,
         timeout: TimeInterval = 90,
@@ -2672,6 +3057,7 @@ public struct TargetPicker: Sendable {
     ) {
         self.transports = transports
         self.collections = collections
+        self.rootsCache = rootsCache
         self.marginBytes = marginBytes
         self.marginFiles = marginFiles
         self.timeout = timeout
@@ -2726,8 +3112,26 @@ public struct TargetPicker: Sendable {
             return .failure(Skip(reason: "not reachable"))
         }
 
+        let roots: StorageRoots
+        do {
+            guard let found = try await rootsCache.roots(for: config, transport: transport, timeout: timeout) else {
+                return .failure(Skip(reason: "storage probe output was incomplete"))
+            }
+            roots = found
+        } catch {
+            return .failure(Skip(reason: "probe failed (\(error))"))
+        }
+        let mapping: PathMapping
+        switch ResubmitPaths.mapping(for: request.sourcePath, from: request.sourceRoots, to: roots) {
+        case .success(let found):
+            mapping = found
+        case .failure(let error):
+            return .failure(Skip(reason: error.message))
+        }
+        let destinationPath = mapping.rewrite(request.sourcePath)
+
         let script = ResubmitRemote.candidateProbeScript(
-            destinationPath: request.destinationPath,
+            destinationPath: destinationPath,
             request: request.test
         )
         let output: String
@@ -2741,10 +3145,10 @@ public struct TargetPicker: Sendable {
         }
 
         if probe.path == .blocked {
-            return .failure(Skip(reason: "cannot create \(request.destinationPath)"))
+            return .failure(Skip(reason: "cannot create \(destinationPath)"))
         }
-        guard let row = DiskUsageReportParser.row(for: request.destinationPath, in: probe.disk) else {
-            return .failure(Skip(reason: "no diskusage_report row covers \(request.destinationPath)"))
+        guard let row = DiskUsageReportParser.row(for: destinationPath, in: probe.disk) else {
+            return .failure(Skip(reason: "no diskusage_report row covers \(destinationPath)"))
         }
         if row.freeBytes < Double(request.repoBytes) + marginBytes {
             return .failure(Skip(reason: "not enough free space"))
@@ -2762,6 +3166,8 @@ public struct TargetPicker: Sendable {
                 TargetSelection(
                     cluster: config,
                     collectionID: collectionID,
+                    destinationPath: destinationPath,
+                    mapping: mapping,
                     estimatedWait: wait,
                     freeBytes: row.freeBytes
                 )
@@ -3103,9 +3509,9 @@ cd "$WT" && git add Sources/SlurmMonitorCore/Resubmit/ResubmitEligibility.swift 
 
 Pipeline and failure rules implemented here (spec §5.3–§5.7, §5.9, §5.10):
 - `reconcile` first advances every non-terminal move, then (feature on) checks the Globus session and starts a move for each newly eligible job. A re-entrancy guard makes a double refresh harmless.
-- `runStart`: inspect (pending id wrapped in an `EndedJob`) → repository probe (size, logical root, script text) → warn about paths outside the repo (notification only, move continues) → `TargetPicker` → `mkdir -p` on the destination → **one** `globus transfer`. The task id is saved immediately after Globus accepts it. A move that finds another `.transferring` move targeting the same destination tree waits (spec §5.3 serialization).
+- `runStart`: inspect (pending id wrapped in an `EndedJob`) → repository probe (size, logical root, script text) → classify the logical root against the source cluster's storage roots (outside every root: the move fails and nothing is resubmitted) → `TargetPicker` (maps the path onto each candidate) → warn about script-body paths the mapping would not carry (notification only, move continues) → `mkdir -p` on the mapped destination path → **one** `globus transfer` from the source path to the mapped path. The task id is saved immediately after Globus accepts it. A move that finds another `.transferring` move targeting the same destination tree waits (spec §5.3 serialization).
 - Transient transport trouble (`ClusterError`, an unreachable cluster, a probe that was cut off) leaves the move where it is and retries on the next reconcile. Real answers (ineligible job, no qualifying cluster, Globus failure, rejected `sbatch`) fail the move: macOS notification always, email only when `settings.shouldEmailResubmitFailures`.
-- `runTransfer`: succeeded → submit; failed → fail; no progress for `stallWindow` → cancel the task and fail; an expired session or missing CLI mid-transfer fails with the Globus message. `runSubmit` runs the idempotent submit script from the original `WorkDir`, records the copy job id, and enters `.racing`. Racing and cancelling are Task 10, so `.racing`/`.cancellingLoser` moves are left alone for now.
+- `runTransfer`: succeeded → submit; failed → fail; no progress for `stallWindow` → cancel the task and fail; an expired session or missing CLI mid-transfer fails with the Globus message. `runSubmit` runs the idempotent submit script from the mapped `WorkDir` (the move's saved `pathMapping`), records the copy job id, and enters `.racing`. Racing and cancelling are Task 10, so `.racing`/`.cancellingLoser` moves are left alone for now.
 
 - [ ] **Step 1: Write the failing tests.** Create the shared test support `Tests/SlurmMonitorCoreTests/ResubmitRig.swift`:
 
@@ -3275,6 +3681,8 @@ final class ResubmitWorld: @unchecked Sendable {
         var submitOutput = "@@JOB 555"
         var testOnly = "sbatch: Job 1 to start at 2026-12-05T12:00:00 using 1 processors on nodes n1 in partition p"
         var scriptText = "#!/bin/bash\npython /project/def-pi/repo/train.py\n"
+        var sourceRoots = "home|/home/tester|/home/tester\nproject/def-pi|/project/def-pi|/lustre/project/123"
+        var destinationRoots = "home|/home/t/tester|/home/t/tester\nproject/def-pi|/project/def-pi|/lustre/project/456"
         var scancels: [String] = []
         var submitScripts: [String] = []
     }
@@ -3362,6 +3770,7 @@ final class ResubmitRig {
         let sourceName = source.name
         let destinationName = destination.name
         sourceTransport = FakeTransport(runHandler: { script, _ in
+            if script.contains("@@ROOTS") { return "@@ROOTS\n\(world.read(\.sourceRoots))\n@@END\n" }
             if script.contains("@@SCONTROL") { return inspectorMetadata() }
             if script.contains("_slurm_inspect_target") { return inspectorContext() }
             if script.contains("@@REPO") { return repoProbe(world.read(\.scriptText)) }
@@ -3373,6 +3782,7 @@ final class ResubmitRig {
             return ""
         })
         destinationTransport = FakeTransport(runHandler: { script, _ in
+            if script.contains("@@ROOTS") { return "@@ROOTS\n\(world.read(\.destinationRoots))\n@@END\n" }
             if script.contains("@@TESTONLY") {
                 return "@@NOW\n2026-12-05T10:00:00\n@@PATH\nCREATABLE\n@@DISK\n/project (group def-pi)   100GB/1TB   10/1000k\n@@TESTONLY\n\(world.read(\.testOnly))\n@@END\n"
             }
@@ -3510,7 +3920,7 @@ import Testing
 }
 
 @MainActor
-@Test func coordinatorStartsOneTransferOfTheMirroredRepository() async throws {
+@Test func coordinatorStartsOneTransferOfTheRepository() async throws {
     let rig = ResubmitRig()
     defer { rig.cleanUp() }
     let coordinator = rig.makeCoordinator()
@@ -3541,6 +3951,60 @@ import Testing
 }
 
 @MainActor
+@Test func coordinatorTransfersToTheDestinationsMatchingStorageRootAndSubmitsThere() async throws {
+    let rig = ResubmitRig()
+    defer { rig.cleanUp() }
+    rig.world.set(\.destinationRoots, "home|/home/t/tester|\nproject/def-pi|/project/6099999/def-pi|")
+    let coordinator = rig.makeCoordinator()
+
+    await coordinator.reconcile(clusters: rig.views(), settings: resubmitOn)
+    rig.globus.taskResult = .success(.succeeded)
+    await coordinator.reconcile(clusters: rig.views(), settings: resubmitOn)
+
+    let move = try #require(coordinator.moves.first)
+    #expect(move.step == .racing)
+    #expect(move.editRoot == "/project/def-pi/repo")
+    #expect(rig.globus.starts.first?.source.path == "/project/def-pi/repo")
+    #expect(rig.globus.starts.first?.destination.path == "/project/6099999/def-pi/repo")
+    #expect(rig.destinationTransport.scripts.contains { $0.contains("mkdir -p '/project/6099999/def-pi/repo'") })
+    let script = try #require(rig.world.read(\.submitScripts).first)
+    #expect(script.contains("cd '/project/6099999/def-pi/repo/run'"))
+    #expect(script.contains("'/project/6099999/def-pi/repo/train.slurm' '--lr' '1e-4'"))
+    #expect(move.warning?.contains("/project/def-pi/repo/train.py") == true)
+}
+
+@MainActor
+@Test func coordinatorRefusesARepositoryOutsideEveryStorageRoot() async throws {
+    let rig = ResubmitRig()
+    defer { rig.cleanUp() }
+    rig.world.set(\.sourceRoots, "home|/home/tester|/home/tester")
+    let coordinator = rig.makeCoordinator()
+
+    await coordinator.reconcile(clusters: rig.views(), settings: resubmitOn)
+
+    let move = try #require(coordinator.moves.first)
+    #expect(move.step == .failed)
+    #expect(move.lastError == "/project/def-pi/repo is outside the home, project and scratch storage of rorqual, so the job is not resubmitted")
+    #expect(rig.globus.starts.isEmpty)
+    #expect(rig.notes.items.map(\.title) == ["Resubmission failed"])
+}
+
+@MainActor
+@Test func coordinatorSkipsAClusterWithoutTheGroupAllocation() async throws {
+    let rig = ResubmitRig()
+    defer { rig.cleanUp() }
+    rig.world.set(\.destinationRoots, "home|/home/t/tester|")
+    let coordinator = rig.makeCoordinator()
+
+    await coordinator.reconcile(clusters: rig.views(), settings: resubmitOn)
+
+    let move = try #require(coordinator.moves.first)
+    #expect(move.step == .failed)
+    #expect(move.lastError == "nibi: no project/def-pi storage on this cluster")
+    #expect(rig.globus.starts.isEmpty)
+}
+
+@MainActor
 @Test func coordinatorWarnsAboutScriptPathsOutsideTheRepositoryButStillMoves() async throws {
     let rig = ResubmitRig()
     defer { rig.cleanUp() }
@@ -3552,7 +4016,7 @@ import Testing
     let move = try #require(coordinator.moves.first)
     #expect(move.step == .transferring)
     #expect(move.warning?.contains("/project/def-pi/shared/data.csv") == true)
-    #expect(rig.notes.items.map(\.title) == ["Resubmission: paths outside the repository"])
+    #expect(rig.notes.items.map(\.title) == ["Resubmission: script paths may not exist on the destination"])
 }
 
 @MainActor
@@ -3787,6 +4251,7 @@ import Testing
     other.destinationClusterID = rig.destination.id
     other.destinationClusterName = "nibi"
     other.editRoot = "/project/def-pi/repo"
+    other.pathMapping = PathMapping(sourcePrefixes: ["/project/def-pi"], destinationRoot: "/project/def-pi")
     other.globusTaskID = "other-task"
     try rig.store.save(PersistedResubmitState(moves: [other]), now: rig.clock.now)
     let coordinator = rig.makeCoordinator()
@@ -3838,6 +4303,7 @@ public final class ResubmitCoordinator: ObservableObject {
     private let now: @Sendable () -> Date
     private let waitOverride: TimeInterval?
     private let stallWindow: TimeInterval
+    private let rootsCache = StorageRootsCache()
 
     private var settings = AppSettings()
     private var isReconciling = false
@@ -4012,16 +4478,31 @@ public final class ResubmitCoordinator: ObservableObject {
         }
 
         let logicalRoot = probe.logicalRoot ?? spec.editRoot
-        let outside = ResubmitPaths.outsidePaths(inScript: probe.scriptText, roots: [spec.editRoot, logicalRoot])
-        let workDirOutside = !(spec.workDir == logicalRoot || spec.workDir.hasPrefix(logicalRoot + "/")
-            || spec.workDir == spec.editRoot || spec.workDir.hasPrefix(spec.editRoot + "/"))
-        var warnings = outside
-        if workDirOutside { warnings.append(spec.workDir) }
+
+        // Only a repository under the home, project or scratch storage can be mapped onto another cluster.
+        let sourceRoots: StorageRoots
+        do {
+            guard let found = try await rootsCache.roots(for: source.config, transport: sourceTransport, timeout: Self.remoteTimeout) else {
+                await fail(id, step: "inspect", error: "Storage locations on \(source.config.name) could not be read")
+                return
+            }
+            sourceRoots = found
+        } catch is ClusterError {
+            return
+        } catch {
+            await fail(id, step: "inspect", error: "\(error)")
+            return
+        }
+        guard sourceRoots.root(containing: logicalRoot) != nil else {
+            let outside = PathMappingError.outsideKnownRoots(logicalRoot).message
+            await fail(id, step: "inspect", error: "\(outside) of \(source.config.name), so the job is not resubmitted")
+            return
+        }
 
         update(id) {
             $0.editRoot = logicalRoot
             $0.workDir = spec.workDir
-            $0.scriptPath = ResubmitPaths.mirroredScriptPath(
+            $0.scriptPath = ResubmitPaths.logicalScriptPath(
                 canonicalScript: spec.canonicalScriptPath,
                 physicalRoot: spec.editRoot,
                 logicalRoot: logicalRoot
@@ -4030,20 +4511,15 @@ public final class ResubmitCoordinator: ObservableObject {
             $0.scriptArgs = spec.scriptArgs
             $0.arrayRange = ResubmitPaths.arrayRange(fromSubmitLine: spec.submitLine)
             $0.step = .picking
-            if !warnings.isEmpty {
-                $0.warning = "Only the repository is copied; these paths are outside it: " + warnings.joined(separator: ", ")
-            }
-        }
-        if let warning = self.move(id)?.warning {
-            notifier(AutoDebugNotification(title: "Resubmission: paths outside the repository", body: "\(move.jobName): \(warning)"))
         }
 
         // 2. Pick the destination cluster.
-        let picker = TargetPicker(transports: transports, collections: collections(), now: now)
+        let picker = TargetPicker(transports: transports, collections: collections(), rootsCache: rootsCache, now: now)
         let selection: TargetSelection
         switch await picker.pick(
             request: PickRequest(
-                destinationPath: logicalRoot,
+                sourcePath: logicalRoot,
+                sourceRoots: sourceRoots,
                 repoBytes: probe.bytes,
                 repoFiles: probe.fileCount,
                 test: TestOnlyRequest(job: representative)
@@ -4057,25 +4533,41 @@ public final class ResubmitCoordinator: ObservableObject {
             await fail(id, step: "choose cluster", error: error.summary)
             return
         }
+
+        // Script bodies are not rewritten: absolute paths the mapping would change, or outside the repository, may not exist there.
+        let unchanged = selection.mapping.apply(logicalRoot) == logicalRoot
+        var warnings = ResubmitPaths.outsidePaths(inScript: probe.scriptText, roots: unchanged ? [spec.editRoot, logicalRoot] : [])
+        let workDirOutside = !(spec.workDir == logicalRoot || spec.workDir.hasPrefix(logicalRoot + "/")
+            || spec.workDir == spec.editRoot || spec.workDir.hasPrefix(spec.editRoot + "/"))
+        if workDirOutside { warnings.append(spec.workDir) }
+
         update(id) {
             $0.destinationClusterID = selection.cluster.id
             $0.destinationClusterName = selection.cluster.name
+            $0.pathMapping = selection.mapping
+            if !warnings.isEmpty {
+                $0.warning = "Script paths are not rewritten; these may not exist on \(selection.cluster.name): " + warnings.joined(separator: ", ")
+            }
+        }
+        if let warning = self.move(id)?.warning {
+            notifier(AutoDebugNotification(title: "Resubmission: script paths may not exist on the destination", body: "\(move.jobName): \(warning)"))
         }
 
         // Two moves for the same destination tree must not run Globus tasks at the same time; wait for the other one.
         let destinationBusy = moves.contains {
             $0.id != id && $0.step == .transferring
-                && $0.destinationClusterID == selection.cluster.id && $0.editRoot == logicalRoot
+                && $0.destinationClusterID == selection.cluster.id
+                && $0.pathMapping?.apply($0.editRoot ?? "") == selection.destinationPath
         }
         if destinationBusy { return }
 
-        // 3. Create the mirrored directory, then start exactly one Globus transfer.
+        // 3. Create the mapped directory, then start exactly one Globus transfer.
         guard let destTransport = await usableTransport(for: selection.cluster) else {
             await fail(id, step: "prepare destination", error: "\(selection.cluster.name) became unreachable")
             return
         }
         do {
-            let output = try await destTransport.run(ResubmitRemote.mkdirScript(path: logicalRoot), timeout: Self.remoteTimeout)
+            let output = try await destTransport.run(ResubmitRemote.mkdirScript(path: selection.destinationPath), timeout: Self.remoteTimeout)
             if case .failure(let error) = ResubmitRemote.parseOK(output) {
                 await fail(id, step: "prepare destination", error: error.message)
                 return
@@ -4088,7 +4580,7 @@ public final class ResubmitCoordinator: ObservableObject {
         let label = "smon-\(move.id.uuidString.lowercased())"
         switch await globus.startTransfer(
             source: GlobusEndpointPath(collectionID: sourceCollection, path: logicalRoot),
-            destination: GlobusEndpointPath(collectionID: selection.collectionID, path: logicalRoot),
+            destination: GlobusEndpointPath(collectionID: selection.collectionID, path: selection.destinationPath),
             label: label
         ) {
         case .success(let taskID):
@@ -4156,12 +4648,14 @@ public final class ResubmitCoordinator: ObservableObject {
             return
         }
         guard let transport = await usableTransport(for: destination.config) else { return }
-        guard let command = ResubmitPaths.submitCommand(for: move), let workDir = move.workDir else {
+        guard let command = ResubmitPaths.submitCommand(for: move), let workDir = move.workDir,
+              let mapping = move.pathMapping
+        else {
             await fail(id, step: "submit", error: "Could not rebuild the sbatch command")
             return
         }
 
-        let script = ResubmitRemote.submitScript(workDir: workDir, command: command, commentTag: move.commentTag)
+        let script = ResubmitRemote.submitScript(workDir: mapping.rewrite(workDir), command: command, commentTag: move.commentTag)
         let output: String
         do {
             output = try await transport.run(script, timeout: Self.remoteTimeout)
@@ -4251,7 +4745,7 @@ Why this shape: one `update(_:_:)` helper stamps `updatedAt` and persists after 
 ```bash
 swt --filter ResubmitCoordinatorTests
 ```
-Expected: `Test run with 18 tests in 0 suites passed`.
+Expected: `Test run with 21 tests in 0 suites passed`.
 
 - [ ] **Step 5: Commit.**
 
@@ -4623,7 +5117,7 @@ with
 swt --filter ResubmitRaceTests
 swt --filter ResubmitCoordinatorTests
 ```
-Expected: `Test run with 12 tests in 0 suites passed` for `ResubmitRaceTests`, and `Test run with 18 tests in 0 suites passed` for `ResubmitCoordinatorTests` (unchanged).
+Expected: `Test run with 12 tests in 0 suites passed` for `ResubmitRaceTests`, and `Test run with 21 tests in 0 suites passed` for `ResubmitCoordinatorTests` (unchanged).
 
 - [ ] **Step 5: Commit.**
 
@@ -4727,7 +5221,7 @@ Expected: FAIL to compile (`value of type 'ResubmitCoordinator' has no member 'r
 ```bash
 swt --filter ResubmitCoordinatorTests
 ```
-Expected: `Test run with 21 tests in 0 suites passed`.
+Expected: `Test run with 24 tests in 0 suites passed`.
 
 - [ ] **Step 5: Wire `AppPaths` and `AppEnvironment`.** All edits are in `Sources/SlurmMonitorApp/AppEnvironment.swift`.
 
@@ -5229,7 +5723,7 @@ Requirements: the [Globus CLI](https://docs.globus.org/cli/) on your Mac, `globu
 
     {"collections": {"rorqual": "<collection-uuid>", "nibi": "<collection-uuid>"}}
 
-Only the job's repository (or script folder) is copied, to the same absolute path on the destination, and existing destination files are never deleted. Moves only run while the app is open and your Mac is awake. To test with a short wait, launch the app with `SLURM_MONITOR_RESUBMIT_WAIT_SECONDS=60`.
+Only the job's repository (or script folder) is copied, to the matching folder on the destination (the same home, project or scratch location, re-rooted for that cluster, so `/home/leihan/x` becomes `/home/l/leihan/x` where home differs; a repository outside those locations is not resubmitted), and existing destination files are never deleted. Moves only run while the app is open and your Mac is awake. To test with a short wait, launch the app with `SLURM_MONITOR_RESUBMIT_WAIT_SECONDS=60`.
 ```
 
 - [ ] **Step 2: Run the whole suite.**
@@ -5238,7 +5732,7 @@ Only the job's repository (or script folder) is copied, to the same absolute pat
 ```bash
 swt
 ```
-Expected: every test passes, including all existing suites; the new files add 110 Swift Testing tests (5 + 6 + 11 + 13 + 23 + 5 + 11 + 21 + 12 + 2 added to `ResubmitModelsTests` + 1 added to `ClusterStoreTests`), and the run ends with `✔ Test run with N tests in M suites passed`.
+Expected: every test passes, including all existing suites; the new files add 124 Swift Testing tests (5 + 6 + 11 + 13 + 33 + 6 + 11 + 24 + 12 + 2 added to `ResubmitModelsTests` + 1 added to `ClusterStoreTests`), and the run ends with `✔ Test run with N tests in M suites passed`.
 
 - [ ] **Step 3: Build the app target and check for new warnings.**
 
@@ -5258,9 +5752,9 @@ cd "$WT" && git add README.md && git commit -m "docs: document cross-cluster res
 - [ ] **Step 5 (MANUAL, Yu Chu): end-to-end check on real clusters** (spec §6). Use a small test repo and a cheap job.
   1. In Settings, click **Sign in** under Cross-cluster resubmission and confirm the status reads "Signed in". Confirm `~/.slurm-monitor/globus-collections.json` has entries for two clusters that are both `Live` in the app.
   2. Quit the app and relaunch it from Terminal with a short wait: `SLURM_MONITOR_RESUBMIT_WAIT_SECONDS=120 open -n "build/Slurm Monitor.app"` (or `SLURM_MONITOR_RESUBMIT_WAIT_SECONDS=120 swift run SlurmMonitorApp`). Turn **Automatic job resubmission** on.
-  3. On the source cluster submit a cheap job from a small git repo that will pend (for example `sbatch --hold --time=0-00:05:00 --wrap='sleep 60'` from inside the repo, then release it with `scontrol release <id>` only if you want it to run). Within about two minutes after refresh the Jobs tab should show "Moving to <cluster> · transferring". Confirm the repo appears at the same absolute path on the destination, then that the copy is queued there (`squeue -u $USER`, comment starts with `smon-move:`), and that the Jobs tab shows "queued on both".
+  3. On the source cluster submit a cheap job from a small git repo that will pend (for example `sbatch --hold --time=0-00:05:00 --wrap='sleep 60'` from inside the repo, then release it with `scontrol release <id>` only if you want it to run). Within about two minutes after refresh the Jobs tab should show "Moving to <cluster> · transferring". Confirm the repo appears at the mapped path on the destination (same remainder under the destination's home, project or scratch root), then that the copy is queued there (`squeue -u $USER`, comment starts with `smon-move:`), and that the Jobs tab shows "queued on both".
   4. Release or let one side start and confirm the other is cancelled (`scancel` fires; the badge reads "Move finished").
-  5. Repeat with a 2-task array (`--array=0-1`) and once with a script that reads a path outside the repo (expect the orange "outside the repository" warning and a notification, no failure).
+  5. Repeat with a 2-task array (`--array=0-1`) and once with a script that reads an absolute path outside the repo (expect the orange "Script paths are not rewritten" warning and a notification, no failure). Also try a repository under `/tmp` (expect "Resubmission failed": outside the home, project and scratch storage) and, if one cluster has a different home path, a repository under your home.
   6. Force a failure: click **Sign out** equivalent by running `globus logout`, wait for the next refresh, and confirm the "Automatic resubmission is paused" notification and that the original job is still pending. Also try a destination whose collection ID is missing and confirm the "Resubmission failed" notification (and the email if you enabled it).
   7. Click **Cancel move** on a move that is transferring and on one that is queued on both sides; confirm the original stays queued and only the copy is cancelled.
 
@@ -5275,10 +5769,10 @@ cd "$WT" && git add README.md && git commit -m "docs: document cross-cluster res
 | §5.1 Settings fields, picker, checkbox, Globus sign-in, notify-once | Task 2 (fields), Task 9 (`notifyGlobusIssue`), Task 11 (hooks), Task 12 (UI) |
 | §5.2 components | Tasks 3–10 (`ResubmitStore`, `GlobusTransfer`, `TargetPicker`, `ResubmitCoordinator`), 11–13 (app) |
 | §5.3 eligibility, one-move rule, same-destination serialization | Task 8 (rules), Task 9 (`destinationBusy` test) |
-| §5.4 inspect, outside-path warning, `.git` included | Task 6 (`outsidePaths`, `repoProbeScript`), Task 9 |
-| §5.5 target choice | Task 7 (+ Task 6 probe script) |
+| §5.4 inspect, storage-root classification, script-path warning, `.git` included | Task 6 (`outsidePaths`, `repoProbeScript`, `storageRootsScript`, `ResubmitPaths.mapping`), Task 9 |
+| §5.5 target choice (including the mapped path and allocation check) | Task 7 (+ Task 6 probe scripts) |
 | §5.6 transfer, task id persisted, stall window, no delete | Task 5 (args), Task 9 (stall, session expiry, restart) |
-| §5.7 submit from same `WorkDir`, full array range | Task 6 (`submitCommand`), Task 9 |
+| §5.7 submit from the mapped `WorkDir`, full array range, re-rooted `--chdir`/`--output`/`--error` | Task 6 (`submitCommand`, `rewriteSubmitLine`), Task 9 |
 | §5.8 race and cancel, retry, notify once | Tasks 8 and 10 |
 | §5.9 failure notification/email rules | Task 9 (pipeline failures, email on/off), Task 10 (`scancel` failure) |
 | §5.10 persistence and restart | Task 3, Task 9 (restart tests), Task 6 (idempotent submit) |
@@ -5291,7 +5785,7 @@ cd "$WT" && git add README.md && git commit -m "docs: document cross-cluster res
 
 1. **Swift Testing, not XCTest.** The request and spec say XCTest; the repo and its CI use Swift Testing, so the plan follows the repo.
 2. **Array range comes from the submit line.** `--array=<range%throttle>` is read from the inspected `SubmitLine` (`ResubmitPaths.arrayRange`). A `#SBATCH --array` directive inside the script needs no help because the copied script carries it. The spec's "`ArrayTaskThrottle` from `scontrol`" is not parsed; it would only matter for an array whose range was changed with `scontrol update` after submission.
-3. **Mirrored path is the logical root.** `WorkDir` is walked upward to find the ancestor whose `readlink -f` equals the inspected `editRoot`; that ancestor (what the user sees, such as `/project/def-pi/...`) is transferred to and created on the destination. If no ancestor matches, the inspected `editRoot` is used as is.
+3. **Paths are mapped by storage root, not mirrored.** `WorkDir` is walked upward to find the ancestor whose `readlink -f` equals the inspected `editRoot`; that logical root (what the user sees, such as `/project/def-pi/...`) is classified as home, project or scratch on the source cluster and re-rooted onto the same root on the destination (home is `/home/leihan` on one cluster and `/home/l/leihan` on another). If no ancestor matches, the inspected `editRoot` is used as is. Roots are discovered over ssh and cached per cluster; a path outside every root is not resubmitted, and a cluster without the matching root (for example a group allocation) is skipped. Replaces the earlier "mirror the same absolute path" rule.
 4. **Start estimates are compared as waits.** Each candidate prints its own `date`; wait = estimated start − that clock. The spec said "earliest start"; this is the same ordering without time-zone skew.
 5. **The estimate omits `--partition`.** The dry run copies account, time, nodes, CPUs, memory, and GPUs but not the partition, because partition names differ per cluster and the spec wants each cluster judged on its own merits. The captured fixture `sbatch-test-only-ok.txt` (Task 1) must show the dry run is accepted without it; Task 4 has a fixture gate for exactly this.
 6. **Copy tagging.** The copy is submitted with `--comment=smon-move:<move uuid>` (placed after the user's own flags) so a restart can find an already-accepted job; this uses the job comment field, which a user script could normally set itself.
@@ -5301,6 +5795,7 @@ cd "$WT" && git add README.md && git commit -m "docs: document cross-cluster res
 10. **Transient errors do not fail a move.** A `ClusterError`, an unreachable destination, or a cut-off probe leaves the move at its step and retries next reconcile; only definitive answers fail it.
 11. **Quota units.** `diskusage_report` byte units are read as powers of 1024 and file counts as powers of 1000; the 1 GiB / 1,000-file margins make a 2–7% unit ambiguity harmless in practice but this should be re-checked against the captured sample.
 12. **Jobs-tab Cancel move** is shown during `.racing` only on rows whose own job is still pending; the coordinator re-checks remotely that the copy is still pending before cancelling it.
+13. **Only the submission's own paths are rewritten.** `--chdir`/`-D`, `--output`/`-o`, `--error`/`-e` and the script path are re-rooted when they point inside the source root. Script contents and script arguments are never edited; absolute paths in the script body that the mapping would change, or that lie outside the repository, produce a warning (the move continues). Slurm does not create a missing `--output` directory, so a log directory outside the copied repository must already exist on the destination.
 
 ---
 
