@@ -907,7 +907,7 @@ cd "$WT" && git add Sources/SlurmMonitorCore/Resubmit/ResubmitModels.swift Tests
   - `struct DiskUsageRow` (`mount`, `scope`, space and file counters, `freeBytes`, `freeFiles`) and `DiskUsageReportParser.parse(_:)` / `row(for:in:)`
   - test helper `ResubmitFixture.text(_:) throws -> String`
 
-**Fixture gate:** the synthetic tests pin the formats we expect (`to start at <ISO timestamp>`, `<mount> (<scope>) <used>/<quota> <files>/<files-quota>`); the three `fixture…` tests run the same parsers on your real captures. If a `fixture…` test fails after Step 4, open the fixture, adjust the parser and the synthetic expectations together, and note the change in the commit message.
+**Fixture gate:** the synthetic tests pin the formats we expect (`to start at <ISO timestamp>`, `<mount> (<scope>) <used>/<quota> <files>/<files-quota>`); the three `fixture…` tests run the same parsers on your real captures and pin their values. Applied to the real tamia captures: the rejected sample starts with a `sbatch: error: NOTE: Your memory request…` advisory, so the parser skips `NOTE:` lines and reports `allocation failure: Invalid account or account/partition combination specified`; the `diskusage_report` layout (`MiB`/`GiB`, uppercase `K` file counts, a `->` near-quota marker, `project <group>` scope) needed no change. If a `fixture…` test fails after Step 4, open the fixture, adjust the parser and the synthetic expectations together, and note the change in the commit message.
 
 - [ ] **Step 1: Write the failing tests.** Create the fixture loader `Tests/SlurmMonitorCoreTests/ResubmitFixtures.swift`:
 
@@ -967,6 +967,18 @@ import Testing
     #expect(SbatchTestOnlyParser.parse("") == .rejected("empty sbatch --test-only output"))
 }
 
+@Test func testOnlyParserReportsTheFailureNotTheMemoryNoteThatPrecedesIt() {
+    let output = """
+    sbatch: error: NOTE: Your memory request of 1024M was likely submitted as 1G.
+    allocation failure: Invalid account or account/partition combination specified
+    """
+
+    #expect(
+        SbatchTestOnlyParser.parse(output)
+            == .rejected("allocation failure: Invalid account or account/partition combination specified")
+    )
+}
+
 @Test func testOnlyParserSkipsNoiseBeforeTheStartLine() {
     let output = """
     sbatch: Warning: something harmless
@@ -999,6 +1011,30 @@ private let syntheticDiskReport = """
     #expect(project.freeFiles == 970_000)
 }
 
+@Test func diskUsageParserReadsTheRealLayoutWithBinaryUnitsAndTheQuotaWarningMarker() throws {
+    let output = """
+                                Description                Space         # of files
+                        /home (user tester)      9350MiB/  25GiB          96K/ 250K
+                     /scratch (user tester)       448GiB/ 500GiB         112K/ 500K
+              /project (project aip-pi)   ->  486GiB/ 500GiB          57K/ 250K
+
+    -> Usage near or over quota (warning threshold at 95% of the quota)
+    """
+
+    let rows = DiskUsageReportParser.parse(output)
+
+    #expect(rows.map(\.mount) == ["/home", "/scratch", "/project"])
+    #expect(rows.map(\.scope) == ["user tester", "user tester", "project aip-pi"])
+    let project = try #require(rows.last)
+    let gibibyte = 1_073_741_824.0
+    #expect(project.spaceUsedBytes == 486 * gibibyte)
+    #expect(project.spaceQuotaBytes == 500 * gibibyte)
+    #expect(project.filesUsed == 57_000)
+    #expect(project.filesQuota == 250_000)
+    #expect(rows[0].spaceUsedBytes == 9_350 * 1_048_576.0)
+    #expect(DiskUsageReportParser.row(for: "/project/aip-pi/lab/repo", in: rows) == project)
+}
+
 @Test func diskUsageParserIgnoresTheHeaderLine() {
     #expect(DiskUsageReportParser.parse("Description    Space    # of files").isEmpty)
 }
@@ -1022,26 +1058,24 @@ private let syntheticDiskReport = """
 @Test func fixtureDiskUsageReportParsesIntoRows() throws {
     let rows = DiskUsageReportParser.parse(try ResubmitFixture.text("diskusage-report.txt"))
 
-    #expect(!rows.isEmpty)
-    #expect(rows.allSatisfy { $0.mount.hasPrefix("/") && $0.spaceQuotaBytes > 0 && $0.filesQuota > 0 })
+    #expect(rows.map(\.mount) == ["/home", "/scratch", "/project"])
+    #expect(rows.allSatisfy { $0.spaceQuotaBytes > 0 && $0.filesQuota > 0 })
+    #expect(rows.map(\.scope) == ["user tester", "user tester", "project aip-pi"])
+    let project = try #require(rows.last)
+    #expect(project.spaceUsedBytes == 486 * 1_073_741_824.0)
+    #expect(project.filesQuota == 250_000)
 }
 
 @Test func fixtureSbatchTestOnlyAcceptedParsesToAStartTime() throws {
     let result = SbatchTestOnlyParser.parse(try ResubmitFixture.text("sbatch-test-only-ok.txt"))
 
-    guard case .start = result else {
-        Issue.record("expected .start, got \(result)")
-        return
-    }
+    #expect(result == .start(SlurmTime.date("2026-12-06T03:21:17")!))
 }
 
-@Test func fixtureSbatchTestOnlyRejectedParsesToRejected() throws {
+@Test func fixtureSbatchTestOnlyRejectedParsesToTheRealReason() throws {
     let result = SbatchTestOnlyParser.parse(try ResubmitFixture.text("sbatch-test-only-rejected.txt"))
 
-    guard case .rejected = result else {
-        Issue.record("expected .rejected, got \(result)")
-        return
-    }
+    #expect(result == .rejected("allocation failure: Invalid account or account/partition combination specified"))
 }
 ```
 
@@ -1084,10 +1118,13 @@ public enum SbatchTestOnlyParser {
             }
         }
 
-        if let errorLine = lines.first(where: { $0.lowercased().contains("error") }) {
+        // Slurm prints advisory `NOTE:` lines first (even prefixed with `sbatch: error:`); the reason is the line after.
+        let diagnostics = lines.filter { !$0.contains("NOTE:") }
+        let failureWords = ["error", "failure", "invalid"]
+        if let errorLine = diagnostics.first(where: { line in failureWords.contains { line.lowercased().contains($0) } }) {
             return .rejected(errorLine)
         }
-        return .rejected(lines.last ?? "empty sbatch --test-only output")
+        return .rejected(diagnostics.last ?? lines.last ?? "empty sbatch --test-only output")
     }
 }
 
@@ -1104,9 +1141,8 @@ public struct DiskUsageRow: Equatable, Sendable {
     public var freeFiles: Int { max(0, filesQuota - filesUsed) }
 }
 
-/// Parses `diskusage_report` rows of the form `<mount> (<scope>) <used>/<quota> <files>/<files-quota>`.
-///
-/// Draft written from the documented layout; Task 1's `diskusage-report.txt` fixture is the authority.
+/// Parses `diskusage_report` rows of the form `<mount> (<scope>) [->] <used>/ <quota> <files>/ <files-quota>`
+/// (for example `/project (project aip-pi)   ->  486GiB/ 500GiB   57K/ 250K`; `->` marks a row near its quota).
 public enum DiskUsageReportParser {
     private static let pairPattern = #"(\d+(?:\.\d+)?)\s*([kKMGTP]?i?B?)\s*/\s*(\d+(?:\.\d+)?)\s*([kKMGTP]?i?B?)"#
 
@@ -1192,7 +1228,7 @@ Key choices: the start time is taken only from the `to start at <ISO>` phrase an
 ```bash
 swt --filter ResubmitParsersTests
 ```
-Expected: `Test run with 11 tests in 0 suites passed` (8 synthetic + 3 fixture tests).
+Expected: `Test run with 13 tests in 0 suites passed` (10 synthetic + 3 fixture tests).
 
 - [ ] **Step 5: Commit.**
 
@@ -5732,7 +5768,7 @@ Only the job's repository (or script folder) is copied, to the matching folder o
 ```bash
 swt
 ```
-Expected: every test passes, including all existing suites; the new files add 124 Swift Testing tests (5 + 6 + 11 + 13 + 33 + 6 + 11 + 24 + 12 + 2 added to `ResubmitModelsTests` + 1 added to `ClusterStoreTests`), and the run ends with `✔ Test run with N tests in M suites passed`.
+Expected: every test passes, including all existing suites; the new files add 126 Swift Testing tests (5 + 6 + 13 + 13 + 33 + 6 + 11 + 24 + 12 + 2 added to `ResubmitModelsTests` + 1 added to `ClusterStoreTests`), and the run ends with `✔ Test run with N tests in M suites passed`.
 
 - [ ] **Step 3: Build the app target and check for new warnings.**
 
