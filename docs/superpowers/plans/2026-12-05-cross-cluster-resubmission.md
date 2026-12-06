@@ -3232,14 +3232,14 @@ cd "$WT" && git add Sources/SlurmMonitorCore/Resubmit/ResubmitRemote.swift Sourc
 - Create: `Tests/SlurmMonitorCoreTests/TargetPickerTests.swift`
 
 **Interfaces:**
-- Consumes: `ClusterView`, `ClusterStatus`, `ClusterConfig`, `ConnectionChain(_:).firstUsable()`, `ClusterTransport.run(_:timeout:)` (existing); `GlobusCollections` (Task 5); `ResubmitRemote.candidateProbeScript/parseCandidateProbe`, `TestOnlyRequest`, `StorageRoots`, `StorageRootsCache`, `PathMapping`, `ResubmitPaths.mapping` (Task 6); `DiskUsageReportParser.row(for:in:)` (Task 4); `FakeTransport` (existing).
+- Consumes: `ClusterView`, `ClusterStatus`, `ClusterConfig`, `ConnectionChain(_:).firstUsable()`, `ClusterTransport.run(_:timeout:)` (existing); `GlobusCollections` (Task 5); `ResubmitRemote.candidateProbeScript/parseCandidateProbe`, `TestOnlyRequest`, `StorageRoots`, `StorageRootsCache`, `PathMapping`, `ResubmitPaths.mapping(for:from:to:pairings:sourceCluster:destinationCluster:)` (Task 6); `ProjectGroupPairing` (Task 2); the captured `storage-roots-{nibi,tamia}.txt` and `candidate-probe.txt` fixtures; `DiskUsageReportParser.row(for:in:)` (Task 4); `FakeTransport` (existing).
 - Produces:
-  - `struct PickRequest` (`sourcePath`, `sourceRoots`, `repoBytes`, `repoFiles`, `test: TestOnlyRequest`)
+  - `struct PickRequest` (`sourcePath`, `sourceRoots`, `repoBytes`, `repoFiles`, `test: TestOnlyRequest`, `pairings: [ProjectGroupPairing]` defaulting to empty; the coordinator passes `settings.projectGroupPairings`)
   - `struct TargetSelection` (`cluster`, `collectionID`, `destinationPath`, `mapping`, `estimatedWait`, `freeBytes`)
   - `struct TargetPickError: Error` (`reasons`, `summary`)
   - `struct TargetPicker: Sendable` with `pick(request:source:clusters:) async -> Result<TargetSelection, TargetPickError>`
 
-Rules implemented (spec §5.5): candidates are enabled, `.live`, not the source, and have a Globus collection; each reads its storage roots (cached per cluster) and maps the repository path onto the matching root (no matching root, such as a missing group allocation, skips it), then runs one combined probe for the *mapped* path (path check, `diskusage_report`, `sbatch --test-only`); a candidate must have free space ≥ repo size + 1 GiB **and** free files ≥ repo files + 1,000; rank by shortest wait, then most free space, then name. Nothing is created on a candidate during picking.
+Rules implemented (spec §5.5): candidates are enabled, `.live`, not the source, and have a Globus collection; each reads its storage roots (cached per cluster) and maps the repository path onto the matching root (no matching root skips it; a project group the candidate lacks falls back to the group a pairing names for that cluster, and otherwise the skip line reads `project group <g> not found on <cluster> (add a pairing in Settings)`, or `… and its paired group <p> is not there either (check the pairing in Settings)` when a pairing exists but its group is missing there), then runs one combined probe for the *mapped* path (path check, `diskusage_report`, `sbatch --test-only`). `diskusage_report` is read for the group in the mapped path, so a paired move is checked against the destination group's quota. The `--account` of the dry run is translated through the same pairings (`def-pi` on the source becomes `aip-pi` on the destination), because an account name that is invalid on the candidate would reject the estimate; a candidate must have free space ≥ repo size + 1 GiB **and** free files ≥ repo files + 1,000; rank by shortest wait, then most free space, then name. Every skip is one readable line in `TargetPickError.reasons` (`<cluster>: <reason>`, except the project-group lines, which already name the cluster). Nothing is created on a candidate during picking.
 
 - [ ] **Step 1: Write the failing tests.** Create `Tests/SlurmMonitorCoreTests/TargetPickerTests.swift`:
 
@@ -3280,12 +3280,14 @@ private struct Rig {
     var views: [ClusterView]
     var picker: TargetPicker
     var source: ClusterConfig
+    var transports: [String: FakeTransport]
 }
 
 private func rig(_ candidates: [Candidate], collections: [String: String]? = nil) -> Rig {
     let source = ClusterConfig(name: "source", host: "source.example.org", username: "tester")
     var views = [ClusterView(config: source, status: .live)]
     var transports: [UUID: ClusterTransport] = [:]
+    var byName: [String: FakeTransport] = [:]
     for candidate in candidates {
         let config = ClusterConfig(
             name: candidate.name,
@@ -3296,7 +3298,9 @@ private func rig(_ candidates: [Candidate], collections: [String: String]? = nil
         views.append(ClusterView(config: config, status: candidate.status))
         let output = probeOutput(candidate)
         let roots = "@@ROOTS\n\(candidate.roots)\n@@END\n"
-        transports[config.id] = FakeTransport(runHandler: { script, _ in script.contains("@@ROOTS") ? roots : output })
+        let transport = FakeTransport(runHandler: { script, _ in script.contains("@@ROOTS") ? roots : output })
+        transports[config.id] = transport
+        byName[candidate.name] = transport
     }
     let mapping = collections ?? Dictionary(uniqueKeysWithValues: (candidates + [Candidate(name: "source")]).map { ($0.name, "col-\($0.name)") })
     let lookup = transports
@@ -3305,7 +3309,7 @@ private func rig(_ candidates: [Candidate], collections: [String: String]? = nil
         collections: GlobusCollections(mapping),
         now: { Date(timeIntervalSince1970: 0) }
     )
-    return Rig(views: views, picker: picker, source: source)
+    return Rig(views: views, picker: picker, source: source, transports: byName)
 }
 
 private let sourceRoots = StorageRoots([
@@ -3378,10 +3382,10 @@ private let request = PickRequest(sourcePath: repoPath, sourceRoots: sourceRoots
     #expect(result.failureValue?.reasons.sorted() == [
         "blocked: cannot create /project/def-pi/repo",
         "full: not enough free space",
-        "noallocation: no project/def-pi storage on this cluster",
         "nocollection: no Globus collection configured",
         "nodisk: no diskusage_report row covers /project/def-pi/repo",
         "offline: not logged in",
+        "project group def-pi not found on noallocation (add a pairing in Settings)",
         "rejected: sbatch --test-only rejected: sbatch: error: Invalid account",
         "toomanyfiles: not enough free file count"
     ])
@@ -3411,6 +3415,141 @@ private let request = PickRequest(sourcePath: repoPath, sourceRoots: sourceRoots
 
     #expect(result.failureValue?.reasons == ["other: not reachable"])
 }
+
+// MARK: Project group pairing
+
+private let pairing = ProjectGroupPairing(["source": "def-pi", "alpha": "aip-pi"])
+private let pairedRoots = "home|/home/t/tester|\nproject/aip-pi|/project/aip-pi|"
+
+private func pickRequest(account: String? = nil, pairings: [ProjectGroupPairing] = [pairing]) -> PickRequest {
+    PickRequest(
+        sourcePath: repoPath, sourceRoots: sourceRoots, repoBytes: 1_000_000, repoFiles: 100,
+        test: TestOnlyRequest(account: account), pairings: pairings
+    )
+}
+
+@Test func pickerPairsAProjectGroupTheCandidateNamesDifferently() async throws {
+    let rig = rig([Candidate(name: "alpha", disk: "/project (project aip-pi)   100GB/1TB   10/1000k", roots: pairedRoots)])
+
+    let selection = try await rig.picker.pick(request: pickRequest(), source: rig.source, clusters: rig.views).get()
+
+    #expect(selection.destinationPath == "/project/aip-pi/repo")
+    #expect(selection.mapping.apply("/project/def-pi/repo/run") == "/project/aip-pi/repo/run")
+}
+
+@Test func pickerChecksQuotaAgainstTheTargetGroupNotTheSourceGroup() async throws {
+    // This cluster also has a full def-pi allocation; the move lands in aip-pi, which has room.
+    let disk = """
+    /project (project def-pi)   1TB/1TB   10/1000k
+    /project (project aip-pi)   100GB/1TB   10/1000k
+    """
+    let rig = rig([Candidate(name: "alpha", disk: disk, roots: pairedRoots)])
+
+    let selection = try await rig.picker.pick(request: pickRequest(), source: rig.source, clusters: rig.views).get()
+
+    #expect(selection.freeBytes == 924 * 1_073_741_824)
+}
+
+@Test func pickerTestsThePairedAccountOnTheMappedPath() async throws {
+    let rig = rig([Candidate(name: "alpha", disk: "/project (project aip-pi)   100GB/1TB   10/1000k", roots: pairedRoots)])
+    let transport = try #require(rig.transports["alpha"])
+
+    _ = await rig.picker.pick(request: pickRequest(account: "def-pi"), source: rig.source, clusters: rig.views)
+
+    let probe = try #require(transport.scripts.first { !$0.contains("@@ROOTS") })
+    #expect(probe.contains("--account=aip-pi"))
+    #expect(!probe.contains("def-pi"))
+    #expect(probe.contains("/project/aip-pi/repo"))
+}
+
+@Test func pickerKeepsTheAccountWhenNoPairingNamesIt() async throws {
+    let rig = rig([Candidate(name: "alpha")])
+    let transport = try #require(rig.transports["alpha"])
+
+    _ = await rig.picker.pick(request: pickRequest(account: "def-pi", pairings: []), source: rig.source, clusters: rig.views)
+
+    #expect(try #require(transport.scripts.first { !$0.contains("@@ROOTS") }).contains("--account=def-pi"))
+}
+
+@Test func pickerPrefersTheSameNamedGroupOverAPairing() async throws {
+    let both = "home|/home/t/tester|\nproject/def-pi|/project/def-pi|\nproject/aip-pi|/project/aip-pi|"
+    let rig = rig([Candidate(name: "alpha", roots: both)])
+
+    let selection = try await rig.picker.pick(request: pickRequest(), source: rig.source, clusters: rig.views).get()
+
+    #expect(selection.destinationPath == "/project/def-pi/repo")
+}
+
+@Test func pickerTellsTheUserToAddAPairingWhenTheGroupHasNoCounterpart() async {
+    let rig = rig([Candidate(name: "alpha", roots: pairedRoots)])
+
+    let result = await rig.picker.pick(request: pickRequest(pairings: []), source: rig.source, clusters: rig.views)
+
+    #expect(result.failureValue?.reasons == ["project group def-pi not found on alpha (add a pairing in Settings)"])
+}
+
+@Test func pickerFlagsAPairedGroupThatIsMissingOnTheCandidate() async {
+    let rig = rig([Candidate(name: "alpha", roots: "home|/home/t/tester|")])
+
+    let result = await rig.picker.pick(request: pickRequest(), source: rig.source, clusters: rig.views)
+
+    #expect(result.failureValue?.reasons == [
+        "project group def-pi not found on alpha, and its paired group aip-pi is not there either (check the pairing in Settings)"
+    ])
+}
+
+// MARK: Captured samples (nibi source, tamia candidate)
+
+private func tamiaRig(pairings: [ProjectGroupPairing], repoBytes: Int64) throws -> (rig: Rig, request: PickRequest) {
+    let nibiRoots = try #require(ResubmitRemote.parseStorageRoots(try ResubmitFixture.text("storage-roots-nibi.txt")))
+    let roots = try ResubmitFixture.text("storage-roots-tamia.txt")
+    let probe = try ResubmitFixture.text("candidate-probe.txt")
+    let nibi = ClusterConfig(name: "nibi", host: "nibi.example.org", username: "tester")
+    let tamia = ClusterConfig(name: "tamia", host: "tamia.example.org", username: "tester")
+    let transport = FakeTransport(runHandler: { script, _ in script.contains("@@ROOTS") ? roots : probe })
+    let picker = TargetPicker(
+        transports: { config in config.id == tamia.id ? [transport] : [] },
+        collections: GlobusCollections(["tamia": "col-tamia"])
+    )
+    let request = PickRequest(
+        sourcePath: "/project/def-pi/repo", sourceRoots: nibiRoots, repoBytes: repoBytes, repoFiles: 100,
+        test: TestOnlyRequest(), pairings: pairings
+    )
+    let views = [ClusterView(config: nibi, status: .live), ClusterView(config: tamia, status: .live)]
+    return (Rig(views: views, picker: picker, source: nibi, transports: ["tamia": transport]), request)
+}
+
+@Test func fixtureNibiToTamiaMovesAProjectRepoThroughAPairing() async throws {
+    let (rig, request) = try tamiaRig(pairings: [ProjectGroupPairing(["nibi": "def-pi", "tamia": "aip-pi"])], repoBytes: 1_000_000)
+
+    let selection = try await rig.picker.pick(request: request, source: rig.source, clusters: rig.views).get()
+
+    #expect(selection.cluster.name == "tamia")
+    #expect(selection.collectionID == "col-tamia")
+    #expect(selection.destinationPath == "/project/aip-pi/repo")
+    // Slurm's start (19:03:54) minus tamia's own clock (17:22:54), and the aip-pi quota (500GiB − 486GiB).
+    #expect(selection.estimatedWait == 6_060)
+    #expect(selection.freeBytes == 14 * 1_073_741_824)
+}
+
+@Test func fixtureNibiToTamiaWithoutAPairingSaysHowToFixIt() async throws {
+    let (rig, request) = try tamiaRig(pairings: [], repoBytes: 1_000_000)
+
+    let result = await rig.picker.pick(request: request, source: rig.source, clusters: rig.views)
+
+    #expect(result.failureValue?.reasons == ["project group def-pi not found on tamia (add a pairing in Settings)"])
+}
+
+@Test func fixtureNibiToTamiaSkipsARepoLargerThanTheFreeQuota() async throws {
+    let (rig, request) = try tamiaRig(
+        pairings: [ProjectGroupPairing(["nibi": "def-pi", "tamia": "aip-pi"])],
+        repoBytes: 20 * 1_073_741_824
+    )
+
+    let result = await rig.picker.pick(request: request, source: rig.source, clusters: rig.views)
+
+    #expect(result.failureValue?.reasons == ["tamia: not enough free space"])
+}
 ```
 
 - [ ] **Step 2: Run to verify it fails.**
@@ -3435,13 +3574,23 @@ public struct PickRequest: Equatable, Sendable {
     public var repoBytes: Int64
     public var repoFiles: Int
     public var test: TestOnlyRequest
+    /// The user's project group pairings (`AppSettings.projectGroupPairings`).
+    public var pairings: [ProjectGroupPairing]
 
-    public init(sourcePath: String, sourceRoots: StorageRoots, repoBytes: Int64, repoFiles: Int, test: TestOnlyRequest) {
+    public init(
+        sourcePath: String,
+        sourceRoots: StorageRoots,
+        repoBytes: Int64,
+        repoFiles: Int,
+        test: TestOnlyRequest,
+        pairings: [ProjectGroupPairing] = []
+    ) {
         self.sourcePath = sourcePath
         self.sourceRoots = sourceRoots
         self.repoBytes = repoBytes
         self.repoFiles = repoFiles
         self.test = test
+        self.pairings = pairings
     }
 }
 
@@ -3456,7 +3605,7 @@ public struct TargetSelection: Equatable, Sendable {
     public var freeBytes: Double
 }
 
-/// Why no cluster qualified, one line per candidate.
+/// Why no cluster qualified, one readable line per candidate.
 public struct TargetPickError: Error, Equatable, Sendable {
     public var reasons: [String]
 
@@ -3514,11 +3663,11 @@ public struct TargetPicker: Sendable {
                 reasons.append("\(name): no Globus collection configured")
                 continue
             }
-            switch await evaluate(view.config, collectionID: collectionID, request: request) {
+            switch await evaluate(view.config, collectionID: collectionID, request: request, source: source) {
             case .success(let selection):
                 qualified.append(selection)
             case .failure(let skip):
-                reasons.append("\(name): \(skip.reason)")
+                reasons.append(skip.line)
             }
         }
 
@@ -3533,65 +3682,83 @@ public struct TargetPicker: Sendable {
         return .failure(TargetPickError(reasons: reasons))
     }
 
-    private struct Skip: Error { var reason: String }
+    private struct Skip: Error { var line: String }
 
     private func evaluate(
         _ config: ClusterConfig,
         collectionID: String,
-        request: PickRequest
+        request: PickRequest,
+        source: ClusterConfig
     ) async -> Result<TargetSelection, Skip> {
+        let name = config.name
+        func skip(_ reason: String) -> Result<TargetSelection, Skip> {
+            .failure(Skip(line: "\(name): \(reason)"))
+        }
+
         guard case .success(let transport) = await ConnectionChain(transports(config)).firstUsable() else {
-            return .failure(Skip(reason: "not reachable"))
+            return skip("not reachable")
         }
 
         let roots: StorageRoots
         do {
             guard let found = try await rootsCache.roots(for: config, transport: transport, timeout: timeout) else {
-                return .failure(Skip(reason: "storage probe output was incomplete"))
+                return skip("storage probe output was incomplete")
             }
             roots = found
         } catch {
-            return .failure(Skip(reason: "probe failed (\(error))"))
+            return skip("probe failed (\(error))")
         }
         let mapping: PathMapping
-        switch ResubmitPaths.mapping(for: request.sourcePath, from: request.sourceRoots, to: roots) {
+        switch ResubmitPaths.mapping(
+            for: request.sourcePath,
+            from: request.sourceRoots,
+            to: roots,
+            pairings: request.pairings,
+            sourceCluster: source.name,
+            destinationCluster: name
+        ) {
         case .success(let found):
             mapping = found
+        case .failure(.missingOnDestination(let key)) where key.hasPrefix("project/"):
+            let group = String(key.dropFirst("project/".count))
+            return .failure(Skip(line: missingGroupLine(group, on: name, from: source.name, pairings: request.pairings)))
         case .failure(let error):
-            return .failure(Skip(reason: error.message))
+            return skip(error.message)
         }
         let destinationPath = mapping.rewrite(request.sourcePath)
 
-        let script = ResubmitRemote.candidateProbeScript(
-            destinationPath: destinationPath,
-            request: request.test
-        )
+        // A job charged to a paired project group on the source is charged to its counterpart here.
+        var test = request.test
+        if let account = test.account {
+            test.account = pairedGroup(account, from: source.name, to: name, pairings: request.pairings) ?? account
+        }
+        let script = ResubmitRemote.candidateProbeScript(destinationPath: destinationPath, request: test)
         let output: String
         do {
             output = try await transport.run(script, timeout: timeout)
         } catch {
-            return .failure(Skip(reason: "probe failed (\(error))"))
+            return skip("probe failed (\(error))")
         }
         guard let probe = ResubmitRemote.parseCandidateProbe(output) else {
-            return .failure(Skip(reason: "probe output was incomplete"))
+            return skip("probe output was incomplete")
         }
 
         if probe.path == .blocked {
-            return .failure(Skip(reason: "cannot create \(destinationPath)"))
+            return skip("cannot create \(destinationPath)")
         }
         guard let row = DiskUsageReportParser.row(for: destinationPath, in: probe.disk) else {
-            return .failure(Skip(reason: "no diskusage_report row covers \(destinationPath)"))
+            return skip("no diskusage_report row covers \(destinationPath)")
         }
         if row.freeBytes < Double(request.repoBytes) + marginBytes {
-            return .failure(Skip(reason: "not enough free space"))
+            return skip("not enough free space")
         }
         if row.freeFiles < request.repoFiles + marginFiles {
-            return .failure(Skip(reason: "not enough free file count"))
+            return skip("not enough free file count")
         }
 
         switch probe.testOnly {
         case .rejected(let message):
-            return .failure(Skip(reason: "sbatch --test-only rejected: \(message)"))
+            return skip("sbatch --test-only rejected: \(message)")
         case .start(let start):
             let wait = start.timeIntervalSince(probe.clusterNow ?? now())
             return .success(
@@ -3606,6 +3773,17 @@ public struct TargetPicker: Sendable {
             )
         }
     }
+    private func pairedGroup(_ group: String, from source: String, to destination: String, pairings: [ProjectGroupPairing]) -> String? {
+        pairings.lazy.compactMap { $0.pairedGroup(for: group, from: source, to: destination) }.first
+    }
+
+    /// Tells the user what to do when a project group has no storage on the candidate.
+    private func missingGroupLine(_ group: String, on destination: String, from source: String, pairings: [ProjectGroupPairing]) -> String {
+        guard let paired = pairedGroup(group, from: source, to: destination, pairings: pairings) else {
+            return "project group \(group) not found on \(destination) (add a pairing in Settings)"
+        }
+        return "project group \(group) not found on \(destination), and its paired group \(paired) is not there either (check the pairing in Settings)"
+    }
 }
 ```
 
@@ -3615,7 +3793,7 @@ public struct TargetPicker: Sendable {
 ```bash
 swt --filter TargetPickerTests
 ```
-Expected: `Test run with 5 tests in 0 suites passed`.
+Expected: `Test run with 16 tests in 0 suites passed` (6 from the original design, 7 for pairing, 3 driven by the captured nibi/tamia samples).
 
 - [ ] **Step 5: Commit.**
 
@@ -3942,6 +4120,7 @@ cd "$WT" && git add Sources/SlurmMonitorCore/Resubmit/ResubmitEligibility.swift 
 Pipeline and failure rules implemented here (spec §5.3–§5.7, §5.9, §5.10):
 - `reconcile` first advances every non-terminal move, then (feature on) checks the Globus session and starts a move for each newly eligible job. A re-entrancy guard makes a double refresh harmless.
 - `runStart`: inspect (pending id wrapped in an `EndedJob`) → repository probe (size, logical root, script text) → classify the logical root against the source cluster's storage roots (outside every root: the move fails and nothing is resubmitted) → `TargetPicker` (maps the path onto each candidate) → warn about script-body paths the mapping would not carry (notification only, move continues) → `mkdir -p` on the mapped destination path → **one** `globus transfer` from the source path to the mapped path. The task id is saved immediately after Globus accepts it. A move that finds another `.transferring` move targeting the same destination tree waits (spec §5.3 serialization).
+- **Project group pairing (from Tasks 2, 6 and 7).** `reconcile(clusters:settings:)` hands `settings.projectGroupPairings` down to the pick step as `PickRequest(pairings:)`, and the submit step must use the same pairings for the destination `--account` (the picker already tests the paired account). The submit line's `--account=` is not rewritten by `ResubmitPaths.rewriteSubmitLine`, which only re-roots paths, so this is part of the Task 9 work and needs its own test.
 - Transient transport trouble (`ClusterError`, an unreachable cluster, a probe that was cut off) leaves the move where it is and retries on the next reconcile. Real answers (ineligible job, no qualifying cluster, Globus failure, rejected `sbatch`) fail the move: macOS notification always, email only when `settings.shouldEmailResubmitFailures`.
 - `runTransfer`: succeeded → submit; failed → fail; no progress for `stallWindow` → cancel the task and fail; an expired session or missing CLI mid-transfer fails with the Globus message. `runSubmit` runs the idempotent submit script from the mapped `WorkDir` (the move's saved `pathMapping`), records the copy job id, and enters `.racing`. Racing and cancelling are Task 10, so `.racing`/`.cancellingLoser` moves are left alone for now.
 
@@ -6169,7 +6348,7 @@ Only the job's repository (or script folder) is copied, to the matching folder o
 ```bash
 swt
 ```
-Expected: every test passes, including all existing suites; the new files add 150 Swift Testing tests (8 + 6 + 13 + 20 + 47 + 6 + 11 + 24 + 12 + 2 added to `ResubmitModelsTests` + 1 added to `ClusterStoreTests`), and the run ends with `✔ Test run with N tests in M suites passed`.
+Expected: every test passes, including all existing suites; the new files add 160 Swift Testing tests (8 + 6 + 13 + 20 + 47 + 16 + 11 + 24 + 12 + 2 added to `ResubmitModelsTests` + 1 added to `ClusterStoreTests`), and the run ends with `✔ Test run with N tests in M suites passed`.
 
 - [ ] **Step 3: Build the app target and check for new warnings.**
 
