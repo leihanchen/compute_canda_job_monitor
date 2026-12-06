@@ -1,0 +1,5 @@
+869973_[1]|easyr1-cont-all-specialized|PENDING|gpubase_bynode_b2|aip-pi|0:00|12:00:00|1|16|256G|gres/gpu:h100:4|(Priority)|2026-12-03T18:37:40|2026-12-07T07:00:00|/scratch/l/tester/EasyR1
+869974_[2]|easyr1-cont-st-only|PENDING|gpubase_bynode_b2|aip-pi|0:00|12:00:00|1|16|256G|gres/gpu:h100:4|(Priority)|2026-12-03T18:37:40|2026-12-07T07:00:00|/scratch/l/tester/EasyR1
+869975_[4]|easyr1-cont-td-only|PENDING|gpubase_bynode_b2|aip-pi|0:00|12:00:00|1|16|256G|gres/gpu:h100:4|(Priority)|2026-12-03T18:37:40|2026-12-07T07:00:00|/scratch/l/tester/EasyR1
+869976_[5]|easyr1-cont-baseline-grpo|PENDING|gpubase_bynode_b2|aip-pi|0:00|12:00:00|1|16|256G|gres/gpu:h100:4|(Priority)|2026-12-03T18:37:40|2026-12-07T07:00:00|/scratch/l/tester/EasyR1
+869977_[3]|easyr1-cont-sd-only|PENDING|gpubase_bynode_b2|aip-pi|0:00|12:00:00|1|16|256G|gres/gpu:h100:4|(Priority)|2026-12-03T18:37:40|2026-12-07T07:15:00|/scratch/l/tester/EasyR1

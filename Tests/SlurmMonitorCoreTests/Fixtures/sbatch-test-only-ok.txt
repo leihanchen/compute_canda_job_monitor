@@ -1,0 +1,2 @@
+sbatch: NOTE: Your memory request of 1024M was likely submitted as 1G. Please note that Slurm interprets memory requests denominated in G as multiples of 1024M, not 1000M.
+sbatch: Job 908847 to start at 2026-12-06T03:21:17 a using 1 processors on nodes tc11101 in partition cpubase_bycore_b1

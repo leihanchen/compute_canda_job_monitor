@@ -63,7 +63,8 @@ if [ -n "$FINISHED_JOB_ID" ]; then
 else
     echo "No completed job in the last 7 days: skipped side-state-finished.txt (rerun after any job completes)" >&2
 fi
-save side-state-unknown.txt side_state 1
+# Job 1 can exist in a cluster's accounting history, so use an id that was never handed out.
+save side-state-unknown.txt side_state 67108000
 
 echo
 echo "Done. Review every file for anything private, then copy them into"

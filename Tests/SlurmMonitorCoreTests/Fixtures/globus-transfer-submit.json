@@ -1,0 +1,16 @@
+{
+  "DATA_TYPE": "transfer_result",
+  "code": "Accepted",
+  "message": "The transfer has been accepted and a task has been created and queued for execution",
+  "request_id": "ej0cqZZJ8",
+  "resource": "/transfer",
+  "submission_id": "00000000-0000-4000-8000-0000000000c2",
+  "task_id": "00000000-0000-4000-8000-0000000000c1",
+  "task_link": {
+    "DATA_TYPE": "link",
+    "href": "task/00000000-0000-4000-8000-0000000000c1?format=json",
+    "rel": "related",
+    "resource": "task",
+    "title": "related task"
+  }
+}

@@ -1,0 +1,5 @@
+Installed version:  3.44.0
+Latest version:     3.45.0
+
+You should update your version of the Globus CLI with
+  globus update

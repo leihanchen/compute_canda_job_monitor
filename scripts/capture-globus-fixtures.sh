@@ -24,7 +24,7 @@ redact() {
         -e 's/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/me@example.com/g'
 }
 
-"$GLOBUS" --version 2>&1 | redact > "$OUT/globus-version.txt"
+"$GLOBUS" version 2>&1 | redact > "$OUT/globus-version.txt"
 "$GLOBUS" whoami 2>&1 | redact > "$OUT/globus-whoami.txt"
 "$GLOBUS" transfer --help 2>&1 | redact > "$OUT/globus-transfer-help.txt"
 

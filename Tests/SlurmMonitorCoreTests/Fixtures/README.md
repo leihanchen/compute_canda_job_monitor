@@ -13,9 +13,15 @@ to make a test pass. If a cluster's real output changes, re-capture and update t
 | `squeue-sample.txt` | the app's own `squeue -o` format | job-id shapes (`ResubmitEligibility.masterID`) |
 | `scontrol-show-pending-job.txt` | `scontrol show job -o <pending id>` | confirms `SubmitLine=` exists for pending jobs |
 | `side-state-pending.txt`, `side-state-finished.txt`, `side-state-unknown.txt` | `ResubmitRemote.sideStateScript` commands | `ResubmitRemote.parseSideState` |
-| `globus-version.txt`, `globus-whoami.txt`, `globus-transfer-help.txt` | `globus` | reference for flags |
+| `globus-version.txt`, `globus-whoami.txt`, `globus-transfer-help.txt` | `globus version` (this CLI has no `--version`), `globus whoami`, `globus transfer --help` | reference for flags |
 | `globus-transfer-submit.json` | `globus transfer ... --format json` | `GlobusOutputParser.parseSubmit` |
 | `globus-task-show-active.json`, `globus-task-show-succeeded.json` | `globus task show --format json` | `GlobusOutputParser.parseTask` |
+
+Redaction: Globus identity, collection, endpoint and task IDs are replaced by placeholder UUIDs (`00000000-0000-4000-8000-...`), the Globus username by `u_testuser`, the Unix uid by `1000000`; the capture scripts already replace the cluster username (`tester`), the allocation (`aip-pi`) and email addresses.
+
+`side-state-unknown.txt` uses job id 67108000: the first capture used id 1, which exists in the cluster's accounting history and parsed as a started job.
+
+`side-state-finished.txt` is absent: no job had finished in the 7-day accounting window when the cluster samples were captured. The tests that read it need a finished-job capture (run any tiny job, wait for it to finish, rerun `capture-cluster-fixtures.sh` with `PENDING_JOB_ID` set) before they can pass.
 
 Optional: capture a second cluster into `Fixtures/<cluster-name>/` (same file names). Tests only read the
 top-level files; the second set is for comparing formats between clusters.
