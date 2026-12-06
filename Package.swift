@@ -35,7 +35,8 @@ let package = Package(
         ),
         .testTarget(
             name: "SlurmMonitorCoreTests",
-            dependencies: ["SlurmMonitorCore"]
+            dependencies: ["SlurmMonitorCore"],
+            exclude: ["Fixtures"]
         )
     ],
     swiftLanguageModes: [.v5]
