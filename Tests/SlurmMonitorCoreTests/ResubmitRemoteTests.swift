@@ -409,6 +409,116 @@ private func mapped(_ path: String, from source: StorageRoots = nibiRoots, to de
     #expect(PathMappingError.missingOnDestination("project/def-pi").message == "no project/def-pi storage on this cluster")
 }
 
+// MARK: Project group pairing
+
+private let wangcsPairing = ProjectGroupPairing(["nibi": "def-wangcs", "tamia": "aip-wangcs"])
+
+private let nibiWangcsRoots = StorageRoots([
+    StorageRoot(key: "home", path: "/home/leihan"),
+    StorageRoot(key: "project/def-wangcs", path: "/project/def-wangcs", aliases: ["/lustre06/project/6012345", "/home/leihan/projects/def-wangcs"])
+])
+
+private let tamiaWangcsRoots = StorageRoots([
+    StorageRoot(key: "home", path: "/home/l/leihan"),
+    StorageRoot(key: "project/aip-wangcs", path: "/project/aip-wangcs", aliases: ["/lustre09/project/6099999"])
+])
+
+private func pairedMapping(
+    _ path: String,
+    from source: StorageRoots,
+    to destination: StorageRoots,
+    pairings: [ProjectGroupPairing] = [wangcsPairing],
+    sourceCluster: String = "nibi",
+    destinationCluster: String = "tamia"
+) -> Result<PathMapping, PathMappingError> {
+    ResubmitPaths.mapping(
+        for: path, from: source, to: destination,
+        pairings: pairings, sourceCluster: sourceCluster, destinationCluster: destinationCluster
+    )
+}
+
+@Test func aPairedProjectGroupMapsToTheDestinationsGroup() throws {
+    let path = "/project/def-wangcs/repo/run"
+    let mapping = try #require(try? pairedMapping(path, from: nibiWangcsRoots, to: tamiaWangcsRoots).get())
+
+    #expect(mapping.apply(path) == "/project/aip-wangcs/repo/run")
+    #expect(mapping.apply("/lustre06/project/6012345/repo") == "/project/aip-wangcs/repo")
+    #expect(mapping.apply("/home/leihan/projects/def-wangcs/repo") == "/project/aip-wangcs/repo")
+}
+
+@Test func theProjectGroupPairingWorksInBothDirections() throws {
+    let path = "/project/aip-wangcs/repo"
+    let mapping = try #require(
+        try? pairedMapping(path, from: tamiaWangcsRoots, to: nibiWangcsRoots, sourceCluster: "tamia", destinationCluster: "nibi").get()
+    )
+
+    #expect(mapping.apply(path) == "/project/def-wangcs/repo")
+}
+
+@Test func withoutAPairingADifferentlyNamedProjectGroupIsMissingOnTheDestination() {
+    #expect(
+        pairedMapping("/project/def-wangcs/repo", from: nibiWangcsRoots, to: tamiaWangcsRoots, pairings: [])
+            == .failure(.missingOnDestination("project/def-wangcs"))
+    )
+    // A pairing that names other clusters does not apply.
+    #expect(
+        pairedMapping("/project/def-wangcs/repo", from: nibiWangcsRoots, to: tamiaWangcsRoots, destinationCluster: "rorqual")
+            == .failure(.missingOnDestination("project/def-wangcs"))
+    )
+}
+
+@Test func aPairedGroupThatDoesNotExistOnTheDestinationIsSkipped() {
+    let noGroup = StorageRoots([StorageRoot(key: "home", path: "/home/l/leihan")])
+
+    #expect(
+        pairedMapping("/project/def-wangcs/repo", from: nibiWangcsRoots, to: noGroup)
+            == .failure(.missingOnDestination("project/def-wangcs"))
+    )
+}
+
+@Test func aGroupThatExistsOnTheDestinationBeatsAPairing() throws {
+    let both = StorageRoots([
+        StorageRoot(key: "project/def-wangcs", path: "/project/def-wangcs"),
+        StorageRoot(key: "project/aip-wangcs", path: "/project/aip-wangcs")
+    ])
+    let path = "/project/def-wangcs/repo"
+    let mapping = try #require(try? pairedMapping(path, from: nibiWangcsRoots, to: both).get())
+
+    #expect(mapping.apply(path) == "/project/def-wangcs/repo")
+}
+
+@Test func pairingsMatchClusterNamesIgnoringCase() throws {
+    let path = "/project/def-wangcs/repo"
+    let mapping = try #require(
+        try? pairedMapping(path, from: nibiWangcsRoots, to: tamiaWangcsRoots, sourceCluster: "Nibi", destinationCluster: "TAMIA").get()
+    )
+
+    #expect(mapping.apply(path) == "/project/aip-wangcs/repo")
+}
+
+@Test func homeAndScratchIgnoreProjectGroupPairings() throws {
+    let path = "/home/leihan/repo"
+    let mapping = try #require(try? pairedMapping(path, from: nibiWangcsRoots, to: tamiaWangcsRoots).get())
+
+    #expect(mapping.apply(path) == "/home/l/leihan/repo")
+}
+
+@Test func fixtureProjectGroupsPairAcrossTheRealClusters() throws {
+    let nibi = try #require(ResubmitRemote.parseStorageRoots(try ResubmitFixture.text("storage-roots-nibi.txt")))
+    let tamia = try #require(ResubmitRemote.parseStorageRoots(try ResubmitFixture.text("storage-roots-tamia.txt")))
+    let pairing = ProjectGroupPairing(["nibi": "def-pi", "tamia": "aip-pi"])
+
+    let forward = try #require(
+        try? ResubmitPaths.mapping(for: "/project/def-pi/repo", from: nibi, to: tamia, pairings: [pairing], sourceCluster: "nibi", destinationCluster: "tamia").get()
+    )
+    #expect(forward.apply("/project/def-pi/repo") == "/project/aip-pi/repo")
+    #expect(forward.apply("/project/6000000/repo") == "/project/aip-pi/repo")
+    let backward = try #require(
+        try? ResubmitPaths.mapping(for: "/project/aip-pi/repo", from: tamia, to: nibi, pairings: [pairing], sourceCluster: "tamia", destinationCluster: "nibi").get()
+    )
+    #expect(backward.apply("/project/aip-pi/repo") == "/project/def-pi/repo")
+}
+
 @Test func pathMappingLeavesPathsOutsideTheSourceRootAlone() throws {
     let mapping = try #require(try? ResubmitPaths.mapping(for: "/home/leihan/repo", from: nibiRoots, to: tamiaRoots).get())
 

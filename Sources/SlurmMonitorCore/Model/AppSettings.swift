@@ -71,6 +71,27 @@ public enum ResubmitWaitInterval: Int, Codable, CaseIterable, Identifiable, Send
     }
 }
 
+/// One allocation that carries a different project group name on each cluster,
+/// for example `["nibi": "def-wangcs", "tamia": "aip-wangcs"]`.
+public struct ProjectGroupPairing: Codable, Equatable, Sendable {
+    /// Cluster name → project group.
+    public var groupsByCluster: [String: String]
+
+    public init(_ groupsByCluster: [String: String] = [:]) {
+        self.groupsByCluster = groupsByCluster
+    }
+
+    /// The group on `destination` that names the same allocation as `group` on `source`, if this pairing says so.
+    /// Cluster names compare case-insensitively.
+    public func pairedGroup(for group: String, from source: String, to destination: String) -> String? {
+        func entry(_ cluster: String) -> String? {
+            groupsByCluster.first { $0.key.caseInsensitiveCompare(cluster) == .orderedSame }?.value
+        }
+        guard entry(source) == group else { return nil }
+        return entry(destination)
+    }
+}
+
 /// Global application preferences persisted in `UserDefaults`.
 public struct AppSettings: Codable, Equatable, Sendable {
     private static let storageKey = "appSettings"
@@ -96,6 +117,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var autoResubmitEnabled: Bool
     public var autoResubmitWaitInterval: ResubmitWaitInterval
     public var emailResubmitFailuresEnabled: Bool
+    /// Project groups that name the same allocation on different clusters; see `ProjectGroupPairing`.
+    public var projectGroupPairings: [ProjectGroupPairing]
 
     /// `true` when a failed resubmission step should also send email (checkbox on and a recipient is saved).
     public var shouldEmailResubmitFailures: Bool {
@@ -123,7 +146,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
         smtpFromAddress: String = "",
         autoResubmitEnabled: Bool = false,
         autoResubmitWaitInterval: ResubmitWaitInterval = .hours24,
-        emailResubmitFailuresEnabled: Bool = false
+        emailResubmitFailuresEnabled: Bool = false,
+        projectGroupPairings: [ProjectGroupPairing] = []
     ) {
         self.refreshIntervalMinutes = refreshIntervalMinutes
         self.stayAwakeWhilePluggedIn = stayAwakeWhilePluggedIn
@@ -146,6 +170,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.autoResubmitEnabled = autoResubmitEnabled
         self.autoResubmitWaitInterval = autoResubmitWaitInterval
         self.emailResubmitFailuresEnabled = emailResubmitFailuresEnabled
+        self.projectGroupPairings = projectGroupPairings
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -169,6 +194,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         case autoResubmitEnabled
         case autoResubmitWaitInterval
         case emailResubmitFailuresEnabled
+        case projectGroupPairings
     }
 
     /// Missing keys fall back to defaults so settings saved by older versions still load.
@@ -209,6 +235,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
             ?? defaults.autoResubmitWaitInterval
         emailResubmitFailuresEnabled = try c.decodeIfPresent(Bool.self, forKey: .emailResubmitFailuresEnabled)
             ?? defaults.emailResubmitFailuresEnabled
+        projectGroupPairings = try c.decodeIfPresent([ProjectGroupPairing].self, forKey: .projectGroupPairings)
+            ?? defaults.projectGroupPairings
     }
 
     /// Loads saved settings from `defaults`, returning defaults when absent or unreadable.

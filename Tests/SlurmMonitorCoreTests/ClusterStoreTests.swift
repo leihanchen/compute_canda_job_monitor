@@ -90,6 +90,7 @@ import Testing
     #expect(loaded.autoResubmitEnabled == false)
     #expect(loaded.autoResubmitWaitInterval == .hours24)
     #expect(loaded.emailResubmitFailuresEnabled == false)
+    #expect(loaded.projectGroupPairings.isEmpty)
 }
 
 @Test func settingsRoundTripsUserDefaults() throws {

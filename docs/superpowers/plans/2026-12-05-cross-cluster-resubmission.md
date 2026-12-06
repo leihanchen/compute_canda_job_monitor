@@ -375,6 +375,7 @@ cd "$WT" && git add Tests/SlurmMonitorCoreTests/Fixtures \
   - `public enum ResubmitWaitInterval: Int, Codable, CaseIterable, Identifiable, Sendable` (`hours12 = 12 … hours48 = 48`, `seconds`, `displayName`)
   - `AppSettings.autoResubmitEnabled: Bool`, `autoResubmitWaitInterval: ResubmitWaitInterval`, `emailResubmitFailuresEnabled: Bool`
   - `AppSettings.shouldEmailResubmitFailures: Bool` (checkbox on **and** a non-blank `notificationEmail`)
+  - `public struct ProjectGroupPairing: Codable, Equatable, Sendable` (`groupsByCluster: [String: String]`, `pairedGroup(for:from:to:)`) and `AppSettings.projectGroupPairings: [ProjectGroupPairing]` (default empty): the same allocation under a different project group name on each cluster, for example `nibi: def-wangcs` = `tamia: aip-wangcs`. Cluster names match case-insensitively, like `GlobusCollections`.
 
 - [ ] **Step 1: Write the failing tests.** Create `Tests/SlurmMonitorCoreTests/ResubmitSettingsTests.swift`:
 
@@ -425,6 +426,34 @@ import Testing
     #expect(!AppSettings(notificationEmail: "  ", emailResubmitFailuresEnabled: true).shouldEmailResubmitFailures)
     #expect(!AppSettings(notificationEmail: "me@example.com", emailResubmitFailuresEnabled: false).shouldEmailResubmitFailures)
 }
+
+@Test func projectGroupPairingsDefaultToEmptyAndDecodeFromOldSettings() throws {
+    #expect(AppSettings().projectGroupPairings.isEmpty)
+
+    let old = #"{"autoResubmitEnabled":true,"autoResubmitWaitInterval":36}"#
+    let settings = try JSONDecoder().decode(AppSettings.self, from: Data(old.utf8))
+
+    #expect(settings.autoResubmitEnabled)
+    #expect(settings.projectGroupPairings.isEmpty)
+}
+
+@Test func projectGroupPairingsRoundTripThroughJSON() throws {
+    let pairing = ProjectGroupPairing(["nibi": "def-wangcs", "tamia": "aip-wangcs"])
+    let original = AppSettings(projectGroupPairings: [pairing])
+
+    let decoded = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(original))
+
+    #expect(decoded.projectGroupPairings == [pairing])
+}
+
+@Test func aPairingNamesTheSameAllocationOnEachCluster() {
+    let pairing = ProjectGroupPairing(["nibi": "def-wangcs", "tamia": "aip-wangcs"])
+
+    #expect(pairing.pairedGroup(for: "def-wangcs", from: "nibi", to: "tamia") == "aip-wangcs")
+    #expect(pairing.pairedGroup(for: "aip-wangcs", from: "tamia", to: "nibi") == "def-wangcs")
+    #expect(pairing.pairedGroup(for: "def-other", from: "nibi", to: "tamia") == nil)
+    #expect(pairing.pairedGroup(for: "def-wangcs", from: "nibi", to: "rorqual") == nil)
+}
 ```
 
 Append this test to `Tests/SlurmMonitorCoreTests/ClusterStoreTests.swift`, directly after `settingsFromOlderVersionKeepValuesAndDefaultShowInDock` (it covers settings saved by the current production build, which has none of the new keys):
@@ -446,6 +475,7 @@ Append this test to `Tests/SlurmMonitorCoreTests/ClusterStoreTests.swift`, direc
     #expect(loaded.autoResubmitEnabled == false)
     #expect(loaded.autoResubmitWaitInterval == .hours24)
     #expect(loaded.emailResubmitFailuresEnabled == false)
+    #expect(loaded.projectGroupPairings.isEmpty)
 }
 ```
 
@@ -457,9 +487,9 @@ swt --filter ResubmitSettingsTests
 ```
 Expected: FAIL (`ResubmitWaitInterval` and the new `AppSettings` members do not exist).
 
-- [ ] **Step 3: Implement.** Make these five edits in `Sources/SlurmMonitorCore/Model/AppSettings.swift`.
+- [ ] **Step 3: Implement.** Make these edits in `Sources/SlurmMonitorCore/Model/AppSettings.swift`.
 
-(a) Insert the interval enum directly above `/// Global application preferences persisted in `UserDefaults`.`:
+(a) Insert the interval enum and the pairing struct directly above `/// Global application preferences persisted in `UserDefaults`.`:
 
 ```swift
 /// How long a job may sit pending on one cluster before automatic cross-cluster resubmission starts.
@@ -481,6 +511,27 @@ public enum ResubmitWaitInterval: Int, Codable, CaseIterable, Identifiable, Send
     }
 }
 
+/// One allocation that carries a different project group name on each cluster,
+/// for example `["nibi": "def-wangcs", "tamia": "aip-wangcs"]`.
+public struct ProjectGroupPairing: Codable, Equatable, Sendable {
+    /// Cluster name → project group.
+    public var groupsByCluster: [String: String]
+
+    public init(_ groupsByCluster: [String: String] = [:]) {
+        self.groupsByCluster = groupsByCluster
+    }
+
+    /// The group on `destination` that names the same allocation as `group` on `source`, if this pairing says so.
+    /// Cluster names compare case-insensitively.
+    public func pairedGroup(for group: String, from source: String, to destination: String) -> String? {
+        func entry(_ cluster: String) -> String? {
+            groupsByCluster.first { $0.key.caseInsensitiveCompare(cluster) == .orderedSame }?.value
+        }
+        guard entry(source) == group else { return nil }
+        return entry(destination)
+    }
+}
+
 ```
 
 (b) Add the stored properties and the helper after `public var smtpFromAddress: String`:
@@ -489,6 +540,8 @@ public enum ResubmitWaitInterval: Int, Codable, CaseIterable, Identifiable, Send
     public var autoResubmitEnabled: Bool
     public var autoResubmitWaitInterval: ResubmitWaitInterval
     public var emailResubmitFailuresEnabled: Bool
+    /// Project groups that name the same allocation on different clusters; see `ProjectGroupPairing`.
+    public var projectGroupPairings: [ProjectGroupPairing]
 
     /// `true` when a failed resubmission step should also send email (checkbox on and a recipient is saved).
     public var shouldEmailResubmitFailures: Bool {
@@ -497,13 +550,14 @@ public enum ResubmitWaitInterval: Int, Codable, CaseIterable, Identifiable, Send
     }
 ```
 
-(c) In `init(...)`, change the last parameter and add three parameters and assignments:
+(c) In `init(...)`, change the last parameter and add four parameters and assignments:
 
 ```swift
         smtpFromAddress: String = "",
         autoResubmitEnabled: Bool = false,
         autoResubmitWaitInterval: ResubmitWaitInterval = .hours24,
-        emailResubmitFailuresEnabled: Bool = false
+        emailResubmitFailuresEnabled: Bool = false,
+        projectGroupPairings: [ProjectGroupPairing] = []
     ) {
 ```
 and, after `self.smtpFromAddress = smtpFromAddress`:
@@ -511,6 +565,7 @@ and, after `self.smtpFromAddress = smtpFromAddress`:
         self.autoResubmitEnabled = autoResubmitEnabled
         self.autoResubmitWaitInterval = autoResubmitWaitInterval
         self.emailResubmitFailuresEnabled = emailResubmitFailuresEnabled
+        self.projectGroupPairings = projectGroupPairings
 ```
 
 (d) In `CodingKeys`, after `case smtpFromAddress`:
@@ -519,6 +574,7 @@ and, after `self.smtpFromAddress = smtpFromAddress`:
         case autoResubmitEnabled
         case autoResubmitWaitInterval
         case emailResubmitFailuresEnabled
+        case projectGroupPairings
 ```
 
 (e) In `init(from:)`, after the `smtpFromAddress = ...` line:
@@ -530,6 +586,8 @@ and, after `self.smtpFromAddress = smtpFromAddress`:
             ?? defaults.autoResubmitWaitInterval
         emailResubmitFailuresEnabled = try c.decodeIfPresent(Bool.self, forKey: .emailResubmitFailuresEnabled)
             ?? defaults.emailResubmitFailuresEnabled
+        projectGroupPairings = try c.decodeIfPresent([ProjectGroupPairing].self, forKey: .projectGroupPairings)
+            ?? defaults.projectGroupPairings
 ```
 
 Why `decodeIfPresent` with defaults: settings saved by older builds have none of these keys and must still load, with the feature off.
@@ -541,7 +599,7 @@ Why `decodeIfPresent` with defaults: settings saved by older builds have none of
 swt --filter ResubmitSettingsTests
 swt --filter ClusterStoreTests
 ```
-Expected: `Test run with 5 tests in 0 suites passed` for `ResubmitSettingsTests`; `ClusterStoreTests` passes with its existing tests plus `settingsFromTheProductionVersionWithoutResubmitKeysStillLoad`.
+Expected: `Test run with 8 tests in 0 suites passed` for `ResubmitSettingsTests`; `ClusterStoreTests` passes with its existing tests plus `settingsFromTheProductionVersionWithoutResubmitKeysStillLoad`.
 
 - [ ] **Step 5: Commit.**
 
@@ -1830,7 +1888,7 @@ cd "$WT" && git add Sources/SlurmMonitorCore/Resubmit/GlobusTransfer.swift Tests
 Design notes that the tests lock in:
 - **Estimates:** the candidate probe prints the cluster's own `date` so Task 7 can compute *wait = start − that cluster's now* (no time-zone skew). The dry run uses `--wrap=true` and omits `--partition` so it never depends on the script existing and each cluster picks its own partition.
 - **Logical vs physical root:** `repoProbeScript` walks up from `WorkDir` and returns the first ancestor whose `readlink -f` equals the inspected (physical) `editRoot`. That ancestor is the path the user sees (for example `/project/def-pi/repo`); it is classified against the cluster's storage roots (next bullet) to find its place on the destination.
-- **Storage roots and path mapping (replaces "mirror the same absolute path"):** clusters keep the same storage under different paths (home is `/home/leihan` on one and `/home/l/leihan` on another), so a path is never copied verbatim. `storageRootsScript` runs once per cluster (cached in `StorageRootsCache`) and prints `key|path|physical` for `$HOME`, scratch (`$SCRATCH`, `~/scratch`, `/scratch/$USER`) and the user's own project groups: `/project/<g>` for each group in `id -Gn` that exists, plus `~/projects/*` (numeric names are physical project ids, not groups). It never lists `/project/*`: that holds every group on the cluster (17,935 directories and about a minute on nibi, 902 on tamia) and the first version of this script did exactly that. Real output is 3–6 lines and the ssh round trip takes about 5 s. Keys (`home`, `scratch`, `project/<group>`) match across clusters; the physical `readlink -f` path and the `~/projects/<group>` symlink are aliases of the same root. `ResubmitPaths.mapping` picks the root with the longest matching prefix, so `~/projects/def-pi/x` is project storage, not home, and returns `PathMapping(sourcePrefixes:destinationRoot:)`; a path outside every root is `outsideKnownRoots` (not resubmitted) and a key the destination lacks, such as an allocation the user is not in, is `missingOnDestination` (that cluster is skipped). Group names are the key, so Yu's `def-wangcs` on nibi has no counterpart on tamia (`aip-wangcs`): project repositories on nibi are skipped for tamia, while home and scratch repositories map. `submitCommand` re-roots the work directory, the script and the `--chdir`/`-D`, `--output`/`-o` and `--error`/`-e` options that sit before the script; script contents and arguments after the script are never rewritten. Known limit: Slurm does not create a missing `--output` directory, so a log directory outside the copied repository must already exist on the destination.
+- **Storage roots and path mapping (replaces "mirror the same absolute path"):** clusters keep the same storage under different paths (home is `/home/leihan` on one and `/home/l/leihan` on another), so a path is never copied verbatim. `storageRootsScript` runs once per cluster (cached in `StorageRootsCache`) and prints `key|path|physical` for `$HOME`, scratch (`$SCRATCH`, `~/scratch`, `/scratch/$USER`) and the user's own project groups: `/project/<g>` for each group in `id -Gn` that exists, plus `~/projects/*` (numeric names are physical project ids, not groups). It never lists `/project/*`: that holds every group on the cluster (17,935 directories and about a minute on nibi, 902 on tamia) and the first version of this script did exactly that. Real output is 3–6 lines and the ssh round trip takes about 5 s. Keys (`home`, `scratch`, `project/<group>`) match across clusters; the physical `readlink -f` path and the `~/projects/<group>` symlink are aliases of the same root. `ResubmitPaths.mapping` picks the root with the longest matching prefix, so `~/projects/def-pi/x` is project storage, not home, and returns `PathMapping(sourcePrefixes:destinationRoot:)`; a path outside every root is `outsideKnownRoots` (not resubmitted) and a key the destination lacks, such as an allocation the user is not in, is `missingOnDestination` (that cluster is skipped). Group names are the key, so Yu's `def-wangcs` on nibi has no same-named counterpart on tamia (`aip-wangcs`). A `ProjectGroupPairing` (Task 2, `AppSettings.projectGroupPairings`) bridges that: `mapping(for:from:to:pairings:sourceCluster:destinationCluster:)` uses the source group itself when the destination has it, otherwise the group a pairing names for the destination cluster if that group exists there, otherwise `missingOnDestination` (and the picker's skip reason tells the user to add a pairing). Pairings work in both directions, ignore cluster-name case, and never apply to home or scratch. Without pairings, project repositories whose group names differ are skipped, while home and scratch repositories map. `PathMapping` stores only prefixes and the destination root, so a move keeps working if the pairing is edited later. `submitCommand` re-roots the work directory, the script and the `--chdir`/`-D`, `--output`/`-o` and `--error`/`-e` options that sit before the script; script contents and arguments after the script are never rewritten. Known limit: Slurm does not create a missing `--output` directory, so a log directory outside the copied repository must already exist on the destination.
 - **Idempotent submit:** `submitScript` first looks in `squeue` for a job whose comment is `smon-move:<uuid>` and reuses it; otherwise it runs `sbatch --parsable`. The tag is inserted *after* the user's own flags so a user `--comment` cannot override it.
 - **Unknown is not gone:** `parseSideState` returns `nil` when `squeue`/`sacct` printed an error other than "Invalid job id", so a flaky controller never ends a race with both copies queued.
 
@@ -2247,6 +2305,116 @@ private func mapped(_ path: String, from source: StorageRoots = nibiRoots, to de
         ResubmitPaths.mapping(for: "/project/def-pi/repo", from: nibiRoots, to: noProject) == .failure(.missingOnDestination("project/def-pi"))
     )
     #expect(PathMappingError.missingOnDestination("project/def-pi").message == "no project/def-pi storage on this cluster")
+}
+
+// MARK: Project group pairing
+
+private let wangcsPairing = ProjectGroupPairing(["nibi": "def-wangcs", "tamia": "aip-wangcs"])
+
+private let nibiWangcsRoots = StorageRoots([
+    StorageRoot(key: "home", path: "/home/leihan"),
+    StorageRoot(key: "project/def-wangcs", path: "/project/def-wangcs", aliases: ["/lustre06/project/6012345", "/home/leihan/projects/def-wangcs"])
+])
+
+private let tamiaWangcsRoots = StorageRoots([
+    StorageRoot(key: "home", path: "/home/l/leihan"),
+    StorageRoot(key: "project/aip-wangcs", path: "/project/aip-wangcs", aliases: ["/lustre09/project/6099999"])
+])
+
+private func pairedMapping(
+    _ path: String,
+    from source: StorageRoots,
+    to destination: StorageRoots,
+    pairings: [ProjectGroupPairing] = [wangcsPairing],
+    sourceCluster: String = "nibi",
+    destinationCluster: String = "tamia"
+) -> Result<PathMapping, PathMappingError> {
+    ResubmitPaths.mapping(
+        for: path, from: source, to: destination,
+        pairings: pairings, sourceCluster: sourceCluster, destinationCluster: destinationCluster
+    )
+}
+
+@Test func aPairedProjectGroupMapsToTheDestinationsGroup() throws {
+    let path = "/project/def-wangcs/repo/run"
+    let mapping = try #require(try? pairedMapping(path, from: nibiWangcsRoots, to: tamiaWangcsRoots).get())
+
+    #expect(mapping.apply(path) == "/project/aip-wangcs/repo/run")
+    #expect(mapping.apply("/lustre06/project/6012345/repo") == "/project/aip-wangcs/repo")
+    #expect(mapping.apply("/home/leihan/projects/def-wangcs/repo") == "/project/aip-wangcs/repo")
+}
+
+@Test func theProjectGroupPairingWorksInBothDirections() throws {
+    let path = "/project/aip-wangcs/repo"
+    let mapping = try #require(
+        try? pairedMapping(path, from: tamiaWangcsRoots, to: nibiWangcsRoots, sourceCluster: "tamia", destinationCluster: "nibi").get()
+    )
+
+    #expect(mapping.apply(path) == "/project/def-wangcs/repo")
+}
+
+@Test func withoutAPairingADifferentlyNamedProjectGroupIsMissingOnTheDestination() {
+    #expect(
+        pairedMapping("/project/def-wangcs/repo", from: nibiWangcsRoots, to: tamiaWangcsRoots, pairings: [])
+            == .failure(.missingOnDestination("project/def-wangcs"))
+    )
+    // A pairing that names other clusters does not apply.
+    #expect(
+        pairedMapping("/project/def-wangcs/repo", from: nibiWangcsRoots, to: tamiaWangcsRoots, destinationCluster: "rorqual")
+            == .failure(.missingOnDestination("project/def-wangcs"))
+    )
+}
+
+@Test func aPairedGroupThatDoesNotExistOnTheDestinationIsSkipped() {
+    let noGroup = StorageRoots([StorageRoot(key: "home", path: "/home/l/leihan")])
+
+    #expect(
+        pairedMapping("/project/def-wangcs/repo", from: nibiWangcsRoots, to: noGroup)
+            == .failure(.missingOnDestination("project/def-wangcs"))
+    )
+}
+
+@Test func aGroupThatExistsOnTheDestinationBeatsAPairing() throws {
+    let both = StorageRoots([
+        StorageRoot(key: "project/def-wangcs", path: "/project/def-wangcs"),
+        StorageRoot(key: "project/aip-wangcs", path: "/project/aip-wangcs")
+    ])
+    let path = "/project/def-wangcs/repo"
+    let mapping = try #require(try? pairedMapping(path, from: nibiWangcsRoots, to: both).get())
+
+    #expect(mapping.apply(path) == "/project/def-wangcs/repo")
+}
+
+@Test func pairingsMatchClusterNamesIgnoringCase() throws {
+    let path = "/project/def-wangcs/repo"
+    let mapping = try #require(
+        try? pairedMapping(path, from: nibiWangcsRoots, to: tamiaWangcsRoots, sourceCluster: "Nibi", destinationCluster: "TAMIA").get()
+    )
+
+    #expect(mapping.apply(path) == "/project/aip-wangcs/repo")
+}
+
+@Test func homeAndScratchIgnoreProjectGroupPairings() throws {
+    let path = "/home/leihan/repo"
+    let mapping = try #require(try? pairedMapping(path, from: nibiWangcsRoots, to: tamiaWangcsRoots).get())
+
+    #expect(mapping.apply(path) == "/home/l/leihan/repo")
+}
+
+@Test func fixtureProjectGroupsPairAcrossTheRealClusters() throws {
+    let nibi = try #require(ResubmitRemote.parseStorageRoots(try ResubmitFixture.text("storage-roots-nibi.txt")))
+    let tamia = try #require(ResubmitRemote.parseStorageRoots(try ResubmitFixture.text("storage-roots-tamia.txt")))
+    let pairing = ProjectGroupPairing(["nibi": "def-pi", "tamia": "aip-pi"])
+
+    let forward = try #require(
+        try? ResubmitPaths.mapping(for: "/project/def-pi/repo", from: nibi, to: tamia, pairings: [pairing], sourceCluster: "nibi", destinationCluster: "tamia").get()
+    )
+    #expect(forward.apply("/project/def-pi/repo") == "/project/aip-pi/repo")
+    #expect(forward.apply("/project/6000000/repo") == "/project/aip-pi/repo")
+    let backward = try #require(
+        try? ResubmitPaths.mapping(for: "/project/aip-pi/repo", from: tamia, to: nibi, pairings: [pairing], sourceCluster: "tamia", destinationCluster: "nibi").get()
+    )
+    #expect(backward.apply("/project/aip-pi/repo") == "/project/def-pi/repo")
 }
 
 @Test func pathMappingLeavesPathsOutsideTheSourceRootAlone() throws {
@@ -2902,13 +3070,24 @@ public enum ResubmitPaths {
     }
 
     /// Maps `path` from the source cluster's storage root onto the same root of the destination.
+    /// A project group the destination lacks falls back to the group a pairing names for that cluster.
     public static func mapping(
         for path: String,
         from source: StorageRoots,
-        to destination: StorageRoots
+        to destination: StorageRoots,
+        pairings: [ProjectGroupPairing] = [],
+        sourceCluster: String = "",
+        destinationCluster: String = ""
     ) -> Result<PathMapping, PathMappingError> {
         guard let root = source.root(containing: path) else { return .failure(.outsideKnownRoots(path)) }
-        guard let target = destination.root(forKey: root.key) else { return .failure(.missingOnDestination(root.key)) }
+        let groupPrefix = "project/"
+        let paired = root.key.hasPrefix(groupPrefix)
+            ? pairings.lazy
+                .compactMap { $0.pairedGroup(for: String(root.key.dropFirst(groupPrefix.count)), from: sourceCluster, to: destinationCluster) }
+                .compactMap { destination.root(forKey: groupPrefix + $0) }
+                .first
+            : nil
+        guard let target = destination.root(forKey: root.key) ?? paired else { return .failure(.missingOnDestination(root.key)) }
         return .success(PathMapping(sourcePrefixes: root.prefixes, destinationRoot: target.path))
     }
 
@@ -3033,7 +3212,7 @@ public enum ResubmitPaths {
 ```bash
 swt --filter ResubmitRemoteTests
 ```
-Expected: `Test run with 39 tests in 0 suites passed` (35 synthetic + 4 fixture tests).
+Expected: `Test run with 47 tests in 0 suites passed` (42 synthetic + 5 fixture tests).
 
 - [ ] **Step 5: Commit.**
 
@@ -5640,10 +5819,15 @@ cd "$WT" && git add Sources/SlurmMonitorCore/Resubmit/ResubmitCoordinator.swift 
 - Modify: `Sources/SlurmMonitorApp/Views/SettingsView.swift`
 
 **Interfaces:**
-- Consumes: `env.settings.autoResubmitEnabled / autoResubmitWaitInterval / emailResubmitFailuresEnabled / notificationEmail` (Task 2), `ResubmitWaitInterval.allCases/displayName` (2), `env.resubmit.globusStatus` (9), `env.refreshGlobusStatus()` and `env.signInToGlobus()` (11).
-- Produces: a **Cross-cluster resubmission** section below Auto-Debug (spec §5.1): feature toggle, wait picker (enabled only when the toggle is on), failure-email checkbox (disabled when no email address is saved), and a Globus status line with a **Sign in** button.
+- Consumes: `env.settings.autoResubmitEnabled / autoResubmitWaitInterval / emailResubmitFailuresEnabled / notificationEmail / projectGroupPairings` and `ProjectGroupPairing` (Task 2), `ResubmitWaitInterval.allCases/displayName` (2), `env.resubmit.globusStatus` (9), `env.refreshGlobusStatus()` and `env.signInToGlobus()` (11).
+- Produces: a **Cross-cluster resubmission** section below Auto-Debug (spec §5.1): feature toggle, wait picker (enabled only when the toggle is on), failure-email checkbox (disabled when no email address is saved), a **Project group pairing** editor (below), and a Globus status line with a **Sign in** button.
 
-This is SwiftUI with no unit-test seam in this repo, so verification is a build plus the manual Settings check in Task 14.
+This is SwiftUI with no unit-test seam in this repo, so verification is a build plus the manual Settings check in Task 14. The one testable piece, the text format of a pairing, goes into `ProjectGroupPairing` with Swift Testing.
+
+**Project group pairing editor (to build in this task; Task 2 and Task 6 already store and use the data).** Alliance allocations carry different group names per cluster (`def-wangcs` on nibi, `aip-wangcs` on tamia), and `ResubmitPaths.mapping` skips a cluster whose group name differs unless a pairing says otherwise.
+- Add to `ProjectGroupPairing` (TDD, in `ResubmitSettingsTests.swift`): `init?(parsing text: String)` accepting `nibi=def-wangcs, tamia=aip-wangcs` (comma separated `cluster=group`, whitespace trimmed, at least two entries, no empty side, no repeated cluster; otherwise `nil`) and `var text: String` (entries sorted by cluster name, same format). Tests: parse and re-format round trip; rejects one entry, an empty group, a repeated cluster, and text without `=`; `text` is stable regardless of dictionary order.
+- In `SettingsView`'s resubmit section, below the wait picker, show one text field per pairing in the `cluster=group, cluster=group` format with a delete button, plus an **Add pairing** button. A field commits to `env.settings.projectGroupPairings` only when it parses; an unparsable field shows a red caption "Use nibi=def-wangcs, tamia=aip-wangcs". Caption under the section: "Needed when the same allocation has a different project group name on each cluster, otherwise project repositories are skipped for the other cluster."
+- Task 14 Step 5 item 8 is the manual check for this editor.
 
 - [ ] **Step 1: Add state.** In `SettingsView`, after `@State private var isEditingEmailConfig = false` add:
 
@@ -5985,7 +6169,7 @@ Only the job's repository (or script folder) is copied, to the matching folder o
 ```bash
 swt
 ```
-Expected: every test passes, including all existing suites; the new files add 139 Swift Testing tests (5 + 6 + 13 + 20 + 39 + 6 + 11 + 24 + 12 + 2 added to `ResubmitModelsTests` + 1 added to `ClusterStoreTests`), and the run ends with `✔ Test run with N tests in M suites passed`.
+Expected: every test passes, including all existing suites; the new files add 150 Swift Testing tests (8 + 6 + 13 + 20 + 47 + 6 + 11 + 24 + 12 + 2 added to `ResubmitModelsTests` + 1 added to `ClusterStoreTests`), and the run ends with `✔ Test run with N tests in M suites passed`.
 
 - [ ] **Step 3: Build the app target and check for new warnings.**
 
@@ -6010,6 +6194,7 @@ cd "$WT" && git add README.md && git commit -m "docs: document cross-cluster res
   5. Repeat with a 2-task array (`--array=0-1`) and once with a script that reads an absolute path outside the repo (expect the orange "Script paths are not rewritten" warning and a notification, no failure). Also try a repository under `/tmp` (expect "Resubmission failed": outside the home, project and scratch storage) and, if one cluster has a different home path, a repository under your home.
   6. Force a failure: click **Sign out** equivalent by running `globus logout`, wait for the next refresh, and confirm the "Automatic resubmission is paused" notification and that the original job is still pending. Also try a destination whose collection ID is missing and confirm the "Resubmission failed" notification (and the email if you enabled it).
   7. Click **Cancel move** on a move that is transferring and on one that is queued on both sides; confirm the original stays queued and only the copy is cancelled.
+  8. Project group pairing: with a repository under nibi `/project/def-wangcs` and no pairing, expect 'project group def-wangcs not found on tamia (add a pairing in Settings)' and no move; add the pairing `nibi=def-wangcs, tamia=aip-wangcs` in Settings and expect the destination path to read `/project/aip-wangcs/...` and the disk check to use the `aip-wangcs` row.
 
 - [ ] **Step 6: Stop.** Do not push. Report the branch name, `git log --oneline` for the 14 task commits, the `swt` output, and the manual-check results to Yu Chu and wait for an explicit yes before any push or PR.
 
@@ -6038,7 +6223,7 @@ cd "$WT" && git add README.md && git commit -m "docs: document cross-cluster res
 
 1. **Swift Testing, not XCTest.** The request and spec say XCTest; the repo and its CI use Swift Testing, so the plan follows the repo.
 2. **Array range comes from the submit line.** `--array=<range%throttle>` is read from the inspected `SubmitLine` (`ResubmitPaths.arrayRange`). A `#SBATCH --array` directive inside the script needs no help because the copied script carries it. The spec's "`ArrayTaskThrottle` from `scontrol`" is not parsed; it would only matter for an array whose range was changed with `scontrol update` after submission.
-3. **Paths are mapped by storage root, not mirrored.** `WorkDir` is walked upward to find the ancestor whose `readlink -f` equals the inspected `editRoot`; that logical root (what the user sees, such as `/project/def-pi/...`) is classified as home, project or scratch on the source cluster and re-rooted onto the same root on the destination (home is `/home/leihan` on one cluster and `/home/l/leihan` on another). If no ancestor matches, the inspected `editRoot` is used as is. Roots are discovered over ssh and cached per cluster; a path outside every root is not resubmitted, and a cluster without the matching root (for example a group allocation) is skipped. Replaces the earlier "mirror the same absolute path" rule.
+3. **Paths are mapped by storage root, not mirrored.** `WorkDir` is walked upward to find the ancestor whose `readlink -f` equals the inspected `editRoot`; that logical root (what the user sees, such as `/project/def-pi/...`) is classified as home, project or scratch on the source cluster and re-rooted onto the same root on the destination (home is `/home/leihan` on one cluster and `/home/l/leihan` on another). If no ancestor matches, the inspected `editRoot` is used as is. Roots are discovered over ssh and cached per cluster; a path outside every root is not resubmitted, and a cluster without the matching root (for example a group allocation) is skipped unless a project group pairing (Settings) names that cluster's group for the same allocation. Replaces the earlier "mirror the same absolute path" rule.
 4. **Start estimates are compared as waits.** Each candidate prints its own `date`; wait = estimated start − that clock. The spec said "earliest start"; this is the same ordering without time-zone skew.
 5. **The estimate omits `--partition`.** The dry run copies account, time, nodes, CPUs, memory, and GPUs but not the partition, because partition names differ per cluster and the spec wants each cluster judged on its own merits. The captured fixture `sbatch-test-only-ok.txt` (Task 1) must show the dry run is accepted without it; Task 4 has a fixture gate for exactly this.
 6. **Copy tagging.** The copy is submitted with `--comment=smon-move:<move uuid>` (placed after the user's own flags) so a restart can find an already-accepted job; this uses the job comment field, which a user script could normally set itself.

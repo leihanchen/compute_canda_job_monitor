@@ -521,13 +521,24 @@ public enum ResubmitPaths {
     }
 
     /// Maps `path` from the source cluster's storage root onto the same root of the destination.
+    /// A project group the destination lacks falls back to the group a pairing names for that cluster.
     public static func mapping(
         for path: String,
         from source: StorageRoots,
-        to destination: StorageRoots
+        to destination: StorageRoots,
+        pairings: [ProjectGroupPairing] = [],
+        sourceCluster: String = "",
+        destinationCluster: String = ""
     ) -> Result<PathMapping, PathMappingError> {
         guard let root = source.root(containing: path) else { return .failure(.outsideKnownRoots(path)) }
-        guard let target = destination.root(forKey: root.key) else { return .failure(.missingOnDestination(root.key)) }
+        let groupPrefix = "project/"
+        let paired = root.key.hasPrefix(groupPrefix)
+            ? pairings.lazy
+                .compactMap { $0.pairedGroup(for: String(root.key.dropFirst(groupPrefix.count)), from: sourceCluster, to: destinationCluster) }
+                .compactMap { destination.root(forKey: groupPrefix + $0) }
+                .first
+            : nil
+        guard let target = destination.root(forKey: root.key) ?? paired else { return .failure(.missingOnDestination(root.key)) }
         return .success(PathMapping(sourcePrefixes: root.prefixes, destinationRoot: target.path))
     }
 
