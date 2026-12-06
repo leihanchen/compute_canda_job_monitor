@@ -1,0 +1,5317 @@
+# Cross-Cluster Job Resubmission Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** When a monitored Slurm job (or whole job array) stays pending on one cluster longer than a user-chosen wait interval, copy its repository to the best other logged-in cluster with Globus, submit the same job there, keep both queued, and cancel whichever is still waiting as soon as the other starts. Every failed step posts a macOS notification and can optionally email the user.
+
+**Architecture:** Add a UI-free `Resubmit/` module to `SlurmMonitorCore` beside `AutoDebug/`: `ResubmitModels` (persisted move state and `ResubmitStore`), `ResubmitParsers` (`sbatch --test-only`, `diskusage_report`), `GlobusTransfer` (Mac `globus` CLI through `CommandRunner`), `ResubmitRemote` (remote script builders and parsers over `ClusterTransport`), `TargetPicker`, `ResubmitEligibility` / `RaceDecision`, and an `@MainActor ResubmitCoordinator` driven by `AppEnvironment.reconcile` exactly like `AutoDebugCoordinator`. Extend `SlurmMonitorApp` with `AppPaths` entries, a short poll loop, a Settings section, and a Jobs-tab badge with **Cancel move**. Real command output is captured once as test fixtures (Task 1) and the parsers are checked against it.
+
+**Tech Stack:** Swift 6.3 toolchain (Command Line Tools only, no Xcode), SwiftPM (`swift-tools-version: 6.0`, `.macOS(.v14)`, `swiftLanguageModes: [.v5]`), SwiftUI/AppKit, Combine, Swift Testing (`import Testing`), OpenSSH `BatchMode=yes` via the existing `ClusterTransport`, and the Mac `globus` CLI (`globus-cli`) via `CommandRunner`.
+
+**Spec:** [`docs/superpowers/specs/2026-12-05-cross-cluster-resubmission-design.md`](../specs/2026-12-05-cross-cluster-resubmission-design.md)
+
+## Global Constraints
+
+- **Worktree isolation:** Perform all edits, builds, tests, and commits exclusively inside `/Users/mac/Documents/github_repo/compute_canda_job_monitor/.worktrees/cross-cluster-resubmission` on branch `feature/cross-cluster-resubmission`. Never modify the root checkout on `main`. **Never push, force-push, or open a PR** from this plan; stop after the last commit and ask Yu Chu.
+- **Test framework:** The repo uses **Swift Testing** (`import Testing`, `@Test`, `#expect`), not XCTest, so every test below is Swift Testing and sits in `Tests/SlurmMonitorCoreTests/`. Filters match on the test file name, so `--filter ResubmitSettingsTests` runs everything in `ResubmitSettingsTests.swift`.
+- **CLT test command (no Xcode installed).** Define this once per shell; every "Run" step below calls it as `swt --filter <FileName>`. With full Xcode, plain `swift test --filter <FileName>` is equivalent.
+  ```bash
+  export WT=/Users/mac/Documents/github_repo/compute_canda_job_monitor/.worktrees/cross-cluster-resubmission
+  swt() {
+    swift test --package-path "$WT" \
+      --enable-swift-testing --disable-xctest \
+      -Xswiftc -F -Xswiftc /Library/Developer/CommandLineTools/Library/Developer/Frameworks \
+      -Xlinker -F -Xlinker /Library/Developer/CommandLineTools/Library/Developer/Frameworks \
+      -Xlinker -rpath -Xlinker /Library/Developer/CommandLineTools/Library/Developer/Frameworks \
+      -Xlinker -rpath -Xlinker /Library/Developer/CommandLineTools/Library/Developer/usr/lib \
+      "$@"
+  }
+  ```
+- **Expected outputs:** the test counts and failure texts below were measured with a Swift 6.3 toolchain on Linux against exactly these sources (Core code only; the SwiftUI and `AppEnvironment` edits can only be built on macOS). The 8 `fixture…` tests were counted but could not pass there, since the real captures come from Task 1; they pass once the fixtures are in place. macOS prints the same `✔ Test run with N tests in 0 suites passed after …` line; only timings differ. "Expected: FAIL" before an implementation step means a compile error naming the missing type (`cannot find 'X' in scope`) unless stated otherwise.
+- **Fixtures first:** No parser may be trusted until its captured sample exists (Task 1). If a real sample disagrees with a parser or synthetic test in Tasks 4–6, change the parser **and** its synthetic test to match the sample, say so in the commit message, and continue. Never edit a fixture to make a test pass.
+- **Remote scripts:** `ClusterTransport.run` runs `bash -l -s` over SSH and **throws on a non-zero exit**. Every remote script therefore ends with `echo '@@END'`, reports problems as `@@ERR ...` text, and the Swift side parses markers. A missing `@@END` means "output was cut off" and parses to `nil`.
+- **Safety rules (spec anti-goals):** never pass a delete option to Globus; never `scancel` the original before the copy has been accepted and both sides are queued; only probe (`sbatch --test-only`, `diskusage_report`) clusters whose `ClusterView.status == .live`; never open a login or MFA prompt from a background path; never treat a Slurm *error* as "job is gone".
+- **Privacy:** no Globus tokens, no collection UUIDs, no SMTP secrets, and no personal email addresses in source or git defaults. Collection IDs live only in `~/.slurm-monitor/globus-collections.json`. Fixtures are redacted by the capture scripts (username, PI allocation names, email).
+- **Defaults & caps:** `autoResubmitEnabled = false`, wait interval `24h`, `emailResubmitFailuresEnabled = false`, quota margins 1 GiB and 1,000 files, Globus stall window 30 minutes, short poll 30 s, store retention 30 terminal records / 14 days. A test-only wait override exists as the environment variable `SLURM_MONITOR_RESUBMIT_WAIT_SECONDS` (not a Settings option).
+- **Commits:** one commit per task, on the feature branch only. Never `git push`.
+
+## Review Focus
+
+1. **Restart safety (anti-goal: second transfer or second `sbatch`).** The Globus task id is persisted before the step counts as started (Task 9); a restarted `.transferring` move polls the same task; the submit script reuses a job already tagged `--comment=smon-move:<uuid>` (Tasks 6 and 9).
+2. **Never cancel the original early.** No `scancel` exists before `.racing`; a rejected or failed submit leaves the original untouched (tests in Tasks 9 and 10).
+3. **Start estimates across clusters.** Wait is `--test-only` start minus *that cluster's own* `date`, so clusters in different time zones rank correctly (Task 7).
+4. **Unknown is not gone.** A Slurm error while looking up a job parses to `nil` (retry), never `.gone` (which would end the race with both copies still queued) (Task 6).
+5. **Symlinked project paths.** The mirrored path is the *logical* path the user sees (for example `/project/def-pi/...`), derived from `WorkDir`; the physical `realpath` root is only used for sizing (Task 6).
+6. **`--comment` override.** The idempotency tag is inserted after the user's own flags so a user `--comment` cannot hide it (Task 6).
+
+---
+
+## File Structure
+
+```text
+scripts/
+  capture-cluster-fixtures.sh                   # run on a cluster login node; captures real command output
+  capture-globus-fixtures.sh                    # run on the Mac; captures real globus CLI output
+Package.swift                                   # exclude Tests/.../Fixtures from the test target
+Sources/SlurmMonitorCore/
+  Model/AppSettings.swift                       # add ResubmitWaitInterval + 3 fields + shouldEmailResubmitFailures
+  Resubmit/
+    ResubmitModels.swift                        # ResubmitStep, ResubmitSide, ResubmitMove, PersistedResubmitState, ResubmitStore
+    ResubmitParsers.swift                       # TestOnlyResult, SbatchTestOnlyParser, DiskUsageRow, DiskUsageReportParser
+    GlobusTransfer.swift                        # GlobusError, statuses, GlobusCollections, GlobusOutputParser, GlobusTransferring, GlobusTransfer
+    ResubmitRemote.swift                        # remote script builders/parsers, ResubmitPaths (mirrored path, submit command, outside-path scan)
+    TargetPicker.swift                          # PickRequest, TargetSelection, TargetPickError, TargetPicker
+    ResubmitEligibility.swift                   # EligibleJob, ResubmitEligibility, RaceAction, RaceDecision
+    ResubmitCoordinator.swift                   # @MainActor pipeline: inspect, pick, transfer, submit, race, cancel, failure reporting
+Sources/SlurmMonitorApp/
+  AppEnvironment.swift                          # AppPaths entries, construct ResubmitCoordinator, 30 s poll loop, reconcile hooks
+  Views/SettingsView.swift                      # Cross-cluster resubmission section + Globus sign-in row
+  Views/JobsTab.swift                           # badge linking original and copy, Cancel move button
+Tests/SlurmMonitorCoreTests/
+  Fixtures/                                     # real captured samples + README.md (Task 1)
+  ResubmitFixtures.swift                        # ResubmitFixture.text(_:) loader
+  ResubmitRig.swift                             # fakes + scripted remote world for coordinator tests
+  ResubmitSettingsTests.swift
+  ClusterStoreTests.swift                       # one added legacy-settings test
+  ResubmitModelsTests.swift
+  ResubmitParsersTests.swift
+  GlobusTransferTests.swift
+  ResubmitRemoteTests.swift
+  TargetPickerTests.swift
+  ResubmitEligibilityTests.swift
+  ResubmitCoordinatorTests.swift
+  ResubmitRaceTests.swift
+```
+
+---
+
+## Task 1: Capture real samples as fixtures (manual step for Yu Chu)
+
+**Why this comes first:** the spec marks four things "verify, do not guess": the `sbatch --test-only` output, the `diskusage_report` layout, the exact `globus` flags and JSON shape, and the collection mapping. The parsers in Tasks 4–6 are written for formats we believe in; these captures are the ground truth they are checked against.
+
+**Files:**
+- Create: `scripts/capture-cluster-fixtures.sh`, `scripts/capture-globus-fixtures.sh`, `Tests/SlurmMonitorCoreTests/Fixtures/README.md`
+- Modify: `Package.swift`
+- Create (captured, by hand): the 15 files listed in Step 6
+
+**Interfaces:**
+- Consumes: nothing.
+- Produces: `Tests/SlurmMonitorCoreTests/Fixtures/{diskusage-report.txt, cluster-now.txt, sbatch-test-only-ok.txt, sbatch-test-only-rejected.txt, squeue-sample.txt, scontrol-show-pending-job.txt, side-state-pending.txt, side-state-finished.txt, side-state-unknown.txt, globus-version.txt, globus-whoami.txt, globus-transfer-help.txt, globus-transfer-submit.json, globus-task-show-active.json, globus-task-show-succeeded.json}` and `~/.slurm-monitor/globus-collections.json` (outside git).
+
+- [ ] **Step 1: Create the cluster capture script** at `scripts/capture-cluster-fixtures.sh`:
+
+
+```bash
+#!/usr/bin/env bash
+# Run this ON a cluster login node (rorqual, nibi, fir, ...). It captures real output of the exact
+# commands the app will run, so the parsers are written against reality instead of guesses.
+#
+#   ACCOUNT=def-yourpi PENDING_JOB_ID=1234567 ./capture-cluster-fixtures.sh
+#
+# ACCOUNT          your Slurm account (omit if the cluster does not require --account for sbatch)
+# PENDING_JOB_ID   a job of yours that is currently PENDING (see README: submit a held job)
+# SMON_FIXTURE_DIR output directory (default: ./smon-fixtures)
+set -u
+
+OUT="${SMON_FIXTURE_DIR:-$PWD/smon-fixtures}"
+mkdir -p "$OUT"
+
+# Replace your username and PI/allocation names so the files are safe to commit.
+redact() {
+    sed -E \
+        -e "s#/home/${USER}#/home/tester#g" \
+        -e "s/\\b${USER}\\b/tester/g" \
+        -e 's/\b(def|rrg|rpp|ctb|aip)-[A-Za-z0-9_-]+/\1-pi/g'
+}
+
+save() {
+    # save <file> <command...>: run the command, merge stderr, redact, write to $OUT/<file>
+    local file="$1"
+    shift
+    "$@" 2>&1 | redact > "$OUT/$file"
+    echo "wrote $OUT/$file ($(wc -l < "$OUT/$file") lines)"
+}
+
+side_state() {
+    # Same commands as ResubmitRemote.sideStateScript, for one job id.
+    local id="$1"
+    echo '@@SQUEUE'
+    squeue -h -j "$id" -o '%i|%T|%S' 2>&1 || true
+    echo '@@SACCT'
+    sacct -j "$id" -X -n -P -o JobID,State,Start 2>&1 || true
+    echo '@@END'
+}
+
+account_flag=()
+if [ -n "${ACCOUNT:-}" ]; then account_flag=("--account=${ACCOUNT}"); fi
+
+# Resources the app copies from the pending job (partition is deliberately omitted).
+test_only_args=(--test-only --time=0-01:00:00 --nodes=1 --ntasks=1 --cpus-per-task=1 --mem=1G)
+
+save diskusage-report.txt diskusage_report
+save cluster-now.txt date +%Y-%m-%dT%H:%M:%S
+save sbatch-test-only-ok.txt sbatch "${test_only_args[@]}" ${account_flag[@]+"${account_flag[@]}"} --wrap=true
+save sbatch-test-only-rejected.txt sbatch "${test_only_args[@]}" --account=smon-not-a-real-account --wrap=true
+save squeue-sample.txt squeue -u "$USER" -h -o '%i|%j|%T|%P|%a|%M|%l|%D|%C|%m|%b|%R|%V|%S|%Z'
+
+if [ -n "${PENDING_JOB_ID:-}" ]; then
+    save scontrol-show-pending-job.txt scontrol show job -o "$PENDING_JOB_ID"
+    save side-state-pending.txt side_state "$PENDING_JOB_ID"
+else
+    echo "PENDING_JOB_ID not set: skipped scontrol-show-pending-job.txt and side-state-pending.txt" >&2
+fi
+
+FINISHED_JOB_ID=$(sacct -u "$USER" -X -n -P -S now-7days -s CD -o JobID 2>/dev/null | head -n 1)
+if [ -n "$FINISHED_JOB_ID" ]; then
+    save side-state-finished.txt side_state "$FINISHED_JOB_ID"
+else
+    echo "No completed job in the last 7 days: skipped side-state-finished.txt (rerun after any job completes)" >&2
+fi
+save side-state-unknown.txt side_state 1
+
+echo
+echo "Done. Review every file for anything private, then copy them into"
+echo "Tests/SlurmMonitorCoreTests/Fixtures/ in the worktree."
+```
+
+- [ ] **Step 2: Create the Globus capture script** at `scripts/capture-globus-fixtures.sh`:
+
+
+```bash
+#!/usr/bin/env bash
+# Run this ON YOUR MAC after `globus login`. It runs the exact `globus` commands the app will run,
+# on a tiny throwaway directory, and saves the real output.
+#
+#   SRC_COLLECTION=<uuid> DST_COLLECTION=<uuid> \
+#   SRC_PATH=/home/<you>/smon-probe DST_PATH=/home/<you>/smon-probe \
+#   ./capture-globus-fixtures.sh
+#
+# SRC_PATH must be a tiny directory (one small file) that already exists on the source collection.
+# SMON_FIXTURE_DIR output directory (default: ./smon-fixtures)
+set -u
+
+: "${SRC_COLLECTION:?set SRC_COLLECTION}" "${DST_COLLECTION:?set DST_COLLECTION}"
+: "${SRC_PATH:?set SRC_PATH}" "${DST_PATH:?set DST_PATH}"
+
+OUT="${SMON_FIXTURE_DIR:-$PWD/smon-fixtures}"
+mkdir -p "$OUT"
+GLOBUS="${GLOBUS:-$(command -v globus || true)}"
+if [ -z "$GLOBUS" ]; then echo "globus CLI not found (pip install globus-cli, or set GLOBUS=/path)" >&2; exit 1; fi
+
+redact() {
+    sed -E \
+        -e "s#/home/${USER}#/home/tester#g" \
+        -e 's/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/me@example.com/g'
+}
+
+"$GLOBUS" --version 2>&1 | redact > "$OUT/globus-version.txt"
+"$GLOBUS" whoami 2>&1 | redact > "$OUT/globus-whoami.txt"
+"$GLOBUS" transfer --help 2>&1 | redact > "$OUT/globus-transfer-help.txt"
+
+# Exactly the arguments GlobusTransfer.startTransfer uses.
+"$GLOBUS" transfer --recursive --sync-level checksum --label smon-fixture-capture --format json \
+    "$SRC_COLLECTION:$SRC_PATH" "$DST_COLLECTION:$DST_PATH" 2>&1 | redact > "$OUT/globus-transfer-submit.json"
+echo "submit output:"
+cat "$OUT/globus-transfer-submit.json"
+
+TASK_ID=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["task_id"])' "$OUT/globus-transfer-submit.json" 2>/dev/null || true)
+if [ -z "$TASK_ID" ]; then
+    echo "No task_id in the submit output. If it mentions consent or a session requirement, keep the file as-is" >&2
+    echo "and tell the agent: the plan needs a consent-handling branch." >&2
+    exit 1
+fi
+
+"$GLOBUS" task show --format json "$TASK_ID" 2>&1 | redact > "$OUT/globus-task-show-active.json"
+echo "first task status:"
+cat "$OUT/globus-task-show-active.json"
+
+for _ in $(seq 1 60); do
+    "$GLOBUS" task show --format json "$TASK_ID" 2>&1 | redact > "$OUT/globus-task-show-succeeded.json"
+    if grep -q '"SUCCEEDED"' "$OUT/globus-task-show-succeeded.json"; then
+        echo "task SUCCEEDED"
+        break
+    fi
+    sleep 10
+done
+
+echo
+echo "Done. If globus-task-show-active.json already says SUCCEEDED, that is fine (the transfer was tiny)."
+echo "Copy the files into Tests/SlurmMonitorCoreTests/Fixtures/ in the worktree."
+```
+
+- [ ] **Step 3: Exclude fixtures from the test target and document them.**
+
+In `Package.swift`, change the test target to:
+
+```swift
+        .testTarget(
+            name: "SlurmMonitorCoreTests",
+            dependencies: ["SlurmMonitorCore"],
+            exclude: ["Fixtures"]
+        )
+```
+
+Create `Tests/SlurmMonitorCoreTests/Fixtures/README.md`:
+
+```markdown
+# Captured samples
+
+Real output captured by `scripts/capture-cluster-fixtures.sh` (on a cluster login node) and
+`scripts/capture-globus-fixtures.sh` (on the Mac). Tests read these files through
+`ResubmitFixture.text(_:)`. Files are redacted (username, PI allocation, email); do not hand-edit them
+to make a test pass. If a cluster's real output changes, re-capture and update the parser instead.
+
+| File | Produced by | Used by |
+|---|---|---|
+| `diskusage-report.txt` | `diskusage_report` | `DiskUsageReportParser` |
+| `sbatch-test-only-ok.txt`, `sbatch-test-only-rejected.txt` | `sbatch --test-only ...` | `SbatchTestOnlyParser` |
+| `cluster-now.txt` | `date +%Y-%m-%dT%H:%M:%S` | reference for the `@@NOW` probe section |
+| `squeue-sample.txt` | the app's own `squeue -o` format | job-id shapes (`ResubmitEligibility.masterID`) |
+| `scontrol-show-pending-job.txt` | `scontrol show job -o <pending id>` | confirms `SubmitLine=` exists for pending jobs |
+| `side-state-pending.txt`, `side-state-finished.txt`, `side-state-unknown.txt` | `ResubmitRemote.sideStateScript` commands | `ResubmitRemote.parseSideState` |
+| `globus-version.txt`, `globus-whoami.txt`, `globus-transfer-help.txt` | `globus` | reference for flags |
+| `globus-transfer-submit.json` | `globus transfer ... --format json` | `GlobusOutputParser.parseSubmit` |
+| `globus-task-show-active.json`, `globus-task-show-succeeded.json` | `globus task show --format json` | `GlobusOutputParser.parseTask` |
+
+Optional: capture a second cluster into `Fixtures/<cluster-name>/` (same file names). Tests only read the
+top-level files; the second set is for comparing formats between clusters.
+```
+
+- [ ] **Step 4: Verify the package still builds and commit the scripts.**
+
+Run:
+
+```bash
+cd "$WT" && chmod +x scripts/capture-cluster-fixtures.sh scripts/capture-globus-fixtures.sh \
+  && bash -n scripts/capture-cluster-fixtures.sh && bash -n scripts/capture-globus-fixtures.sh \
+  && swift build 2>&1 | tail -3
+```
+Expected: no output from `bash -n`, then `Build complete!`.
+
+Commit:
+
+```bash
+cd "$WT" && git add Package.swift scripts/capture-cluster-fixtures.sh scripts/capture-globus-fixtures.sh Tests/SlurmMonitorCoreTests/Fixtures/README.md \
+  && git commit -m "chore(resubmit): add fixture capture scripts and exclude Fixtures from the test target"
+```
+
+- [ ] **Step 5 (MANUAL, Yu Chu): capture cluster samples.** Pick the cluster you use most (call it `<cluster>`; do it a second time on another cluster if you can).
+  1. Copy the script to the cluster: `scp "$WT/scripts/capture-cluster-fixtures.sh" <cluster>:~/`.
+  2. On the cluster, create a **held** array job so something is pending without ever running (replace the account; drop `--account` if the cluster does not need it):
+     ```bash
+     sbatch --hold --array=0-3%1 --time=0-00:05:00 --nodes=1 --ntasks=1 --account=def-yourpi --wrap='sleep 1'
+     ```
+     Note the printed job id.
+  3. Run `ACCOUNT=def-yourpi PENDING_JOB_ID=<that id> bash ~/capture-cluster-fixtures.sh`. If you have no completed job in the last 7 days, it skips `side-state-finished.txt`; run any tiny job (`sbatch --wrap=true`), wait for it to finish, and run the script again.
+  4. Cancel the held job: `scancel <that id>`.
+  5. Copy `~/smon-fixtures/` back to the Mac and read every file once for anything private.
+
+- [ ] **Step 6 (MANUAL, Yu Chu): capture Globus samples.**
+  1. Make sure the CLI works: `globus login` (browser sign-in), then `globus whoami`.
+  2. Find each cluster's collection UUID in the Globus web app (Collections, search for the cluster name). Create `~/.slurm-monitor/globus-collections.json` — keys are the cluster names exactly as shown in Slurm Monitor (matching is case-insensitive):
+     ```json
+     {"collections": {"rorqual": "<collection-uuid>", "nibi": "<collection-uuid>"}}
+     ```
+     This file stays outside git.
+  3. On the source cluster create a tiny probe directory: `mkdir -p ~/smon-probe && echo hello > ~/smon-probe/hello.txt`.
+  4. On the Mac run:
+     ```bash
+     SRC_COLLECTION=<source-uuid> DST_COLLECTION=<destination-uuid> \
+     SRC_PATH=/home/<you>/smon-probe DST_PATH=/home/<you>/smon-probe \
+     bash "$WT/scripts/capture-globus-fixtures.sh"
+     ```
+  5. If the submit step fails with a consent or session message, **stop**: keep `globus-transfer-submit.json` as written and tell the agent. The plan then needs a consent-handling branch in `GlobusTransfer.startTransfer` before Task 5 continues.
+
+- [ ] **Step 7: Copy the captured files into the repo and review them against the draft parsers.**
+
+Copy the files from both capture runs into `Tests/SlurmMonitorCoreTests/Fixtures/`, then run:
+
+```bash
+cd "$WT" && ls Tests/SlurmMonitorCoreTests/Fixtures | sort
+```
+Expected: the 15 files listed under "Produces" plus `README.md`.
+
+Read each file once and answer these questions in your task notes (the answers decide whether Tasks 4–6 need parser tweaks):
+- `diskusage-report.txt`: is each data row `<mount> (<scope>) <used>/<quota> <files>/<files-quota>`? Which units appear (`B`, `kB`, `MB`, `GB`, `TB`, with or without a space)? Does the project row's scope contain the allocation name (for example `def-pi`)?
+- `sbatch-test-only-ok.txt`: does it contain `to start at YYYY-MM-DDTHH:MM:SS`? Is the account argument accepted without `--partition`?
+- `sbatch-test-only-rejected.txt`: is the error text on stderr merged into the same stream, and does it contain the word `error`?
+- `squeue-sample.txt`: what does a pending array row's job id look like (`123_[0-3%1]`)?
+- `scontrol-show-pending-job.txt`: does it contain `SubmitLine=` and `JobState=PENDING`?
+- `side-state-*.txt`: what does `squeue -j` print for a finished or unknown job (expected: `slurm_load_jobs error: Invalid job id specified`)?
+- `globus-transfer-submit.json`: keys `task_id` and `code`? `globus-task-show-*.json`: keys `status`, `bytes_transferred`, `files_transferred`, `nice_status`, `fatal_error.description`? Does `globus-transfer-help.txt` list `--recursive`, `--sync-level`, `--label`, and `--format`?
+
+Any "no" is not a blocker: Tasks 4–6 say exactly where to adapt.
+
+- [ ] **Step 8: Commit the fixtures.**
+
+```bash
+cd "$WT" && git add Tests/SlurmMonitorCoreTests/Fixtures \
+  && git commit -m "test(resubmit): add captured cluster and Globus fixtures"
+```
+
+---
+
+## Task 2: Settings fields (`AppSettings`)
+
+**Files:**
+- Modify: `Sources/SlurmMonitorCore/Model/AppSettings.swift`
+- Create: `Tests/SlurmMonitorCoreTests/ResubmitSettingsTests.swift`
+- Modify: `Tests/SlurmMonitorCoreTests/ClusterStoreTests.swift`
+
+**Interfaces:**
+- Consumes: existing `AppSettings` (`notificationEmail`, memberwise `init`, `CodingKeys`, `init(from:)`).
+- Produces:
+  - `public enum ResubmitWaitInterval: Int, Codable, CaseIterable, Identifiable, Sendable` (`hours12 = 12 … hours48 = 48`, `seconds`, `displayName`)
+  - `AppSettings.autoResubmitEnabled: Bool`, `autoResubmitWaitInterval: ResubmitWaitInterval`, `emailResubmitFailuresEnabled: Bool`
+  - `AppSettings.shouldEmailResubmitFailures: Bool` (checkbox on **and** a non-blank `notificationEmail`)
+
+- [ ] **Step 1: Write the failing tests.** Create `Tests/SlurmMonitorCoreTests/ResubmitSettingsTests.swift`:
+
+
+```swift
+import Foundation
+import Testing
+@testable import SlurmMonitorCore
+
+@Test func resubmitSettingsDefaultToOffWith24Hours() {
+    let settings = AppSettings()
+
+    #expect(settings.autoResubmitEnabled == false)
+    #expect(settings.autoResubmitWaitInterval == .hours24)
+    #expect(settings.emailResubmitFailuresEnabled == false)
+}
+
+@Test func resubmitSettingsDecodeFromJSONWithoutTheNewKeys() throws {
+    let settings = try JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8))
+
+    #expect(settings.autoResubmitEnabled == false)
+    #expect(settings.autoResubmitWaitInterval == .hours24)
+    #expect(settings.emailResubmitFailuresEnabled == false)
+}
+
+@Test func resubmitSettingsRoundTripThroughJSON() throws {
+    let original = AppSettings(
+        autoResubmitEnabled: true,
+        autoResubmitWaitInterval: .hours48,
+        emailResubmitFailuresEnabled: true
+    )
+
+    let decoded = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(original))
+
+    #expect(decoded.autoResubmitEnabled)
+    #expect(decoded.autoResubmitWaitInterval == .hours48)
+    #expect(decoded.emailResubmitFailuresEnabled)
+}
+
+@Test func resubmitWaitIntervalOffersFiveChoicesInSeconds() {
+    #expect(ResubmitWaitInterval.allCases.map(\.rawValue) == [12, 18, 24, 36, 48])
+    #expect(ResubmitWaitInterval.hours12.seconds == 43_200)
+    #expect(ResubmitWaitInterval.hours48.seconds == 172_800)
+}
+
+@Test func resubmitFailureEmailNeedsTheCheckboxAndASavedAddress() {
+    #expect(AppSettings(notificationEmail: "me@example.com", emailResubmitFailuresEnabled: true).shouldEmailResubmitFailures)
+    #expect(!AppSettings(notificationEmail: "  ", emailResubmitFailuresEnabled: true).shouldEmailResubmitFailures)
+    #expect(!AppSettings(notificationEmail: "me@example.com", emailResubmitFailuresEnabled: false).shouldEmailResubmitFailures)
+}
+```
+
+Append this test to `Tests/SlurmMonitorCoreTests/ClusterStoreTests.swift`, directly after `settingsFromOlderVersionKeepValuesAndDefaultShowInDock` (it covers settings saved by the current production build, which has none of the new keys):
+
+
+```swift
+@Test func settingsFromTheProductionVersionWithoutResubmitKeysStillLoad() throws {
+    let suiteName = "ClusterStoreTests.\(UUID().uuidString)"
+    let defaults = try #require(UserDefaults(suiteName: suiteName))
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+
+    let legacy = #"{"refreshIntervalMinutes":12,"autoDebugEnabled":true,"emailNotificationsEnabled":true,"notificationEmail":"me@example.com"}"#
+    defaults.set(Data(legacy.utf8), forKey: "appSettings")
+    let loaded = AppSettings.load(from: defaults)
+
+    #expect(loaded.refreshIntervalMinutes == 12)
+    #expect(loaded.autoDebugEnabled == true)
+    #expect(loaded.notificationEmail == "me@example.com")
+    #expect(loaded.autoResubmitEnabled == false)
+    #expect(loaded.autoResubmitWaitInterval == .hours24)
+    #expect(loaded.emailResubmitFailuresEnabled == false)
+}
+```
+
+- [ ] **Step 2: Run to verify it fails.**
+
+
+```bash
+swt --filter ResubmitSettingsTests
+```
+Expected: FAIL (`ResubmitWaitInterval` and the new `AppSettings` members do not exist).
+
+- [ ] **Step 3: Implement.** Make these five edits in `Sources/SlurmMonitorCore/Model/AppSettings.swift`.
+
+(a) Insert the interval enum directly above `/// Global application preferences persisted in `UserDefaults`.`:
+
+```swift
+/// How long a job may sit pending on one cluster before automatic cross-cluster resubmission starts.
+public enum ResubmitWaitInterval: Int, Codable, CaseIterable, Identifiable, Sendable {
+    case hours12 = 12
+    case hours18 = 18
+    case hours24 = 24
+    case hours36 = 36
+    case hours48 = 48
+
+    public var id: Int { rawValue }
+
+    public var seconds: TimeInterval {
+        TimeInterval(rawValue) * 3_600
+    }
+
+    public var displayName: String {
+        "\(rawValue) hours"
+    }
+}
+
+```
+
+(b) Add the stored properties and the helper after `public var smtpFromAddress: String`:
+
+```swift
+    public var autoResubmitEnabled: Bool
+    public var autoResubmitWaitInterval: ResubmitWaitInterval
+    public var emailResubmitFailuresEnabled: Bool
+
+    /// `true` when a failed resubmission step should also send email (checkbox on and a recipient is saved).
+    public var shouldEmailResubmitFailures: Bool {
+        emailResubmitFailuresEnabled
+            && !notificationEmail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+```
+
+(c) In `init(...)`, change the last parameter and add three parameters and assignments:
+
+```swift
+        smtpFromAddress: String = "",
+        autoResubmitEnabled: Bool = false,
+        autoResubmitWaitInterval: ResubmitWaitInterval = .hours24,
+        emailResubmitFailuresEnabled: Bool = false
+    ) {
+```
+and, after `self.smtpFromAddress = smtpFromAddress`:
+```swift
+        self.autoResubmitEnabled = autoResubmitEnabled
+        self.autoResubmitWaitInterval = autoResubmitWaitInterval
+        self.emailResubmitFailuresEnabled = emailResubmitFailuresEnabled
+```
+
+(d) In `CodingKeys`, after `case smtpFromAddress`:
+
+```swift
+        case autoResubmitEnabled
+        case autoResubmitWaitInterval
+        case emailResubmitFailuresEnabled
+```
+
+(e) In `init(from:)`, after the `smtpFromAddress = ...` line:
+
+```swift
+        autoResubmitEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoResubmitEnabled)
+            ?? defaults.autoResubmitEnabled
+        autoResubmitWaitInterval = try c.decodeIfPresent(ResubmitWaitInterval.self, forKey: .autoResubmitWaitInterval)
+            ?? defaults.autoResubmitWaitInterval
+        emailResubmitFailuresEnabled = try c.decodeIfPresent(Bool.self, forKey: .emailResubmitFailuresEnabled)
+            ?? defaults.emailResubmitFailuresEnabled
+```
+
+Why `decodeIfPresent` with defaults: settings saved by older builds have none of these keys and must still load, with the feature off.
+
+- [ ] **Step 4: Run to verify it passes.**
+
+
+```bash
+swt --filter ResubmitSettingsTests
+swt --filter ClusterStoreTests
+```
+Expected: `Test run with 5 tests in 0 suites passed` for `ResubmitSettingsTests`; `ClusterStoreTests` passes with its existing tests plus `settingsFromTheProductionVersionWithoutResubmitKeysStillLoad`.
+
+- [ ] **Step 5: Commit.**
+
+
+```bash
+cd "$WT" && git add Sources/SlurmMonitorCore/Model/AppSettings.swift Tests/SlurmMonitorCoreTests/ResubmitSettingsTests.swift Tests/SlurmMonitorCoreTests/ClusterStoreTests.swift \
+  && git commit -m "feat(resubmit): add resubmission settings with off-by-default decoding"
+```
+
+---
+
+## Task 3: Move model and `ResubmitStore`
+
+**Files:**
+- Create: `Sources/SlurmMonitorCore/Resubmit/ResubmitModels.swift`
+- Create: `Tests/SlurmMonitorCoreTests/ResubmitModelsTests.swift`
+
+**Interfaces:**
+- Consumes: `Foundation` only. The store mirrors `DebugSessionStore` (atomic JSON write, bounded terminal history).
+- Produces:
+  - `enum ResubmitStep: String, Codable, CaseIterable` (`inspecting, picking, transferring, submitting, racing, cancellingLoser, succeeded, failed, cancelled`; `isTerminal`, `displayName`)
+  - `enum ResubmitSide: String, Codable` (`original`, `copy`)
+  - `struct ResubmitMove: Codable, Identifiable, Equatable, Sendable` (identity, clusters, paths, `globusTaskID`, `copyJobID`, `loser`, `step`, `lastError`, `lastNotifiedError`, `warning`, `emailStatus`, `progressMarker`, `progressAt`, `commentTag`, `involves(clusterID:masterJobID:)`)
+  - `struct PersistedResubmitState: Codable`
+  - `final class ResubmitStore` (`load()`, `save(_:now:)`, `maxTerminalMoves = 30`, `terminalRetentionDays = 14 * 86_400`)
+
+- [ ] **Step 1: Write the failing tests.** Create `Tests/SlurmMonitorCoreTests/ResubmitModelsTests.swift`:
+
+
+```swift
+import Foundation
+import Testing
+@testable import SlurmMonitorCore
+
+private func tempStoreURL() -> URL {
+    FileManager.default.temporaryDirectory
+        .appendingPathComponent(UUID().uuidString)
+        .appendingPathComponent("resubmit-moves.json")
+}
+
+private func move(
+    step: ResubmitStep = .inspecting,
+    updatedAt: Date = Date(timeIntervalSince1970: 1_800_000_000)
+) -> ResubmitMove {
+    ResubmitMove(
+        sourceClusterID: UUID(),
+        sourceClusterName: "rorqual",
+        originalJobID: "100",
+        jobName: "train",
+        isArray: false,
+        step: step,
+        createdAt: updatedAt,
+        updatedAt: updatedAt
+    )
+}
+
+@Test func resubmitStoreLoadsEmptyStateWhenTheFileIsMissing() throws {
+    let store = ResubmitStore(fileURL: tempStoreURL())
+
+    #expect(try store.load().moves.isEmpty)
+}
+
+@Test func resubmitStoreRoundTripsEveryField() throws {
+    let url = tempStoreURL()
+    defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+    var original = move(step: .racing)
+    original.destinationClusterID = UUID()
+    original.destinationClusterName = "nibi"
+    original.arrayRange = "0-99%10"
+    original.globusTaskID = "task-1"
+    original.copyJobID = "555"
+    original.progressAt = Date(timeIntervalSince1970: 1_800_000_100)
+
+    let store = ResubmitStore(fileURL: url)
+    try store.save(PersistedResubmitState(moves: [original]), now: Date(timeIntervalSince1970: 1_800_000_200))
+
+    #expect(try store.load().moves == [original])
+}
+
+@Test func resubmitStoreKeepsActiveMovesAndCapsTerminalHistory() throws {
+    let url = tempStoreURL()
+    defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    let active = move(step: .transferring, updatedAt: now.addingTimeInterval(-40 * 86_400))
+    let old = move(step: .succeeded, updatedAt: now.addingTimeInterval(-15 * 86_400))
+    let recent = (0..<(ResubmitStore.maxTerminalMoves + 5)).map { index in
+        move(step: .succeeded, updatedAt: now.addingTimeInterval(-Double(index) * 60))
+    }
+
+    let store = ResubmitStore(fileURL: url)
+    try store.save(PersistedResubmitState(moves: [active, old] + recent), now: now)
+    let loaded = try store.load().moves
+
+    #expect(loaded.contains { $0.id == active.id })
+    #expect(!loaded.contains { $0.id == old.id })
+    #expect(loaded.filter { $0.step.isTerminal }.count == ResubmitStore.maxTerminalMoves)
+}
+
+@Test func resubmitMoveInvolvesBothTheOriginalAndTheCopy() {
+    var item = move()
+    let destination = UUID()
+    item.destinationClusterID = destination
+    item.copyJobID = "555"
+
+    #expect(item.involves(clusterID: item.sourceClusterID, masterJobID: "100"))
+    #expect(item.involves(clusterID: destination, masterJobID: "555"))
+    #expect(!item.involves(clusterID: destination, masterJobID: "100"))
+    #expect(!item.involves(clusterID: item.sourceClusterID, masterJobID: "555"))
+}
+
+@Test func resubmitCommentTagIsStablePerMove() {
+    let item = move()
+
+    #expect(item.commentTag == "smon-move:\(item.id.uuidString.lowercased())")
+}
+
+@Test func onlyFinishedStepsAreTerminal() {
+    let terminal = ResubmitStep.allCases.filter(\.isTerminal)
+
+    #expect(terminal == [.succeeded, .failed, .cancelled])
+}
+```
+
+- [ ] **Step 2: Run to verify it fails.**
+
+
+```bash
+swt --filter ResubmitModelsTests
+```
+Expected: FAIL (`ResubmitStore`, `ResubmitMove`, … do not exist).
+
+- [ ] **Step 3: Implement.** Create `Sources/SlurmMonitorCore/Resubmit/ResubmitModels.swift`:
+
+
+```swift
+import Foundation
+
+/// Progress of one cross-cluster move; persisted so a restart resumes at the same step.
+public enum ResubmitStep: String, Codable, CaseIterable, Equatable, Sendable {
+    case inspecting
+    case picking
+    case transferring
+    case submitting
+    case racing
+    case cancellingLoser
+    case succeeded
+    case failed
+    case cancelled
+
+    public var isTerminal: Bool {
+        switch self {
+        case .succeeded, .failed, .cancelled:
+            return true
+        case .inspecting, .picking, .transferring, .submitting, .racing, .cancellingLoser:
+            return false
+        }
+    }
+
+    /// Short label shown on the Jobs-tab badge.
+    public var displayName: String {
+        switch self {
+        case .inspecting: return "inspecting"
+        case .picking: return "choosing cluster"
+        case .transferring: return "transferring"
+        case .submitting: return "submitting"
+        case .racing: return "queued on both"
+        case .cancellingLoser: return "cancelling loser"
+        case .succeeded: return "done"
+        case .failed: return "failed"
+        case .cancelled: return "cancelled"
+        }
+    }
+}
+
+/// Which side of a move a job belongs to.
+public enum ResubmitSide: String, Codable, Equatable, Sendable {
+    case original
+    case copy
+}
+
+/// One job (or array) moved from `sourceClusterName` to `destinationClusterName`.
+public struct ResubmitMove: Codable, Identifiable, Equatable, Sendable {
+    public var id: UUID
+    public var sourceClusterID: UUID
+    public var sourceClusterName: String
+    public var destinationClusterID: UUID?
+    public var destinationClusterName: String?
+    /// Master job ID on the source cluster (`ArrayJobId` for arrays, otherwise the plain job ID).
+    public var originalJobID: String
+    public var jobName: String
+    public var isArray: Bool
+    /// Value of `--array` from the original submit line (for example `0-99%10`), when present.
+    public var arrayRange: String?
+    public var submitLine: String?
+    /// Script path under the mirrored (logical) repository root.
+    public var scriptPath: String?
+    public var scriptArgs: [String]
+    /// Mirrored (logical) repository root used on both clusters.
+    public var editRoot: String?
+    public var workDir: String?
+    public var globusTaskID: String?
+    public var copyJobID: String?
+    public var loser: ResubmitSide?
+    public var step: ResubmitStep
+    public var lastError: String?
+    /// Last error text already shown to the user, so repeated identical `scancel` failures stay quiet.
+    public var lastNotifiedError: String?
+    public var warning: String?
+    public var emailStatus: String?
+    /// Last Globus byte+file counter seen, and when it last changed (stall detection).
+    public var progressMarker: Int64?
+    public var progressAt: Date?
+    public var createdAt: Date
+    public var updatedAt: Date
+
+    public init(
+        id: UUID = UUID(),
+        sourceClusterID: UUID,
+        sourceClusterName: String,
+        originalJobID: String,
+        jobName: String,
+        isArray: Bool,
+        step: ResubmitStep = .inspecting,
+        createdAt: Date,
+        updatedAt: Date? = nil
+    ) {
+        self.id = id
+        self.sourceClusterID = sourceClusterID
+        self.sourceClusterName = sourceClusterName
+        self.destinationClusterID = nil
+        self.destinationClusterName = nil
+        self.originalJobID = originalJobID
+        self.jobName = jobName
+        self.isArray = isArray
+        self.arrayRange = nil
+        self.submitLine = nil
+        self.scriptPath = nil
+        self.scriptArgs = []
+        self.editRoot = nil
+        self.workDir = nil
+        self.globusTaskID = nil
+        self.copyJobID = nil
+        self.loser = nil
+        self.step = step
+        self.lastError = nil
+        self.lastNotifiedError = nil
+        self.warning = nil
+        self.emailStatus = nil
+        self.progressMarker = nil
+        self.progressAt = nil
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt ?? createdAt
+    }
+
+    /// `sbatch --comment` value that tags the copy so a restart can find an already-accepted submission.
+    public var commentTag: String {
+        "smon-move:\(id.uuidString.lowercased())"
+    }
+
+    /// `true` when `jobID` on `clusterID` is this move's original or its copy (one-move rule).
+    public func involves(clusterID: UUID, masterJobID: String) -> Bool {
+        if clusterID == sourceClusterID, masterJobID == originalJobID {
+            return true
+        }
+        if let destinationClusterID, clusterID == destinationClusterID, let copyJobID, masterJobID == copyJobID {
+            return true
+        }
+        return false
+    }
+}
+
+/// On-disk shape of `resubmit-moves.json`.
+public struct PersistedResubmitState: Codable, Equatable, Sendable {
+    public var moves: [ResubmitMove]
+
+    public init(moves: [ResubmitMove] = []) {
+        self.moves = moves
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case moves
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        moves = try c.decodeIfPresent([ResubmitMove].self, forKey: .moves) ?? []
+    }
+}
+
+/// Atomic JSON store for `PersistedResubmitState` with bounded history retention.
+public final class ResubmitStore: Sendable {
+    public static let maxTerminalMoves = 30
+    public static let terminalRetentionDays: TimeInterval = 14 * 86_400
+
+    private let fileURL: URL
+
+    public init(fileURL: URL) {
+        self.fileURL = fileURL
+    }
+
+    /// Loads persisted moves from disk, returning empty state when absent.
+    public func load() throws -> PersistedResubmitState {
+        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+            return PersistedResubmitState()
+        }
+        let data = try Data(contentsOf: fileURL)
+        return try JSONDecoder().decode(PersistedResubmitState.self, from: data)
+    }
+
+    /// Prunes old terminal moves, then atomically writes the state.
+    public func save(_ state: PersistedResubmitState, now: Date = Date()) throws {
+        let pruned = Self.pruned(state, now: now)
+        try FileManager.default.createDirectory(
+            at: fileURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try encoder.encode(pruned).write(to: fileURL, options: .atomic)
+    }
+
+    static func pruned(_ state: PersistedResubmitState, now: Date) -> PersistedResubmitState {
+        let cutoff = now.addingTimeInterval(-terminalRetentionDays)
+        let recentTerminal = state.moves
+            .filter { $0.step.isTerminal && $0.updatedAt >= cutoff }
+            .sorted { $0.updatedAt > $1.updatedAt }
+            .prefix(maxTerminalMoves)
+        let keptTerminalIDs = Set(recentTerminal.map(\.id))
+        let kept = state.moves.filter { !$0.step.isTerminal || keptTerminalIDs.contains($0.id) }
+        return PersistedResubmitState(moves: kept)
+    }
+}
+```
+
+Notes on the shape: `lastNotifiedError` is persisted so a failed `scancel` retried across restarts still notifies only once per distinct error; `progressMarker`/`progressAt` implement the 30-minute stall rule without a timer; `involves` is the single definition of the one-move rule used by eligibility and by the Jobs-tab lookup; `save` uses the default `Date` coding on both sides so a round trip is exact.
+
+- [ ] **Step 4: Run to verify it passes.**
+
+
+```bash
+swt --filter ResubmitModelsTests
+```
+Expected: `Test run with 6 tests in 0 suites passed`.
+
+- [ ] **Step 5: Commit.**
+
+
+```bash
+cd "$WT" && git add Sources/SlurmMonitorCore/Resubmit/ResubmitModels.swift Tests/SlurmMonitorCoreTests/ResubmitModelsTests.swift \
+  && git commit -m "feat(resubmit): add persisted move model and store"
+```
+
+---
+
+
+## Task 4: `sbatch --test-only` and `diskusage_report` parsers
+
+**Files:**
+- Create: `Sources/SlurmMonitorCore/Resubmit/ResubmitParsers.swift`
+- Create: `Tests/SlurmMonitorCoreTests/ResubmitFixtures.swift`
+- Create: `Tests/SlurmMonitorCoreTests/ResubmitParsersTests.swift`
+
+**Interfaces:**
+- Consumes: `SlurmTime.date(_:)` (existing); Task 1 fixtures `diskusage-report.txt`, `sbatch-test-only-ok.txt`, `sbatch-test-only-rejected.txt`.
+- Produces:
+  - `enum TestOnlyResult: Equatable` (`.start(Date)`, `.rejected(String)`) and `SbatchTestOnlyParser.parse(_:)`
+  - `struct DiskUsageRow` (`mount`, `scope`, space and file counters, `freeBytes`, `freeFiles`) and `DiskUsageReportParser.parse(_:)` / `row(for:in:)`
+  - test helper `ResubmitFixture.text(_:) throws -> String`
+
+**Fixture gate:** the synthetic tests pin the formats we expect (`to start at <ISO timestamp>`, `<mount> (<scope>) <used>/<quota> <files>/<files-quota>`); the three `fixture…` tests run the same parsers on your real captures. If a `fixture…` test fails after Step 4, open the fixture, adjust the parser and the synthetic expectations together, and note the change in the commit message.
+
+- [ ] **Step 1: Write the failing tests.** Create the fixture loader `Tests/SlurmMonitorCoreTests/ResubmitFixtures.swift`:
+
+
+```swift
+import Foundation
+
+struct MissingFixture: Error, CustomStringConvertible {
+    let name: String
+
+    var description: String {
+        "Fixture \(name) is missing. Run Task 1 and copy it into Tests/SlurmMonitorCoreTests/Fixtures/."
+    }
+}
+
+enum ResubmitFixture {
+    /// Reads `Tests/SlurmMonitorCoreTests/Fixtures/<name>` next to this source file.
+    static func text(_ name: String) throws -> String {
+        let url = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("Fixtures", isDirectory: true)
+            .appendingPathComponent(name)
+        guard let data = try? Data(contentsOf: url), let text = String(data: data, encoding: .utf8) else {
+            throw MissingFixture(name: name)
+        }
+        return text
+    }
+}
+```
+
+Create `Tests/SlurmMonitorCoreTests/ResubmitParsersTests.swift`:
+
+
+```swift
+import Foundation
+import Testing
+@testable import SlurmMonitorCore
+
+// MARK: sbatch --test-only
+
+@Test func testOnlyParserReadsTheStartTimestamp() {
+    let output = "sbatch: Job 1234 to start at 2026-12-06T03:04:05 using 4 processors on nodes node1 in partition compute\n"
+
+    #expect(SbatchTestOnlyParser.parse(output) == .start(SlurmTime.date("2026-12-06T03:04:05")!))
+}
+
+@Test func testOnlyParserReportsTheErrorLineWhenSubmissionIsRejected() {
+    let output = "sbatch: error: Batch job submission failed: Invalid account or account/partition combination specified\n"
+
+    #expect(
+        SbatchTestOnlyParser.parse(output)
+            == .rejected("sbatch: error: Batch job submission failed: Invalid account or account/partition combination specified")
+    )
+}
+
+@Test func testOnlyParserRejectsEmptyOutput() {
+    #expect(SbatchTestOnlyParser.parse("") == .rejected("empty sbatch --test-only output"))
+}
+
+@Test func testOnlyParserSkipsNoiseBeforeTheStartLine() {
+    let output = """
+    sbatch: Warning: something harmless
+    sbatch: Job 77 to start at 2026-12-06T03:04:05 using 1 processors on nodes n1 in partition p
+    """
+
+    #expect(SbatchTestOnlyParser.parse(output) == .start(SlurmTime.date("2026-12-06T03:04:05")!))
+}
+
+// MARK: diskusage_report
+
+private let syntheticDiskReport = """
+                         Description                Space           # of files
+                 /home (user tester)        15kB/50GB            4/500k
+              /scratch (user tester)         0 B/20TB            3/1000k
+       /project (group def-pi)       1.5TB/2TB           30k/1000k
+"""
+
+@Test func diskUsageParserReadsSpaceAndFileQuotas() throws {
+    let rows = DiskUsageReportParser.parse(syntheticDiskReport)
+
+    #expect(rows.map(\.mount) == ["/home", "/scratch", "/project"])
+    let project = try #require(rows.last)
+    #expect(project.scope == "group def-pi")
+    let tebibyte = 1_099_511_627_776.0
+    #expect(project.spaceUsedBytes == 1.5 * tebibyte)
+    #expect(project.spaceQuotaBytes == 2 * tebibyte)
+    #expect(project.filesUsed == 30_000)
+    #expect(project.filesQuota == 1_000_000)
+    #expect(project.freeFiles == 970_000)
+}
+
+@Test func diskUsageParserIgnoresTheHeaderLine() {
+    #expect(DiskUsageReportParser.parse("Description    Space    # of files").isEmpty)
+}
+
+@Test func diskUsageRowLookupPrefersTheScopeNamedInThePath() throws {
+    let rows = DiskUsageReportParser.parse(syntheticDiskReport + "\n/project (group def-other)  1TB/2TB  1k/1000k")
+
+    let row = try #require(DiskUsageReportParser.row(for: "/project/def-pi/lab/repo", in: rows))
+
+    #expect(row.scope == "group def-pi")
+}
+
+@Test func diskUsageRowLookupReturnsNilWhenNoMountCoversThePath() {
+    let rows = DiskUsageReportParser.parse(syntheticDiskReport)
+
+    #expect(DiskUsageReportParser.row(for: "/data/elsewhere", in: rows) == nil)
+}
+
+// MARK: Real samples (Task 1 fixtures)
+
+@Test func fixtureDiskUsageReportParsesIntoRows() throws {
+    let rows = DiskUsageReportParser.parse(try ResubmitFixture.text("diskusage-report.txt"))
+
+    #expect(!rows.isEmpty)
+    #expect(rows.allSatisfy { $0.mount.hasPrefix("/") && $0.spaceQuotaBytes > 0 && $0.filesQuota > 0 })
+}
+
+@Test func fixtureSbatchTestOnlyAcceptedParsesToAStartTime() throws {
+    let result = SbatchTestOnlyParser.parse(try ResubmitFixture.text("sbatch-test-only-ok.txt"))
+
+    guard case .start = result else {
+        Issue.record("expected .start, got \(result)")
+        return
+    }
+}
+
+@Test func fixtureSbatchTestOnlyRejectedParsesToRejected() throws {
+    let result = SbatchTestOnlyParser.parse(try ResubmitFixture.text("sbatch-test-only-rejected.txt"))
+
+    guard case .rejected = result else {
+        Issue.record("expected .rejected, got \(result)")
+        return
+    }
+}
+```
+
+- [ ] **Step 2: Run to verify it fails.**
+
+
+```bash
+swt --filter ResubmitParsersTests
+```
+Expected: FAIL (`SbatchTestOnlyParser`, `DiskUsageReportParser` do not exist).
+
+- [ ] **Step 3: Implement.** Create `Sources/SlurmMonitorCore/Resubmit/ResubmitParsers.swift`:
+
+
+```swift
+import Foundation
+
+/// Outcome of `sbatch --test-only` on a candidate cluster.
+public enum TestOnlyResult: Equatable, Sendable {
+    case start(Date)
+    case rejected(String)
+}
+
+/// Parses `sbatch --test-only` output (stdout and stderr merged by the remote script).
+public enum SbatchTestOnlyParser {
+    private static let startPattern = #"to start at (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})"#
+
+    public static func parse(_ output: String) -> TestOnlyResult {
+        let lines = output
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+
+        for line in lines {
+            guard let range = line.range(of: startPattern, options: .regularExpression) else { continue }
+            let matched = String(line[range])
+            let stamp = String(matched.dropFirst("to start at ".count))
+            if let date = SlurmTime.date(stamp) {
+                return .start(date)
+            }
+        }
+
+        if let errorLine = lines.first(where: { $0.lowercased().contains("error") }) {
+            return .rejected(errorLine)
+        }
+        return .rejected(lines.last ?? "empty sbatch --test-only output")
+    }
+}
+
+/// One filesystem row from `diskusage_report`.
+public struct DiskUsageRow: Equatable, Sendable {
+    public var mount: String
+    public var scope: String
+    public var spaceUsedBytes: Double
+    public var spaceQuotaBytes: Double
+    public var filesUsed: Int
+    public var filesQuota: Int
+
+    public var freeBytes: Double { max(0, spaceQuotaBytes - spaceUsedBytes) }
+    public var freeFiles: Int { max(0, filesQuota - filesUsed) }
+}
+
+/// Parses `diskusage_report` rows of the form `<mount> (<scope>) <used>/<quota> <files>/<files-quota>`.
+///
+/// Draft written from the documented layout; Task 1's `diskusage-report.txt` fixture is the authority.
+public enum DiskUsageReportParser {
+    private static let pairPattern = #"(\d+(?:\.\d+)?)\s*([kKMGTP]?i?B?)\s*/\s*(\d+(?:\.\d+)?)\s*([kKMGTP]?i?B?)"#
+
+    public static func parse(_ output: String) -> [DiskUsageRow] {
+        output.split(whereSeparator: \.isNewline).compactMap { parseLine(String($0)) }
+    }
+
+    /// Picks the row that covers `path`; prefers a row whose scope name is a component of `path`.
+    public static func row(for path: String, in rows: [DiskUsageRow]) -> DiskUsageRow? {
+        let covering = rows.filter { path == $0.mount || path.hasPrefix($0.mount + "/") }
+        guard !covering.isEmpty else { return nil }
+        let components = Set(path.split(separator: "/").map(String.init))
+        if let named = covering.first(where: { row in
+            guard let name = row.scope.split(separator: " ").last else { return false }
+            return components.contains(String(name))
+        }) {
+            return named
+        }
+        return covering.max { $0.mount.count < $1.mount.count }
+    }
+
+    private static func parseLine(_ line: String) -> DiskUsageRow? {
+        guard let mount = line.split(whereSeparator: \.isWhitespace).map(String.init).first(where: { $0.hasPrefix("/") }),
+              let regex = try? NSRegularExpression(pattern: pairPattern)
+        else {
+            return nil
+        }
+        let matches = regex.matches(in: line, range: NSRange(line.startIndex..., in: line))
+        guard matches.count >= 2, let spaceMatch = matches.first, let filesMatch = matches.last else {
+            return nil
+        }
+
+        func field(_ match: NSTextCheckingResult, _ index: Int) -> String {
+            Range(match.range(at: index), in: line).map { String(line[$0]) } ?? ""
+        }
+        guard let spaceUsed = quantity(field(spaceMatch, 1), field(spaceMatch, 2), base: 1_024),
+              let spaceQuota = quantity(field(spaceMatch, 3), field(spaceMatch, 4), base: 1_024),
+              let filesUsed = quantity(field(filesMatch, 1), field(filesMatch, 2), base: 1_000),
+              let filesQuota = quantity(field(filesMatch, 3), field(filesMatch, 4), base: 1_000)
+        else {
+            return nil
+        }
+
+        var scope = ""
+        if let open = line.firstIndex(of: "("), let close = line.firstIndex(of: ")"), open < close {
+            scope = String(line[line.index(after: open)..<close])
+        }
+
+        return DiskUsageRow(
+            mount: mount,
+            scope: scope,
+            spaceUsedBytes: spaceUsed,
+            spaceQuotaBytes: spaceQuota,
+            filesUsed: Int(filesUsed),
+            filesQuota: Int(filesQuota)
+        )
+    }
+
+    /// `unit` is `""`, `"B"`, or a prefix letter optionally followed by `iB` or `B` (for example `k`, `kB`, `GiB`).
+    private static func quantity(_ digits: String, _ unit: String, base: Double) -> Double? {
+        guard let value = Double(digits) else { return nil }
+        let prefix = unit.first.map { String($0).uppercased() } ?? ""
+        let exponent: Int
+        switch prefix {
+        case "", "B": exponent = 0
+        case "K": exponent = 1
+        case "M": exponent = 2
+        case "G": exponent = 3
+        case "T": exponent = 4
+        case "P": exponent = 5
+        default: return nil
+        }
+        return value * pow(base, Double(exponent))
+    }
+}
+```
+
+Key choices: the start time is taken only from the `to start at <ISO>` phrase and anything unparseable becomes `.rejected` (the spec says skip the cluster rather than guess); `DiskUsageReportParser` finds the two `<used>/<quota>` pairs anywhere on a row (so unit spellings like `15kB`, `0 B`, `GiB` all work) and takes space as the first pair and file count as the last; `row(for:in:)` prefers the row whose scope names a component of the path (the `def-pi` in `/project/def-pi/...`) and otherwise the longest matching mount. Byte units use 1024, file counts use 1000.
+
+- [ ] **Step 4: Run to verify it passes.**
+
+
+```bash
+swt --filter ResubmitParsersTests
+```
+Expected: `Test run with 11 tests in 0 suites passed` (8 synthetic + 3 fixture tests).
+
+- [ ] **Step 5: Commit.**
+
+
+```bash
+cd "$WT" && git add Sources/SlurmMonitorCore/Resubmit/ResubmitParsers.swift Tests/SlurmMonitorCoreTests/ResubmitFixtures.swift Tests/SlurmMonitorCoreTests/ResubmitParsersTests.swift \
+  && git commit -m "feat(resubmit): parse sbatch --test-only and diskusage_report output"
+```
+
+---
+
+## Task 5: Globus CLI wrapper
+
+**Files:**
+- Create: `Sources/SlurmMonitorCore/Resubmit/GlobusTransfer.swift`
+- Create: `Tests/SlurmMonitorCoreTests/GlobusTransferTests.swift`
+
+**Interfaces:**
+- Consumes: `CommandRunner` / `CommandResult` (existing), `FakeRunner` (existing `Fakes.swift`), Task 1 fixtures `globus-transfer-submit.json`, `globus-task-show-active.json`, `globus-task-show-succeeded.json`.
+- Produces:
+  - `enum GlobusError: Error, Equatable` (`cliMissing, notSignedIn, noCollection(String), commandFailed(String), malformedOutput(String)`, `message`)
+  - `enum GlobusSessionStatus` (`signedIn, signedOut, cliMissing`), `enum GlobusTaskStatus` (`active, inactive, succeeded, failed`), `struct GlobusEndpointPath`
+  - `struct GlobusCollections` (`collectionID(forCluster:)`, `load(from:)`)
+  - `enum GlobusOutputParser` (`parseSubmit`, `parseTask`)
+  - `protocol GlobusTransferring: Sendable` and `struct GlobusTransfer: GlobusTransferring`
+
+**Fixture gate:** the argument list in `startTransfer` (`transfer --recursive --sync-level checksum --label … --format json SRC DST`) is what the spec calls "verify before coding in". Compare it with `globus-transfer-help.txt` and the working capture command from Task 1. If a flag differs, change `args` and the `globusStartTransferRunsARecursiveChecksumSyncAndParsesTheTask` expectation together. Never add a flag that deletes destination files.
+
+- [ ] **Step 1: Write the failing tests.** Create `Tests/SlurmMonitorCoreTests/GlobusTransferTests.swift`:
+
+
+```swift
+import Foundation
+import Testing
+@testable import SlurmMonitorCore
+
+private func ok(_ stdout: String) -> CommandResult {
+    CommandResult(exitCode: 0, stdout: stdout, stderr: "", timedOut: false)
+}
+
+private func globus(runner: FakeRunner, installed: Bool = true) -> GlobusTransfer {
+    GlobusTransfer(runner: runner, candidatePaths: ["/fake/globus"], fileExists: { _ in installed })
+}
+
+private let src = GlobusEndpointPath(collectionID: "aaaa", path: "/project/def-pi/repo")
+private let dst = GlobusEndpointPath(collectionID: "bbbb", path: "/project/def-pi/repo")
+
+// MARK: Output parsing
+
+@Test func globusSubmitParserReturnsTheTaskID() {
+    let json = #"{"code": "Accepted", "task_id": "t-123", "message": "The transfer has been accepted"}"#
+
+    #expect(GlobusOutputParser.parseSubmit(json) == .success("t-123"))
+}
+
+@Test func globusSubmitParserSurfacesServerMessagesWithoutATaskID() {
+    let json = #"{"code": "PermissionDenied", "message": "No access to collection"}"#
+
+    #expect(GlobusOutputParser.parseSubmit(json) == .failure(.commandFailed("No access to collection")))
+}
+
+@Test func globusSubmitParserRejectsNonJSON() {
+    #expect(GlobusOutputParser.parseSubmit("Error: boom") == .failure(.malformedOutput("Error: boom")))
+}
+
+@Test func globusTaskParserMapsEachStatus() {
+    func status(_ json: String) -> GlobusTaskStatus? {
+        try? GlobusOutputParser.parseTask(json).get()
+    }
+
+    #expect(status(#"{"status": "ACTIVE", "bytes_transferred": 100, "files_transferred": 2}"#) == .active(progress: 102))
+    #expect(status(#"{"status": "SUCCEEDED"}"#) == .succeeded)
+    #expect(
+        status(#"{"status": "FAILED", "fatal_error": {"description": "Endpoint not found"}}"#)
+            == .failed("Endpoint not found")
+    )
+    #expect(
+        status(#"{"status": "INACTIVE", "nice_status": "PERMISSION_DENIED", "bytes_transferred": 5, "files_transferred": 1}"#)
+            == .inactive(reason: "PERMISSION_DENIED", progress: 6)
+    )
+}
+
+@Test func globusTaskParserRejectsUnknownStatuses() {
+    #expect(GlobusOutputParser.parseTask(#"{"status": "WAT"}"#).failureValue != nil)
+}
+
+// MARK: Collections file
+
+@Test func globusCollectionsLookupIgnoresCaseAndMissingFiles() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let file = dir.appendingPathComponent("globus-collections.json")
+    try Data(#"{"collections": {"Nibi": "uuid-nibi", "rorqual": ""}}"#.utf8).write(to: file)
+
+    let collections = GlobusCollections.load(from: file)
+
+    #expect(collections.collectionID(forCluster: "nibi") == "uuid-nibi")
+    #expect(collections.collectionID(forCluster: "NIBI") == "uuid-nibi")
+    #expect(collections.collectionID(forCluster: "rorqual") == nil)
+    #expect(GlobusCollections.load(from: dir.appendingPathComponent("missing.json")) == GlobusCollections())
+}
+
+// MARK: CLI wrapper
+
+@Test func globusSessionStatusReflectsTheCLIAndWhoami() async {
+    let signedIn = FakeRunner(default: ok("me@example.com"))
+    let signedOut = FakeRunner(default: CommandResult(exitCode: 1, stdout: "", stderr: "not logged in", timedOut: false))
+
+    #expect(await globus(runner: signedIn).sessionStatus() == .signedIn)
+    #expect(await globus(runner: signedOut).sessionStatus() == .signedOut)
+    #expect(await globus(runner: signedIn, installed: false).sessionStatus() == .cliMissing)
+    #expect(signedIn.calls.first?.args == ["whoami"])
+}
+
+@Test func globusStartTransferRunsARecursiveChecksumSyncAndParsesTheTask() async {
+    let runner = FakeRunner(default: ok(#"{"code": "Accepted", "task_id": "t-9"}"#))
+
+    let result = await globus(runner: runner).startTransfer(source: src, destination: dst, label: "smon-1")
+
+    #expect(result == .success("t-9"))
+    #expect(runner.calls.first?.executable == "/fake/globus")
+    #expect(
+        runner.calls.first?.args == [
+            "transfer", "--recursive", "--sync-level", "checksum", "--label", "smon-1",
+            "--format", "json", "aaaa:/project/def-pi/repo", "bbbb:/project/def-pi/repo"
+        ]
+    )
+}
+
+@Test func globusStartTransferReportsStderrOnFailure() async {
+    let runner = FakeRunner(default: CommandResult(exitCode: 1, stdout: "", stderr: "Authentication required\n", timedOut: false))
+
+    let result = await globus(runner: runner).startTransfer(source: src, destination: dst, label: "smon-1")
+
+    #expect(result == .failure(.commandFailed("Authentication required")))
+}
+
+@Test func globusTaskStatusAndCancelUseTheTaskSubcommands() async {
+    let runner = FakeRunner(default: ok(#"{"status": "SUCCEEDED"}"#))
+    let client = globus(runner: runner)
+
+    #expect(await client.taskStatus("t-9") == .success(.succeeded))
+    #expect(await client.cancel("t-9").failureValue == nil)
+    #expect(runner.calls.map(\.args) == [["task", "show", "--format", "json", "t-9"], ["task", "cancel", "t-9"]])
+}
+
+@Test func globusCommandsFailWithCLIMissingWhenNothingIsInstalled() async {
+    let client = globus(runner: FakeRunner(), installed: false)
+
+    #expect(await client.startTransfer(source: src, destination: dst, label: "x") == .failure(.cliMissing))
+    #expect(await client.taskStatus("t").failureValue == .cliMissing)
+}
+
+// MARK: Real samples (Task 1 fixtures)
+
+@Test func fixtureGlobusSubmitOutputYieldsATaskID() throws {
+    let result = GlobusOutputParser.parseSubmit(try ResubmitFixture.text("globus-transfer-submit.json"))
+
+    #expect(result.failureValue == nil)
+}
+
+@Test func fixtureGlobusTaskShowOutputsAreUnderstood() throws {
+    for name in ["globus-task-show-active.json", "globus-task-show-succeeded.json"] {
+        let result = GlobusOutputParser.parseTask(try ResubmitFixture.text(name))
+        #expect(result.failureValue == nil, "\(name) was not understood: \(result)")
+    }
+}
+```
+
+- [ ] **Step 2: Run to verify it fails.**
+
+
+```bash
+swt --filter GlobusTransferTests
+```
+Expected: FAIL (`GlobusTransfer`, `GlobusOutputParser`, … do not exist).
+
+- [ ] **Step 3: Implement.** Create `Sources/SlurmMonitorCore/Resubmit/GlobusTransfer.swift`:
+
+
+```swift
+import Foundation
+
+public enum GlobusError: Error, Equatable, Sendable {
+    case cliMissing
+    case notSignedIn
+    case noCollection(String)
+    case commandFailed(String)
+    case malformedOutput(String)
+
+    public var message: String {
+        switch self {
+        case .cliMissing:
+            return "The globus CLI was not found. Install globus-cli and run globus login."
+        case .notSignedIn:
+            return "Not signed in to Globus. Use Sign in to Globus in Settings."
+        case .noCollection(let cluster):
+            return "No Globus collection is configured for \(cluster)."
+        case .commandFailed(let text):
+            return "globus failed: \(text)"
+        case .malformedOutput(let text):
+            return "Unexpected globus output: \(text)"
+        }
+    }
+}
+
+/// Whether the Mac `globus` CLI is installed and signed in.
+public enum GlobusSessionStatus: Equatable, Sendable {
+    case signedIn
+    case signedOut
+    case cliMissing
+}
+
+/// Progress of a Globus transfer task.
+public enum GlobusTaskStatus: Equatable, Sendable {
+    case active(progress: Int64)
+    case inactive(reason: String, progress: Int64)
+    case succeeded
+    case failed(String)
+}
+
+/// A `<collection-id>:<absolute-path>` Globus endpoint path.
+public struct GlobusEndpointPath: Equatable, Sendable {
+    public var collectionID: String
+    public var path: String
+
+    public init(collectionID: String, path: String) {
+        self.collectionID = collectionID
+        self.path = path
+    }
+
+    var argument: String { "\(collectionID):\(path)" }
+}
+
+/// Cluster name → Globus collection ID, filled by the user in `~/.slurm-monitor/globus-collections.json`.
+public struct GlobusCollections: Equatable, Sendable {
+    private var byCluster: [String: String]
+
+    public init(_ byCluster: [String: String] = [:]) {
+        self.byCluster = Dictionary(
+            uniqueKeysWithValues: byCluster.map { ($0.key.lowercased(), $0.value) }
+        )
+    }
+
+    public func collectionID(forCluster name: String) -> String? {
+        byCluster[name.lowercased()].flatMap { $0.isEmpty ? nil : $0 }
+    }
+
+    /// Loads `{"collections": {"nibi": "<uuid>", ...}}`; a missing or unreadable file yields an empty mapping.
+    public static func load(from fileURL: URL) -> GlobusCollections {
+        struct File: Decodable { var collections: [String: String] }
+        guard let data = try? Data(contentsOf: fileURL),
+              let file = try? JSONDecoder().decode(File.self, from: data)
+        else {
+            return GlobusCollections()
+        }
+        return GlobusCollections(file.collections)
+    }
+}
+
+/// Parses `globus ... --format json` documents.
+public enum GlobusOutputParser {
+    public static func parseSubmit(_ json: String) -> Result<String, GlobusError> {
+        guard let object = jsonObject(json) else {
+            return .failure(.malformedOutput(String(json.prefix(200))))
+        }
+        guard let taskID = object["task_id"] as? String, !taskID.isEmpty else {
+            let message = (object["message"] as? String) ?? (object["code"] as? String) ?? "no task_id"
+            return .failure(.commandFailed(message))
+        }
+        if let code = object["code"] as? String, code != "Accepted" {
+            return .failure(.commandFailed(code))
+        }
+        return .success(taskID)
+    }
+
+    public static func parseTask(_ json: String) -> Result<GlobusTaskStatus, GlobusError> {
+        guard let object = jsonObject(json), let status = object["status"] as? String else {
+            return .failure(.malformedOutput(String(json.prefix(200))))
+        }
+        let bytes = (object["bytes_transferred"] as? NSNumber)?.int64Value ?? 0
+        let files = (object["files_transferred"] as? NSNumber)?.int64Value ?? 0
+        let progress = bytes + files
+        let nice = (object["nice_status"] as? String) ?? ""
+        let fatal = (object["fatal_error"] as? [String: Any])?["description"] as? String
+
+        switch status.uppercased() {
+        case "SUCCEEDED":
+            return .success(.succeeded)
+        case "FAILED":
+            return .success(.failed(fatal ?? (nice.isEmpty ? "Globus task failed" : nice)))
+        case "INACTIVE":
+            return .success(.inactive(reason: nice.isEmpty ? "Globus task is inactive" : nice, progress: progress))
+        case "ACTIVE":
+            return .success(.active(progress: progress))
+        default:
+            return .failure(.malformedOutput("unknown task status \(status)"))
+        }
+    }
+
+    private static func jsonObject(_ text: String) -> [String: Any]? {
+        guard let data = text.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else {
+            return nil
+        }
+        return object
+    }
+}
+
+/// Starts, polls, and cancels Globus transfers on the Mac.
+public protocol GlobusTransferring: Sendable {
+    func sessionStatus() async -> GlobusSessionStatus
+    func login() async -> Result<Void, GlobusError>
+    func startTransfer(
+        source: GlobusEndpointPath,
+        destination: GlobusEndpointPath,
+        label: String
+    ) async -> Result<String, GlobusError>
+    func taskStatus(_ taskID: String) async -> Result<GlobusTaskStatus, GlobusError>
+    func cancel(_ taskID: String) async -> Result<Void, GlobusError>
+}
+
+/// `globus` CLI wrapper; runs through `CommandRunner` and never touches SSH.
+public struct GlobusTransfer: GlobusTransferring {
+    public static let candidatePaths = [
+        "/opt/homebrew/bin/globus",
+        "/usr/local/bin/globus",
+        "\(NSHomeDirectory())/.local/bin/globus"
+    ]
+    public static let commandTimeout: TimeInterval = 30
+    public static let loginTimeout: TimeInterval = 300
+
+    private let runner: any CommandRunner
+    private let executablePath: String?
+
+    public init(
+        runner: CommandRunner = ProcessCommandRunner(),
+        candidatePaths: [String] = GlobusTransfer.candidatePaths,
+        fileExists: @Sendable (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }
+    ) {
+        self.runner = runner
+        self.executablePath = candidatePaths.first(where: fileExists)
+    }
+
+    public func sessionStatus() async -> GlobusSessionStatus {
+        guard let executablePath else { return .cliMissing }
+        let result = await runner.run(executablePath, ["whoami"], stdin: nil, timeout: Self.commandTimeout)
+        return (!result.timedOut && result.exitCode == 0) ? .signedIn : .signedOut
+    }
+
+    public func login() async -> Result<Void, GlobusError> {
+        guard let executablePath else { return .failure(.cliMissing) }
+        let result = await runner.run(executablePath, ["login"], stdin: nil, timeout: Self.loginTimeout)
+        if !result.timedOut && result.exitCode == 0 {
+            return .success(())
+        }
+        return .failure(.commandFailed(Self.failureText(result)))
+    }
+
+    public func startTransfer(
+        source: GlobusEndpointPath,
+        destination: GlobusEndpointPath,
+        label: String
+    ) async -> Result<String, GlobusError> {
+        guard let executablePath else { return .failure(.cliMissing) }
+        let args = [
+            "transfer",
+            "--recursive",
+            "--sync-level", "checksum",
+            "--label", label,
+            "--format", "json",
+            source.argument,
+            destination.argument
+        ]
+        let result = await runner.run(executablePath, args, stdin: nil, timeout: Self.commandTimeout)
+        guard !result.timedOut, result.exitCode == 0 else {
+            return .failure(.commandFailed(Self.failureText(result)))
+        }
+        return GlobusOutputParser.parseSubmit(result.stdout)
+    }
+
+    public func taskStatus(_ taskID: String) async -> Result<GlobusTaskStatus, GlobusError> {
+        guard let executablePath else { return .failure(.cliMissing) }
+        let result = await runner.run(
+            executablePath,
+            ["task", "show", "--format", "json", taskID],
+            stdin: nil,
+            timeout: Self.commandTimeout
+        )
+        guard !result.timedOut, result.exitCode == 0 else {
+            return .failure(.commandFailed(Self.failureText(result)))
+        }
+        return GlobusOutputParser.parseTask(result.stdout)
+    }
+
+    public func cancel(_ taskID: String) async -> Result<Void, GlobusError> {
+        guard let executablePath else { return .failure(.cliMissing) }
+        let result = await runner.run(
+            executablePath,
+            ["task", "cancel", taskID],
+            stdin: nil,
+            timeout: Self.commandTimeout
+        )
+        if !result.timedOut && result.exitCode == 0 {
+            return .success(())
+        }
+        return .failure(.commandFailed(Self.failureText(result)))
+    }
+
+    private static func failureText(_ result: CommandResult) -> String {
+        if result.timedOut { return "timed out" }
+        let text = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty ? "exit \(result.exitCode)" : String(text.prefix(300))
+    }
+}
+```
+
+Key choices: the wrapper only ever talks to the Mac `globus` CLI through `CommandRunner` (no SSH, no tokens stored by the app); `sessionStatus` is `globus whoami` exit code; progress is `bytes_transferred + files_transferred` so a transfer that is only creating files still counts as moving; the collection map is a plain JSON file the user fills in, and a missing or unreadable file yields an empty map (every cluster then reports "No Globus collection is configured").
+
+- [ ] **Step 4: Run to verify it passes.**
+
+
+```bash
+swt --filter GlobusTransferTests
+```
+Expected: `Test run with 13 tests in 0 suites passed` (11 synthetic + 2 fixture tests).
+
+- [ ] **Step 5: Commit.**
+
+
+```bash
+cd "$WT" && git add Sources/SlurmMonitorCore/Resubmit/GlobusTransfer.swift Tests/SlurmMonitorCoreTests/GlobusTransferTests.swift \
+  && git commit -m "feat(resubmit): add Globus CLI wrapper, collection map, and output parsers"
+```
+
+---
+
+## Task 6: Remote scripts, parsers, and path helpers
+
+**Files:**
+- Create: `Sources/SlurmMonitorCore/Resubmit/ResubmitRemote.swift`
+- Create: `Tests/SlurmMonitorCoreTests/ResubmitRemoteTests.swift`
+
+**Interfaces:**
+- Consumes: `ShellQuoting` and `SbatchCommandBuilder.buildResubmitPlan(for:)` / `FailedTaskSpec` (existing `SbatchCommandBuilder.swift`), `ActiveJob`, `JobState(slurm:)`, `SlurmTime.date(_:)`, `ResubmitMove` (Task 3), `DiskUsageRow`/`SbatchTestOnlyParser`/`TestOnlyResult` (Task 4), `GlobusError` (Task 5), fixtures `side-state-*.txt`.
+- Produces:
+  - `struct TestOnlyRequest` (`init(job: ActiveJob)`, `arguments`, `slurmDuration`)
+  - `struct RepoProbe`, `enum PathState`, `struct CandidateProbe`, `enum SideState` (`pending, started(Date?), gone`), `enum ScancelResult`, `enum SubmitResult`
+  - `enum ResubmitRemote`: `repoProbeScript/parseRepoProbe`, `candidateProbeScript/parseCandidateProbe`, `mkdirScript/parseOK`, `submitScript/parseSubmit`, `scancelScript/parseScancel`, `sideStateScript/parseSideState`
+  - `enum ResubmitPaths`: `mirroredScriptPath`, `arrayRange(fromSubmitLine:)`, `outsidePaths(inScript:roots:)`, `submitCommand(for:)`
+
+Design notes that the tests lock in:
+- **Estimates:** the candidate probe prints the cluster's own `date` so Task 7 can compute *wait = start − that cluster's now* (no time-zone skew). The dry run uses `--wrap=true` and omits `--partition` so it never depends on the script existing and each cluster picks its own partition.
+- **Logical vs physical root:** `repoProbeScript` walks up from `WorkDir` and returns the first ancestor whose `readlink -f` equals the inspected (physical) `editRoot`. That ancestor is the path the user sees (for example `/project/def-pi/repo`), and it is the mirrored path on the destination.
+- **Idempotent submit:** `submitScript` first looks in `squeue` for a job whose comment is `smon-move:<uuid>` and reuses it; otherwise it runs `sbatch --parsable`. The tag is inserted *after* the user's own flags so a user `--comment` cannot override it.
+- **Unknown is not gone:** `parseSideState` returns `nil` when `squeue`/`sacct` printed an error other than "Invalid job id", so a flaky controller never ends a race with both copies queued.
+
+- [ ] **Step 1: Write the failing tests.** Create `Tests/SlurmMonitorCoreTests/ResubmitRemoteTests.swift` (it runs the real bash scripts with stub `squeue`/`sbatch` binaries, so the idempotency and symlink logic are exercised, not just string-matched):
+
+
+```swift
+import Foundation
+import Testing
+@testable import SlurmMonitorCore
+
+private func runBash(_ script: String, stubs: [String: String] = [:]) throws -> String {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    for (name, body) in stubs {
+        let url = dir.appendingPathComponent(name)
+        try Data("#!/bin/bash\n\(body)\n".utf8).write(to: url)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+    }
+
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/bin/bash")
+    process.arguments = ["-s"]
+    var environment = ProcessInfo.processInfo.environment
+    environment["PATH"] = dir.path + ":" + (environment["PATH"] ?? "/usr/bin:/bin")
+    process.environment = environment
+    let input = Pipe()
+    let output = Pipe()
+    process.standardInput = input
+    process.standardOutput = output
+    process.standardError = FileHandle.nullDevice
+    try process.run()
+    input.fileHandleForWriting.write(Data(script.utf8))
+    try input.fileHandleForWriting.close()
+    let data = output.fileHandleForReading.readDataToEndOfFile()
+    process.waitUntilExit()
+    return String(decoding: data, as: UTF8.self)
+}
+
+private func pendingMove() -> ResubmitMove {
+    var move = ResubmitMove(
+        sourceClusterID: UUID(),
+        sourceClusterName: "rorqual",
+        originalJobID: "100",
+        jobName: "train",
+        isArray: false,
+        createdAt: Date(timeIntervalSince1970: 1_800_000_000)
+    )
+    move.editRoot = "/project/def-pi/repo"
+    move.workDir = "/project/def-pi/repo/run"
+    move.scriptPath = "/project/def-pi/repo/train.slurm"
+    move.scriptArgs = ["--lr", "1e-4"]
+    move.submitLine = "sbatch -J train --array=0-99%10 /project/def-pi/repo/train.slurm --lr 1e-4"
+    move.arrayRange = "0-99%10"
+    return move
+}
+
+// MARK: Test-only request
+
+@Test func testOnlyRequestCopiesResourcesButNeverThePartition() {
+    let request = TestOnlyRequest(account: "def-pi", timeLimit: 90_000, nodes: 2, cpus: 8, memory: "4000M", gpus: 2)
+
+    #expect(
+        request.arguments == [
+            "--account=def-pi", "--time=1-01:00:00", "--nodes=2", "--ntasks=2",
+            "--cpus-per-task=4", "--mem=4000M", "--gpus=2"
+        ]
+    )
+}
+
+@Test func testOnlyRequestUnderstandsPerCPUMemoryAndDefaults() {
+    #expect(TestOnlyRequest(memory: "2Gc").arguments == ["--nodes=1", "--ntasks=1", "--mem-per-cpu=2G"])
+    #expect(TestOnlyRequest(memory: "8Gn").arguments == ["--nodes=1", "--ntasks=1", "--mem=8G"])
+}
+
+// MARK: Candidate probe
+
+@Test func candidateProbeScriptRunsDiskReportAndTestOnlyWithoutAPartition() {
+    let script = ResubmitRemote.candidateProbeScript(
+        destinationPath: "/project/def-pi/repo",
+        request: TestOnlyRequest(account: "def-pi", nodes: 1, cpus: 4)
+    )
+
+    #expect(script.contains("diskusage_report"))
+    #expect(script.contains("'sbatch' '--test-only' '--account=def-pi'"))
+    #expect(script.contains("'--wrap=true'"))
+    #expect(!script.contains("--partition"))
+    #expect(script.hasSuffix("echo '@@END'"))
+}
+
+@Test func candidateProbeParserReadsEverySection() throws {
+    let output = """
+    @@NOW
+    2026-12-05T20:00:00
+    @@PATH
+    CREATABLE
+    @@DISK
+    /project (group def-pi)   1TB/2TB   1k/1000k
+    @@TESTONLY
+    sbatch: Job 9 to start at 2026-12-06T08:00:00 using 4 processors on nodes n1 in partition p
+    @@END
+    """
+
+    let probe = try #require(ResubmitRemote.parseCandidateProbe(output))
+
+    #expect(probe.clusterNow == SlurmTime.date("2026-12-05T20:00:00"))
+    #expect(probe.path == .creatable)
+    #expect(probe.disk.count == 1)
+    #expect(probe.testOnly == .start(SlurmTime.date("2026-12-06T08:00:00")!))
+}
+
+@Test func candidateProbeParserRejectsTruncatedOutput() {
+    #expect(ResubmitRemote.parseCandidateProbe("@@NOW\n2026-12-05T20:00:00\n@@PATH\nEXISTS\n") == nil)
+}
+
+// MARK: Repository probe
+
+@Test func repoProbeParserDecodesTheScriptAndCounters() throws {
+    let script = "#!/bin/bash\npython /project/def-pi/repo/train.py\n"
+    let output = """
+    @@REPO
+    BYTES=2048
+    FILES=12
+    LOGICAL_ROOT=/project/def-pi/repo
+    @@SCRIPT_B64
+    \(Data(script.utf8).base64EncodedString())
+    @@END
+    """
+
+    let probe = try #require(ResubmitRemote.parseRepoProbe(output))
+
+    #expect(probe == RepoProbe(bytes: 2_048, fileCount: 12, logicalRoot: "/project/def-pi/repo", scriptText: script))
+}
+
+@Test func repoProbeParserTreatsAnEmptyLogicalRootAsUnknown() throws {
+    let output = "@@REPO\nBYTES=1\nFILES=1\nLOGICAL_ROOT=\n@@SCRIPT_B64\n\n@@END\n"
+
+    #expect(try #require(ResubmitRemote.parseRepoProbe(output)).logicalRoot == nil)
+}
+
+@Test func repoProbeFindsTheLogicalRootThroughASymlinkedWorkDir() throws {
+    let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let physical = base.appendingPathComponent("physical/repo")
+    let run = physical.appendingPathComponent("run")
+    try FileManager.default.createDirectory(at: run, withIntermediateDirectories: true)
+    try FileManager.default.createSymbolicLink(
+        at: base.appendingPathComponent("logical"),
+        withDestinationURL: base.appendingPathComponent("physical")
+    )
+    try Data("#!/bin/bash\n".utf8).write(to: physical.appendingPathComponent("train.slurm"))
+    defer { try? FileManager.default.removeItem(at: base) }
+
+    let physicalRoot = physical.resolvingSymlinksInPath().path
+    let logicalWork = base.appendingPathComponent("logical/repo/run").path
+    let output = try runBash(
+        ResubmitRemote.repoProbeScript(editRoot: physicalRoot, workDir: logicalWork, scriptPath: physicalRoot + "/train.slurm")
+    )
+
+    #expect(output.contains("LOGICAL_ROOT=" + base.appendingPathComponent("logical/repo").path))
+    #expect(output.contains("@@END"))
+}
+
+// MARK: Destination actions
+
+@Test func submitParserReadsJobsAndErrors() {
+    #expect(ResubmitRemote.parseSubmit("@@JOB 4242\n@@END\n") == .job("4242"))
+    #expect(ResubmitRemote.parseSubmit("@@JOB 4242;rorqual\n@@END\n") == .job("4242"))
+    #expect(ResubmitRemote.parseSubmit("@@ERR sbatch: error: Invalid account\n@@END\n") == .error("sbatch: error: Invalid account"))
+    #expect(ResubmitRemote.parseSubmit("@@JOB 4242\n") == nil)
+}
+
+@Test func submitScriptReusesAnAlreadyTaggedJobInsteadOfSubmittingTwice() throws {
+    let workDir = FileManager.default.temporaryDirectory.path
+    let script = ResubmitRemote.submitScript(workDir: workDir, command: "'sbatch' '--parsable' 'x.sh'", commentTag: "smon-move:abc")
+
+    let output = try runBash(
+        script,
+        stubs: [
+            "squeue": "echo '999|smon-move:abc'; echo '1000|other'",
+            "sbatch": "echo SHOULD-NOT-RUN"
+        ]
+    )
+
+    #expect(ResubmitRemote.parseSubmit(output) == .job("999"))
+    #expect(!output.contains("SHOULD-NOT-RUN"))
+}
+
+@Test func submitScriptSubmitsWhenNoTaggedJobExists() throws {
+    let workDir = FileManager.default.temporaryDirectory.path
+    let script = ResubmitRemote.submitScript(workDir: workDir, command: "'sbatch' '--parsable' 'x.sh'", commentTag: "smon-move:abc")
+
+    let accepted = try runBash(script, stubs: ["squeue": "echo '1000|other'", "sbatch": "echo 4242"])
+    let rejected = try runBash(script, stubs: ["squeue": "true", "sbatch": "echo 'sbatch: error: no' >&2; exit 1"])
+
+    #expect(ResubmitRemote.parseSubmit(accepted) == .job("4242"))
+    #expect(ResubmitRemote.parseSubmit(rejected) == .error("sbatch: error: no"))
+}
+
+@Test func scancelParserReadsOutcomes() {
+    #expect(ResubmitRemote.parseScancel("@@OK\n@@END\n") == .ok)
+    #expect(ResubmitRemote.parseScancel("@@ERR Invalid job id\n@@END\n") == .error("Invalid job id"))
+    #expect(ResubmitRemote.parseScancel("@@OK\n") == nil)
+}
+
+@Test func okParserReadsMarkers() {
+    #expect(ResubmitRemote.parseOK("@@OK\n@@END\n").failureValue == nil)
+    #expect(ResubmitRemote.parseOK("@@ERR mkdir failed\n@@END\n").failureValue == .commandFailed("mkdir failed"))
+    #expect(ResubmitRemote.parseOK("").failureValue != nil)
+}
+
+// MARK: Race status
+
+@Test func sideStateParserDistinguishesPendingStartedAndGone() {
+    func state(squeue: String, sacct: String) -> SideState? {
+        ResubmitRemote.parseSideState("@@SQUEUE\n\(squeue)\n@@SACCT\n\(sacct)\n@@END\n")
+    }
+
+    let start = SlurmTime.date("2026-12-06T08:00:00")
+    #expect(state(squeue: "100|PENDING|2026-12-07T00:00:00", sacct: "100|PENDING|Unknown") == .pending)
+    #expect(state(squeue: "100|RUNNING|2026-12-06T08:00:00", sacct: "") == .started(start))
+    #expect(state(squeue: "", sacct: "100|COMPLETED|2026-12-06T08:00:00") == .started(start))
+    #expect(state(squeue: "", sacct: "100|CANCELLED by 1000|Unknown") == .gone)
+    #expect(state(squeue: "", sacct: "") == .gone)
+    #expect(ResubmitRemote.parseSideState("@@SQUEUE\n") == nil)
+}
+
+@Test func sideStateIsUnknownWhenSlurmErrorsInsteadOfAnsweringAboutTheJob() {
+    let unreachable = "@@SQUEUE\nslurm_load_jobs error: Unable to contact slurm controller (connect failure)\n@@SACCT\n@@END\n"
+    let finished = "@@SQUEUE\nslurm_load_jobs error: Invalid job id specified\n@@SACCT\n@@END\n"
+    let accounting = "@@SQUEUE\n\n@@SACCT\nsacct: error: slurmdbd connection failed\n@@END\n"
+
+    #expect(ResubmitRemote.parseSideState(unreachable) == nil)
+    #expect(ResubmitRemote.parseSideState(finished) == .gone)
+    #expect(ResubmitRemote.parseSideState(accounting) == nil)
+}
+
+@Test func sideStateTreatsAnArrayWithOneStartedTaskAsStarted() {
+    let output = "@@SQUEUE\n100_1|RUNNING|2026-12-06T09:00:00\n100_[2-9]|PENDING|N/A\n@@SACCT\n@@END\n"
+
+    #expect(ResubmitRemote.parseSideState(output) == .started(SlurmTime.date("2026-12-06T09:00:00")))
+}
+
+// MARK: Paths and submit command
+
+@Test func mirroredScriptPathReRootsOntoTheLogicalRoot() {
+    #expect(
+        ResubmitPaths.mirroredScriptPath(
+            canonicalScript: "/lustre/project/123/repo/train.slurm",
+            physicalRoot: "/lustre/project/123/repo",
+            logicalRoot: "/project/def-pi/repo"
+        ) == "/project/def-pi/repo/train.slurm"
+    )
+    #expect(
+        ResubmitPaths.mirroredScriptPath(canonicalScript: "/other/x.sh", physicalRoot: "/a", logicalRoot: "/b") == "/other/x.sh"
+    )
+}
+
+@Test func arrayRangeIsReadFromEveryArraySpelling() {
+    #expect(ResubmitPaths.arrayRange(fromSubmitLine: "sbatch --array=0-99%10 x.sh") == "0-99%10")
+    #expect(ResubmitPaths.arrayRange(fromSubmitLine: "sbatch --array 1-5 x.sh") == "1-5")
+    #expect(ResubmitPaths.arrayRange(fromSubmitLine: "sbatch -a 3,7 x.sh") == "3,7")
+    #expect(ResubmitPaths.arrayRange(fromSubmitLine: "sbatch x.sh") == nil)
+    #expect(ResubmitPaths.arrayRange(fromSubmitLine: nil) == nil)
+}
+
+@Test func outsidePathsFlagsAbsolutePathsBeyondTheRepoAndSystemDirs() {
+    let script = """
+    #!/bin/bash
+    #SBATCH --output=/scratch/tester/logs/%j.out
+    # comment mentioning /home/tester/ignored
+    source /project/def-pi/repo/env.sh
+    python /project/def-pi/repo/train.py --data /project/def-pi/shared/data.csv
+    export PATH=/usr/local/bin:$PATH
+    """
+
+    #expect(
+        ResubmitPaths.outsidePaths(inScript: script, roots: ["/project/def-pi/repo"])
+            == ["/project/def-pi/shared/data.csv", "/scratch/tester/logs/%j.out"]
+    )
+}
+
+@Test func submitCommandKeepsTheArrayRangeAndTagsTheCopyAfterTheUserFlags() throws {
+    var move = pendingMove()
+    move.submitLine = "sbatch -J train --array=0-99%10 --comment=mine /project/def-pi/repo/train.slurm --lr 1e-4"
+
+    let command = try #require(ResubmitPaths.submitCommand(for: move))
+
+    #expect(command.hasPrefix("'sbatch' '--parsable'"))
+    #expect(command.contains("'--array=0-99%10'"))
+    #expect(command.components(separatedBy: "--array").count == 2)
+    #expect(command.contains("'--comment=smon-move:\(move.id.uuidString.lowercased())' '/project/def-pi/repo/train.slurm' '--lr' '1e-4'"))
+    let userComment = try #require(command.range(of: "'--comment=mine'"))
+    let ourComment = try #require(command.range(of: "'--comment=smon-move:"))
+    #expect(userComment.lowerBound < ourComment.lowerBound)
+}
+
+@Test func submitCommandOmitsArrayForAPlainJob() throws {
+    var move = pendingMove()
+    move.arrayRange = nil
+    move.submitLine = "sbatch -J train /project/def-pi/repo/train.slurm"
+
+    let command = try #require(ResubmitPaths.submitCommand(for: move))
+
+    #expect(!command.contains("--array"))
+}
+
+@Test func submitCommandNeedsTheInspectedPaths() {
+    var move = pendingMove()
+    move.scriptPath = nil
+
+    #expect(ResubmitPaths.submitCommand(for: move) == nil)
+}
+
+// MARK: Real samples (Task 1 fixtures)
+
+@Test func fixtureSideStateOutputsParseToTheExpectedStates() throws {
+    #expect(ResubmitRemote.parseSideState(try ResubmitFixture.text("side-state-pending.txt")) == .pending)
+    #expect(ResubmitRemote.parseSideState(try ResubmitFixture.text("side-state-unknown.txt")) == .gone)
+
+    guard case .started = ResubmitRemote.parseSideState(try ResubmitFixture.text("side-state-finished.txt")) else {
+        Issue.record("side-state-finished.txt did not parse to .started")
+        return
+    }
+}
+```
+
+- [ ] **Step 2: Run to verify it fails.**
+
+
+```bash
+swt --filter ResubmitRemoteTests
+```
+Expected: FAIL (`ResubmitRemote`, `ResubmitPaths`, `TestOnlyRequest` do not exist).
+
+- [ ] **Step 3: Implement.** Create `Sources/SlurmMonitorCore/Resubmit/ResubmitRemote.swift`:
+
+
+```swift
+import Foundation
+
+/// Resource request used for `sbatch --test-only` on a candidate cluster (copied from the pending `ActiveJob`).
+public struct TestOnlyRequest: Equatable, Sendable {
+    public var account: String?
+    public var timeLimit: TimeInterval?
+    public var nodes: Int?
+    public var cpus: Int?
+    public var memory: String?
+    public var gpus: Int?
+
+    public init(
+        account: String? = nil,
+        timeLimit: TimeInterval? = nil,
+        nodes: Int? = nil,
+        cpus: Int? = nil,
+        memory: String? = nil,
+        gpus: Int? = nil
+    ) {
+        self.account = account
+        self.timeLimit = timeLimit
+        self.nodes = nodes
+        self.cpus = cpus
+        self.memory = memory
+        self.gpus = gpus
+    }
+
+    public init(job: ActiveJob) {
+        self.init(
+            account: job.account,
+            timeLimit: job.timeLimit,
+            nodes: job.nodes,
+            cpus: job.cpus,
+            memory: job.memory,
+            gpus: job.gpus
+        )
+    }
+
+    /// `sbatch` option tokens. Partition is deliberately omitted so each cluster picks its own.
+    public var arguments: [String] {
+        var args: [String] = []
+        if let account, !account.isEmpty { args.append("--account=\(account)") }
+        if let timeLimit { args.append("--time=\(Self.slurmDuration(timeLimit))") }
+        let nodeCount = max(1, nodes ?? 1)
+        args.append("--nodes=\(nodeCount)")
+        args.append("--ntasks=\(nodeCount)")
+        if let cpus { args.append("--cpus-per-task=\(max(1, cpus / nodeCount))") }
+        if var memory, !memory.isEmpty {
+            var perCPU = false
+            if memory.hasSuffix("c") {
+                perCPU = true
+                memory.removeLast()
+            } else if memory.hasSuffix("n") {
+                memory.removeLast()
+            }
+            args.append(perCPU ? "--mem-per-cpu=\(memory)" : "--mem=\(memory)")
+        }
+        if let gpus, gpus > 0 { args.append("--gpus=\(gpus)") }
+        return args
+    }
+
+    /// Formats seconds as Slurm `D-HH:MM:SS`.
+    public static func slurmDuration(_ seconds: TimeInterval) -> String {
+        let total = max(0, Int(seconds))
+        let days = total / 86_400
+        let hours = (total % 86_400) / 3_600
+        let minutes = (total % 3_600) / 60
+        let secs = total % 60
+        return String(format: "%d-%02d:%02d:%02d", days, hours, minutes, secs)
+    }
+}
+
+/// Result of probing the source repository folder on the source cluster.
+public struct RepoProbe: Equatable, Sendable {
+    public var bytes: Int64
+    public var fileCount: Int
+    /// Path to `editRoot` as the user sees it (for example `/project/def-pi/...`), when it could be derived.
+    public var logicalRoot: String?
+    public var scriptText: String
+}
+
+public enum PathState: String, Equatable, Sendable {
+    case exists
+    case creatable
+    case blocked
+}
+
+/// Parsed output of the one-shot candidate probe (path check + `diskusage_report` + `sbatch --test-only`).
+public struct CandidateProbe: Equatable, Sendable {
+    public var clusterNow: Date?
+    public var path: PathState
+    public var disk: [DiskUsageRow]
+    public var testOnly: TestOnlyResult
+}
+
+public enum SideState: Equatable, Sendable {
+    case pending
+    case started(Date?)
+    case gone
+}
+
+public enum ScancelResult: Equatable, Sendable {
+    case ok
+    case error(String)
+}
+
+public enum SubmitResult: Equatable, Sendable {
+    case job(String)
+    case error(String)
+}
+
+/// Remote shell script builders and parsers for the cross-cluster resubmission pipeline.
+public enum ResubmitRemote {
+    private static func q(_ value: String) -> String {
+        ShellQuoting.singleQuote(value)
+    }
+
+    // MARK: Source repository probe
+
+    public static func repoProbeScript(editRoot: String, workDir: String, scriptPath: String) -> String {
+        #"""
+        ROOT=\#(q(editRoot))
+        WORK=\#(q(workDir))
+        SCRIPT=\#(q(scriptPath))
+        echo '@@REPO'
+        echo "BYTES=$(du -sb "$ROOT" 2>/dev/null | cut -f1)"
+        echo "FILES=$(find "$ROOT" 2>/dev/null | wc -l | tr -d ' ')"
+        LOGICAL=""
+        a="$WORK"
+        while [ -n "$a" ] && [ "$a" != "/" ]; do
+          if [ "$(readlink -f "$a" 2>/dev/null)" = "$ROOT" ]; then LOGICAL="$a"; break; fi
+          a=$(dirname "$a")
+        done
+        echo "LOGICAL_ROOT=$LOGICAL"
+        echo '@@SCRIPT_B64'
+        base64 < "$SCRIPT" 2>/dev/null | tr -d '\n'
+        echo
+        echo '@@END'
+        """#
+    }
+
+    public static func parseRepoProbe(_ output: String) -> RepoProbe? {
+        var bytes: Int64?
+        var files: Int?
+        var logical: String?
+        var scriptB64 = ""
+        var section = ""
+        var sawEnd = false
+
+        for raw in output.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            switch line {
+            case "@@REPO", "@@SCRIPT_B64":
+                section = line
+                continue
+            case "@@END":
+                sawEnd = true
+                continue
+            default:
+                break
+            }
+            if section == "@@REPO" {
+                if line.hasPrefix("BYTES=") { bytes = Int64(line.dropFirst("BYTES=".count)) }
+                if line.hasPrefix("FILES=") { files = Int(line.dropFirst("FILES=".count)) }
+                if line.hasPrefix("LOGICAL_ROOT=") {
+                    let value = String(line.dropFirst("LOGICAL_ROOT=".count))
+                    logical = value.isEmpty ? nil : value
+                }
+            } else if section == "@@SCRIPT_B64", !line.isEmpty {
+                scriptB64 += line
+            }
+        }
+
+        guard sawEnd, let bytes, let files else { return nil }
+        let text = Data(base64Encoded: scriptB64).flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        return RepoProbe(bytes: bytes, fileCount: files, logicalRoot: logical, scriptText: text)
+    }
+
+    // MARK: Candidate probe
+
+    public static func candidateProbeScript(destinationPath: String, request: TestOnlyRequest) -> String {
+        let sbatch = (["sbatch", "--test-only"] + request.arguments + ["--wrap=true"]).map(q).joined(separator: " ")
+        return #"""
+        DEST=\#(q(destinationPath))
+        echo '@@NOW'
+        date +%Y-%m-%dT%H:%M:%S
+        echo '@@PATH'
+        if [ -d "$DEST" ]; then
+          if [ -w "$DEST" ]; then echo EXISTS; else echo BLOCKED; fi
+        else
+          a=$(dirname "$DEST")
+          while [ ! -d "$a" ] && [ "$a" != "/" ]; do a=$(dirname "$a"); done
+          if [ -w "$a" ]; then echo CREATABLE; else echo BLOCKED; fi
+        fi
+        echo '@@DISK'
+        diskusage_report 2>&1
+        echo '@@TESTONLY'
+        \#(sbatch) 2>&1
+        echo '@@END'
+        """#
+    }
+
+    public static func parseCandidateProbe(_ output: String) -> CandidateProbe? {
+        let sections = splitSections(output, markers: ["@@NOW", "@@PATH", "@@DISK", "@@TESTONLY"])
+        guard sections.sawEnd else { return nil }
+        let now = sections.bodies["@@NOW"].flatMap { SlurmTime.date($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        let pathText = (sections.bodies["@@PATH"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let path = PathState(rawValue: pathText.lowercased()) ?? .blocked
+        let disk = DiskUsageReportParser.parse(sections.bodies["@@DISK"] ?? "")
+        let testOnly = SbatchTestOnlyParser.parse(sections.bodies["@@TESTONLY"] ?? "")
+        return CandidateProbe(clusterNow: now, path: path, disk: disk, testOnly: testOnly)
+    }
+
+    // MARK: Destination actions
+
+    public static func mkdirScript(path: String) -> String {
+        #"""
+        if mkdir -p \#(q(path)) 2>/dev/null; then echo '@@OK'; else echo '@@ERR mkdir failed'; fi
+        echo '@@END'
+        """#
+    }
+
+    public static func parseOK(_ output: String) -> Result<Void, GlobusError> {
+        for raw in output.split(whereSeparator: \.isNewline) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line == "@@OK" { return .success(()) }
+            if line.hasPrefix("@@ERR") {
+                return .failure(.commandFailed(String(line.dropFirst("@@ERR".count)).trimmingCharacters(in: .whitespaces)))
+            }
+        }
+        return .failure(.malformedOutput("no @@OK or @@ERR marker"))
+    }
+
+    /// Idempotent submit: reuses an already-tagged job if a previous attempt was accepted but not saved.
+    public static func submitScript(workDir: String, command: String, commentTag: String) -> String {
+        #"""
+        cd \#(q(workDir)) || { echo '@@ERR cd failed'; echo '@@END'; exit 0; }
+        EXISTING=$(squeue -u "$USER" -h -o '%i|%k' 2>/dev/null | awk -F'|' -v t=\#(q(commentTag)) '$2==t {print $1; exit}')
+        if [ -n "$EXISTING" ]; then echo "@@JOB $EXISTING"; echo '@@END'; exit 0; fi
+        OUT=$(\#(command) 2>&1)
+        RC=$?
+        if [ $RC -eq 0 ]; then echo "@@JOB $OUT"; else echo "@@ERR $(echo "$OUT" | tr '\n' ' ')"; fi
+        echo '@@END'
+        """#
+    }
+
+    public static func parseSubmit(_ output: String) -> SubmitResult? {
+        var sawEnd = false
+        var result: SubmitResult?
+        for raw in output.split(whereSeparator: \.isNewline) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line == "@@END" { sawEnd = true }
+            if line.hasPrefix("@@JOB ") {
+                let digits = line.dropFirst("@@JOB ".count).prefix(while: \.isNumber)
+                result = digits.isEmpty ? .error("unparseable job id: \(line)") : .job(String(digits))
+            } else if line.hasPrefix("@@ERR") {
+                result = .error(String(line.dropFirst("@@ERR".count)).trimmingCharacters(in: .whitespaces))
+            }
+        }
+        return sawEnd ? result : nil
+    }
+
+    public static func scancelScript(jobID: String) -> String {
+        #"""
+        OUT=$(scancel \#(q(jobID)) 2>&1)
+        RC=$?
+        if [ $RC -eq 0 ]; then echo '@@OK'; else echo "@@ERR $(echo "$OUT" | tr '\n' ' ')"; fi
+        echo '@@END'
+        """#
+    }
+
+    public static func parseScancel(_ output: String) -> ScancelResult? {
+        var sawEnd = false
+        var result: ScancelResult?
+        for raw in output.split(whereSeparator: \.isNewline) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line == "@@END" { sawEnd = true }
+            if line == "@@OK" { result = .ok }
+            if line.hasPrefix("@@ERR") {
+                result = .error(String(line.dropFirst("@@ERR".count)).trimmingCharacters(in: .whitespaces))
+            }
+        }
+        return sawEnd ? result : nil
+    }
+
+    // MARK: Race status
+
+    public static func sideStateScript(jobID: String) -> String {
+        #"""
+        echo '@@SQUEUE'
+        squeue -h -j \#(q(jobID)) -o '%i|%T|%S' 2>&1 || true
+        echo '@@SACCT'
+        sacct -j \#(q(jobID)) -X -n -P -o JobID,State,Start 2>&1 || true
+        echo '@@END'
+        """#
+    }
+
+    public static func parseSideState(_ output: String) -> SideState? {
+        let sections = splitSections(output, markers: ["@@SQUEUE", "@@SACCT"])
+        guard sections.sawEnd else { return nil }
+
+        var startedDates: [Date] = []
+        var anyStarted = false
+        var anyPending = false
+        var sawError = false
+
+        for line in (sections.bodies["@@SQUEUE"] ?? "").split(whereSeparator: \.isNewline) {
+            let fields = line.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+            guard fields.count >= 3 else {
+                // `squeue -j` prints this for a job that already left the queue; anything else means "don't know".
+                if !line.lowercased().contains("invalid job id") { sawError = true }
+                continue
+            }
+            if JobState(slurm: fields[1]) == .pending {
+                anyPending = true
+            } else {
+                anyStarted = true
+                if let date = SlurmTime.date(fields[2]) { startedDates.append(date) }
+            }
+        }
+
+        for line in (sections.bodies["@@SACCT"] ?? "").split(whereSeparator: \.isNewline) {
+            let fields = line.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+            guard fields.count >= 3 else {
+                sawError = true
+                continue
+            }
+            let state = JobState(slurm: fields[1])
+            let start = SlurmTime.date(fields[2])
+            if state == .pending { continue }
+            if state == .cancelled, start == nil { continue }
+            anyStarted = true
+            if let start { startedDates.append(start) }
+        }
+
+        if anyStarted { return .started(startedDates.min()) }
+        if anyPending { return .pending }
+        return sawError ? nil : .gone
+    }
+
+    // MARK: Helpers
+
+    private static func splitSections(
+        _ output: String,
+        markers: [String]
+    ) -> (bodies: [String: String], sawEnd: Bool) {
+        var bodies: [String: String] = [:]
+        var current: String?
+        var sawEnd = false
+        for raw in output.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
+            let line = raw.hasSuffix("\r") ? String(raw.dropLast()) : String(raw)
+            let marker = line.trimmingCharacters(in: .whitespaces)
+            if marker == "@@END" {
+                sawEnd = true
+                current = nil
+            } else if markers.contains(marker) {
+                current = marker
+                bodies[marker] = ""
+            } else if let current {
+                bodies[current, default: ""] += line + "\n"
+            }
+        }
+        return (bodies, sawEnd)
+    }
+}
+
+/// Mirrored-path and submit-command helpers.
+public enum ResubmitPaths {
+    /// Re-roots `canonicalScript` from the physical repo root onto the logical one.
+    public static func mirroredScriptPath(canonicalScript: String, physicalRoot: String, logicalRoot: String) -> String {
+        guard canonicalScript.hasPrefix(physicalRoot + "/") else { return canonicalScript }
+        return logicalRoot + canonicalScript.dropFirst(physicalRoot.count)
+    }
+
+    /// Extracts the value of `-a`, `--array`, or `--array=` from a submit line.
+    public static func arrayRange(fromSubmitLine submitLine: String?) -> String? {
+        guard let submitLine else { return nil }
+        let tokens = ShellQuoting.tokenize(submitLine)
+        for (index, token) in tokens.enumerated() {
+            if token.hasPrefix("--array=") { return String(token.dropFirst("--array=".count)) }
+            if (token == "--array" || token == "-a"), index + 1 < tokens.count { return tokens[index + 1] }
+        }
+        return nil
+    }
+
+    /// Absolute paths in `scriptText` (including `#SBATCH` lines) that are outside every root and not system paths.
+    public static func outsidePaths(inScript scriptText: String, roots: [String]) -> [String] {
+        let systemPrefixes = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/dev", "/proc", "/sys", "/tmp", "/opt", "/var", "/run", "/cvmfs"]
+        guard let regex = try? NSRegularExpression(pattern: #"(?:^|[\s"'=:(])(/[^\s"'$;|&)<>`]+)"#) else { return [] }
+        var found = Set<String>()
+
+        for rawLine in scriptText.split(whereSeparator: \.isNewline) {
+            let line = String(rawLine).trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("#"), !line.hasPrefix("#SBATCH") { continue }
+            let range = NSRange(line.startIndex..., in: line)
+            for match in regex.matches(in: line, range: range) {
+                guard let pathRange = Range(match.range(at: 1), in: line) else { continue }
+                var path = String(line[pathRange])
+                while let last = path.last, ".,".contains(last) { path.removeLast() }
+                let isSystem = systemPrefixes.contains { path == $0 || path.hasPrefix($0 + "/") }
+                let isInside = roots.contains { path == $0 || path.hasPrefix($0 + "/") }
+                if !isSystem, !isInside { found.insert(path) }
+            }
+        }
+        return found.sorted()
+    }
+
+    /// Builds the quoted `sbatch --parsable ...` command for the copy, tagged with the move's comment.
+    public static func submitCommand(for move: ResubmitMove) -> String? {
+        guard let scriptPath = move.scriptPath, let workDir = move.workDir, let editRoot = move.editRoot else {
+            return nil
+        }
+        let task = FailedTaskSpec(
+            jobID: move.originalJobID,
+            jobName: move.jobName,
+            rawState: "PENDING",
+            exitCode: "0:0",
+            workDir: workDir,
+            canonicalScriptPath: scriptPath,
+            editRoot: editRoot,
+            submitLine: move.submitLine,
+            scriptArgs: move.scriptArgs,
+            arrayMasterID: move.arrayRange == nil ? nil : move.originalJobID,
+            arrayTaskIndex: move.arrayRange
+        )
+        guard let command = SbatchCommandBuilder.buildResubmitPlan(for: [task]).commands.first?.command else {
+            return nil
+        }
+        // Insert the tag just before the script so it overrides any `--comment` already in the submit line.
+        let scriptToken = " " + ShellQuoting.singleQuote(scriptPath)
+        guard command.hasPrefix("'sbatch' '--parsable'"),
+              let scriptRange = command.range(of: scriptToken)
+        else {
+            return nil
+        }
+        let comment = " " + ShellQuoting.singleQuote("--comment=\(move.commentTag)")
+        return String(command[..<scriptRange.lowerBound]) + comment + String(command[scriptRange.lowerBound...])
+    }
+}
+```
+
+**Fixture gate:** the markers (`@@NOW`, `@@DISK`, …) and the `squeue -j`/`sacct -j` field lists are ours; the *content* between markers is real command output. If `fixtureSideStateOutputsParseToTheExpectedStates` fails, adjust `parseSideState` (for example the "Invalid job id" wording) to the captured text and update the matching synthetic test.
+
+- [ ] **Step 4: Run to verify it passes.**
+
+
+```bash
+swt --filter ResubmitRemoteTests
+```
+Expected: `Test run with 23 tests in 0 suites passed` (22 synthetic + 1 fixture test).
+
+- [ ] **Step 5: Commit.**
+
+
+```bash
+cd "$WT" && git add Sources/SlurmMonitorCore/Resubmit/ResubmitRemote.swift Tests/SlurmMonitorCoreTests/ResubmitRemoteTests.swift \
+  && git commit -m "feat(resubmit): add remote probe, submit, cancel, and side-state scripts with parsers"
+```
+
+---
+
+## Task 7: `TargetPicker`
+
+**Files:**
+- Create: `Sources/SlurmMonitorCore/Resubmit/TargetPicker.swift`
+- Create: `Tests/SlurmMonitorCoreTests/TargetPickerTests.swift`
+
+**Interfaces:**
+- Consumes: `ClusterView`, `ClusterStatus`, `ClusterConfig`, `ConnectionChain(_:).firstUsable()`, `ClusterTransport.run(_:timeout:)` (existing); `GlobusCollections` (Task 5); `ResubmitRemote.candidateProbeScript/parseCandidateProbe`, `TestOnlyRequest` (Task 6); `DiskUsageReportParser.row(for:in:)` (Task 4); `FakeTransport` (existing).
+- Produces:
+  - `struct PickRequest` (`destinationPath`, `repoBytes`, `repoFiles`, `test: TestOnlyRequest`)
+  - `struct TargetSelection` (`cluster`, `collectionID`, `estimatedWait`, `freeBytes`)
+  - `struct TargetPickError: Error` (`reasons`, `summary`)
+  - `struct TargetPicker: Sendable` with `pick(request:source:clusters:) async -> Result<TargetSelection, TargetPickError>`
+
+Rules implemented (spec §5.5): candidates are enabled, `.live`, not the source, and have a Globus collection; each runs one combined probe (path check, `diskusage_report`, `sbatch --test-only`); a candidate must have free space ≥ repo size + 1 GiB **and** free files ≥ repo files + 1,000; rank by shortest wait, then most free space, then name. Nothing is created on a candidate during picking.
+
+- [ ] **Step 1: Write the failing tests.** Create `Tests/SlurmMonitorCoreTests/TargetPickerTests.swift`:
+
+
+```swift
+import Foundation
+import Testing
+@testable import SlurmMonitorCore
+
+private let repoPath = "/project/def-pi/repo"
+
+private struct Candidate {
+    var name: String
+    var status: ClusterStatus = .live
+    var enabled = true
+    var clusterNow = "2026-12-05T10:00:00"
+    var path = "EXISTS"
+    var disk = "/project (group def-pi)   100GB/1TB   10/1000k"
+    var testOnly = "sbatch: Job 1 to start at 2026-12-05T12:00:00 using 1 processors on nodes n1 in partition p"
+}
+
+private func probeOutput(_ candidate: Candidate) -> String {
+    """
+    @@NOW
+    \(candidate.clusterNow)
+    @@PATH
+    \(candidate.path)
+    @@DISK
+    \(candidate.disk)
+    @@TESTONLY
+    \(candidate.testOnly)
+    @@END
+    """
+}
+
+private struct Rig {
+    var views: [ClusterView]
+    var picker: TargetPicker
+    var source: ClusterConfig
+}
+
+private func rig(_ candidates: [Candidate], collections: [String: String]? = nil) -> Rig {
+    let source = ClusterConfig(name: "source", host: "source.example.org", username: "tester")
+    var views = [ClusterView(config: source, status: .live)]
+    var transports: [UUID: ClusterTransport] = [:]
+    for candidate in candidates {
+        let config = ClusterConfig(
+            name: candidate.name,
+            host: "\(candidate.name).example.org",
+            username: "tester",
+            enabled: candidate.enabled
+        )
+        views.append(ClusterView(config: config, status: candidate.status))
+        let output = probeOutput(candidate)
+        transports[config.id] = FakeTransport(runHandler: { _, _ in output })
+    }
+    let mapping = collections ?? Dictionary(uniqueKeysWithValues: (candidates + [Candidate(name: "source")]).map { ($0.name, "col-\($0.name)") })
+    let lookup = transports
+    let picker = TargetPicker(
+        transports: { config in lookup[config.id].map { [$0] } ?? [] },
+        collections: GlobusCollections(mapping),
+        now: { Date(timeIntervalSince1970: 0) }
+    )
+    return Rig(views: views, picker: picker, source: source)
+}
+
+private let request = PickRequest(destinationPath: repoPath, repoBytes: 1_000_000, repoFiles: 100, test: TestOnlyRequest())
+
+@Test func pickerChoosesTheShortestWaitUsingEachClustersOwnClock() async throws {
+    let rig = rig([
+        // Absolute start looks earlier (12:00 vs 16:00) but this cluster's clock is 8 hours behind: wait is 2 hours.
+        Candidate(name: "alpha", clusterNow: "2026-12-05T10:00:00", testOnly: "sbatch: Job 1 to start at 2026-12-05T12:00:00 using 1 processors"),
+        Candidate(name: "beta", clusterNow: "2026-12-05T15:00:00", testOnly: "sbatch: Job 1 to start at 2026-12-05T16:00:00 using 1 processors")
+    ])
+
+    let selection = try await rig.picker.pick(request: request, source: rig.source, clusters: rig.views).get()
+
+    #expect(selection.cluster.name == "beta")
+    #expect(selection.collectionID == "col-beta")
+    #expect(selection.estimatedWait == 3_600)
+}
+
+@Test func pickerBreaksTiesWithTheMostFreeSpace() async throws {
+    let tied = "sbatch: Job 1 to start at 2026-12-05T12:00:00 using 1 processors"
+    let rig = rig([
+        Candidate(name: "alpha", disk: "/project (group def-pi)   900GB/1TB   10/1000k", testOnly: tied),
+        Candidate(name: "beta", disk: "/project (group def-pi)   100GB/1TB   10/1000k", testOnly: tied)
+    ])
+
+    let selection = try await rig.picker.pick(request: request, source: rig.source, clusters: rig.views).get()
+
+    #expect(selection.cluster.name == "beta")
+}
+
+@Test func pickerSkipsClustersThatCannotHostTheMove() async {
+    let rig = rig([
+        Candidate(name: "offline", status: .stale),
+        Candidate(name: "disabled", enabled: false),
+        Candidate(name: "nocollection"),
+        Candidate(name: "blocked", path: "BLOCKED"),
+        Candidate(name: "full", disk: "/project (group def-pi)   1TB/1TB   10/1000k"),
+        Candidate(name: "toomanyfiles", disk: "/project (group def-pi)   1GB/1TB   999999/1000k"),
+        Candidate(name: "nodisk", disk: "/scratch (user tester)   1GB/1TB   1/1000k"),
+        Candidate(name: "rejected", testOnly: "sbatch: error: Invalid account")
+    ], collections: [
+        "offline": "c", "disabled": "c", "blocked": "c", "full": "c", "toomanyfiles": "c", "nodisk": "c", "rejected": "c"
+    ])
+
+    let result = await rig.picker.pick(request: request, source: rig.source, clusters: rig.views)
+
+    #expect(result.failureValue?.reasons.sorted() == [
+        "blocked: cannot create /project/def-pi/repo",
+        "full: not enough free space",
+        "nocollection: no Globus collection configured",
+        "nodisk: no diskusage_report row covers /project/def-pi/repo",
+        "offline: not logged in",
+        "rejected: sbatch --test-only rejected: sbatch: error: Invalid account",
+        "toomanyfiles: not enough free file count"
+    ])
+}
+
+@Test func pickerNeverReturnsTheSourceCluster() async {
+    let rig = rig([])
+
+    let result = await rig.picker.pick(request: request, source: rig.source, clusters: rig.views)
+
+    #expect(result.failureValue?.summary == "No other enabled, logged-in cluster has a Globus collection configured.")
+}
+
+@Test func pickerReportsUnreachableClusters() async {
+    let source = ClusterConfig(name: "source", host: "s", username: "t")
+    let other = ClusterConfig(name: "other", host: "o", username: "t")
+    let picker = TargetPicker(
+        transports: { _ in [FakeTransport(probeResult: .unavailable(.unreachable))] },
+        collections: GlobusCollections(["other": "c"])
+    )
+
+    let result = await picker.pick(
+        request: request,
+        source: source,
+        clusters: [ClusterView(config: source, status: .live), ClusterView(config: other, status: .live)]
+    )
+
+    #expect(result.failureValue?.reasons == ["other: not reachable"])
+}
+```
+
+- [ ] **Step 2: Run to verify it fails.**
+
+
+```bash
+swt --filter TargetPickerTests
+```
+Expected: FAIL (`TargetPicker`, `PickRequest` do not exist).
+
+- [ ] **Step 3: Implement.** Create `Sources/SlurmMonitorCore/Resubmit/TargetPicker.swift`:
+
+
+```swift
+import Foundation
+
+/// What the picker needs to know about the job being moved.
+public struct PickRequest: Equatable, Sendable {
+    public var destinationPath: String
+    public var repoBytes: Int64
+    public var repoFiles: Int
+    public var test: TestOnlyRequest
+
+    public init(destinationPath: String, repoBytes: Int64, repoFiles: Int, test: TestOnlyRequest) {
+        self.destinationPath = destinationPath
+        self.repoBytes = repoBytes
+        self.repoFiles = repoFiles
+        self.test = test
+    }
+}
+
+public struct TargetSelection: Equatable, Sendable {
+    public var cluster: ClusterConfig
+    public var collectionID: String
+    /// Slurm's estimated wait: `--test-only` start minus the cluster's own clock.
+    public var estimatedWait: TimeInterval
+    public var freeBytes: Double
+}
+
+/// Why no cluster qualified, one line per candidate.
+public struct TargetPickError: Error, Equatable, Sendable {
+    public var reasons: [String]
+
+    public var summary: String {
+        reasons.isEmpty ? "No other enabled, logged-in cluster has a Globus collection configured." : reasons.joined(separator: "; ")
+    }
+}
+
+/// Chooses the destination cluster: earliest `sbatch --test-only` start among clusters that pass path and quota checks.
+public struct TargetPicker: Sendable {
+    public static let defaultMarginBytes: Double = 1_073_741_824
+    public static let defaultMarginFiles = 1_000
+
+    private let transports: @Sendable (ClusterConfig) -> [ClusterTransport]
+    private let collections: GlobusCollections
+    private let marginBytes: Double
+    private let marginFiles: Int
+    private let timeout: TimeInterval
+    private let now: @Sendable () -> Date
+
+    public init(
+        transports: @escaping @Sendable (ClusterConfig) -> [ClusterTransport],
+        collections: GlobusCollections,
+        marginBytes: Double = TargetPicker.defaultMarginBytes,
+        marginFiles: Int = TargetPicker.defaultMarginFiles,
+        timeout: TimeInterval = 90,
+        now: @escaping @Sendable () -> Date = { Date() }
+    ) {
+        self.transports = transports
+        self.collections = collections
+        self.marginBytes = marginBytes
+        self.marginFiles = marginFiles
+        self.timeout = timeout
+        self.now = now
+    }
+
+    public func pick(
+        request: PickRequest,
+        source: ClusterConfig,
+        clusters: [ClusterView]
+    ) async -> Result<TargetSelection, TargetPickError> {
+        var reasons: [String] = []
+        var qualified: [TargetSelection] = []
+
+        for view in clusters where view.config.enabled && view.config.id != source.id {
+            let name = view.config.name
+            guard view.status == .live else {
+                reasons.append("\(name): not logged in")
+                continue
+            }
+            guard let collectionID = collections.collectionID(forCluster: name) else {
+                reasons.append("\(name): no Globus collection configured")
+                continue
+            }
+            switch await evaluate(view.config, collectionID: collectionID, request: request) {
+            case .success(let selection):
+                qualified.append(selection)
+            case .failure(let skip):
+                reasons.append("\(name): \(skip.reason)")
+            }
+        }
+
+        let ranked = qualified.sorted { lhs, rhs in
+            if lhs.estimatedWait != rhs.estimatedWait { return lhs.estimatedWait < rhs.estimatedWait }
+            if lhs.freeBytes != rhs.freeBytes { return lhs.freeBytes > rhs.freeBytes }
+            return lhs.cluster.name < rhs.cluster.name
+        }
+        if let best = ranked.first {
+            return .success(best)
+        }
+        return .failure(TargetPickError(reasons: reasons))
+    }
+
+    private struct Skip: Error { var reason: String }
+
+    private func evaluate(
+        _ config: ClusterConfig,
+        collectionID: String,
+        request: PickRequest
+    ) async -> Result<TargetSelection, Skip> {
+        guard case .success(let transport) = await ConnectionChain(transports(config)).firstUsable() else {
+            return .failure(Skip(reason: "not reachable"))
+        }
+
+        let script = ResubmitRemote.candidateProbeScript(
+            destinationPath: request.destinationPath,
+            request: request.test
+        )
+        let output: String
+        do {
+            output = try await transport.run(script, timeout: timeout)
+        } catch {
+            return .failure(Skip(reason: "probe failed (\(error))"))
+        }
+        guard let probe = ResubmitRemote.parseCandidateProbe(output) else {
+            return .failure(Skip(reason: "probe output was incomplete"))
+        }
+
+        if probe.path == .blocked {
+            return .failure(Skip(reason: "cannot create \(request.destinationPath)"))
+        }
+        guard let row = DiskUsageReportParser.row(for: request.destinationPath, in: probe.disk) else {
+            return .failure(Skip(reason: "no diskusage_report row covers \(request.destinationPath)"))
+        }
+        if row.freeBytes < Double(request.repoBytes) + marginBytes {
+            return .failure(Skip(reason: "not enough free space"))
+        }
+        if row.freeFiles < request.repoFiles + marginFiles {
+            return .failure(Skip(reason: "not enough free file count"))
+        }
+
+        switch probe.testOnly {
+        case .rejected(let message):
+            return .failure(Skip(reason: "sbatch --test-only rejected: \(message)"))
+        case .start(let start):
+            let wait = start.timeIntervalSince(probe.clusterNow ?? now())
+            return .success(
+                TargetSelection(
+                    cluster: config,
+                    collectionID: collectionID,
+                    estimatedWait: wait,
+                    freeBytes: row.freeBytes
+                )
+            )
+        }
+    }
+}
+```
+
+- [ ] **Step 4: Run to verify it passes.**
+
+
+```bash
+swt --filter TargetPickerTests
+```
+Expected: `Test run with 5 tests in 0 suites passed`.
+
+- [ ] **Step 5: Commit.**
+
+
+```bash
+cd "$WT" && git add Sources/SlurmMonitorCore/Resubmit/TargetPicker.swift Tests/SlurmMonitorCoreTests/TargetPickerTests.swift \
+  && git commit -m "feat(resubmit): pick the destination cluster by estimated wait, free space, and file quota"
+```
+
+---
+
+## Task 8: Eligibility and race decision
+
+**Files:**
+- Create: `Sources/SlurmMonitorCore/Resubmit/ResubmitEligibility.swift`
+- Create: `Tests/SlurmMonitorCoreTests/ResubmitEligibilityTests.swift`
+
+**Interfaces:**
+- Consumes: `ClusterView`, `ActiveJob`, `JobState`, `ClusterSnapshot` (existing); `ResubmitMove.involves(clusterID:masterJobID:)` (Task 3); `SideState`, `ResubmitSide` (Tasks 3 and 6); fixtures `squeue-sample.txt`, `scontrol-show-pending-job.txt`.
+- Produces:
+  - `struct EligibleJob` (`cluster`, `masterJobID`, `jobName`, `isArray`, `tasks`)
+  - `enum ResubmitEligibility`: `masterID(of:)`, `tasks(of:in:)`, `eligibleJobs(clusters:moves:waitInterval:now:)`
+  - `enum RaceAction` (`wait`, `cancel(loser:)`, `finish`) and `enum RaceDecision.decide(original:copy:)`
+
+Rules (spec §5.3 and §5.8): the source must be enabled and `.live`; every visible row of the (array) job must be pending; the oldest `submitTime` must be at least the interval ago, and an unknown submit time skips the job without consuming the one-move token; any job recorded in a move (as original *or* copy, in any step) is never eligible. Race: first-started wins; a tie or unknown start keeps the original; a side that vanished ends the race with no cancel.
+
+- [ ] **Step 1: Write the failing tests.** Create `Tests/SlurmMonitorCoreTests/ResubmitEligibilityTests.swift`:
+
+
+```swift
+import Foundation
+import Testing
+@testable import SlurmMonitorCore
+
+private let now = Date(timeIntervalSince1970: 1_800_000_000)
+private let day = 86_400.0
+
+private func job(
+    _ id: String,
+    state: JobState = .pending,
+    submittedHoursAgo: Double = 30,
+    name: String = "train"
+) -> ActiveJob {
+    ActiveJob(
+        id: id,
+        name: name,
+        state: state,
+        partition: "p",
+        account: "def-pi",
+        reasonOrNodes: "Priority",
+        submitTime: now.addingTimeInterval(-submittedHoursAgo * 3_600)
+    )
+}
+
+private func view(
+    _ name: String = "rorqual",
+    status: ClusterStatus = .live,
+    enabled: Bool = true,
+    jobs: [ActiveJob]
+) -> ClusterView {
+    let config = ClusterConfig(name: name, host: "\(name).example.org", username: "tester", enabled: enabled)
+    return ClusterView(
+        config: config,
+        status: status,
+        snapshot: ClusterSnapshot(clusterID: config.id, fetchedAt: now, active: jobs)
+    )
+}
+
+private func eligible(_ views: [ClusterView], moves: [ResubmitMove] = [], hours: Double = 24) -> [EligibleJob] {
+    ResubmitEligibility.eligibleJobs(clusters: views, moves: moves, waitInterval: hours * 3_600, now: now)
+}
+
+@Test func masterIDHandlesPlainArrayAndHeterogeneousIDs() {
+    #expect(ResubmitEligibility.masterID(of: "123") == "123")
+    #expect(ResubmitEligibility.masterID(of: "123_5") == "123")
+    #expect(ResubmitEligibility.masterID(of: "123_[0-9%2]") == "123")
+    #expect(ResubmitEligibility.masterID(of: "123+1") == nil)
+    #expect(ResubmitEligibility.masterID(of: "abc") == nil)
+}
+
+@Test func aPendingJobBecomesEligibleOnlyAfterTheWaitInterval() {
+    let waited = view(jobs: [job("1", submittedHoursAgo: 25)])
+    let fresh = view(jobs: [job("2", submittedHoursAgo: 23)])
+
+    #expect(eligible([waited]).map(\.masterJobID) == ["1"])
+    #expect(eligible([fresh]).isEmpty)
+    #expect(eligible([fresh], hours: 12).map(\.masterJobID) == ["2"])
+}
+
+@Test func runningJobsAndStaleOrDisabledClustersAreIgnored() {
+    #expect(eligible([view(jobs: [job("1", state: .running)])]).isEmpty)
+    #expect(eligible([view(status: .stale, jobs: [job("1")])]).isEmpty)
+    #expect(eligible([view(enabled: false, jobs: [job("1")])]).isEmpty)
+}
+
+@Test func anArrayMovesAsOneUnitOnlyWhenEveryTaskIsStillPending() {
+    let allPending = view(jobs: [job("10_[0-99%10]")])
+    let partlyRunning = view(jobs: [job("20_0", state: .running), job("20_[1-99%10]")])
+
+    let found = eligible([allPending, partlyRunning])
+
+    #expect(found.map(\.masterJobID) == ["10"])
+    #expect(found.first?.isArray == true)
+}
+
+@Test func theOneMoveRuleSkipsBothSidesOfAnExistingMove() {
+    let source = view("rorqual", jobs: [job("100")])
+    let destination = view("nibi", jobs: [job("555")])
+    var move = ResubmitMove(
+        sourceClusterID: source.config.id,
+        sourceClusterName: "rorqual",
+        originalJobID: "100",
+        jobName: "train",
+        isArray: false,
+        step: .succeeded,
+        createdAt: now
+    )
+    move.destinationClusterID = destination.config.id
+    move.copyJobID = "555"
+
+    #expect(eligible([source, destination], moves: [move]).isEmpty)
+    #expect(eligible([source, destination]).map(\.masterJobID).sorted() == ["100", "555"])
+}
+
+@Test func tasksOfReturnsEveryRowOfTheMasterJob() {
+    let cluster = view(jobs: [job("7_1"), job("7_2"), job("8")])
+
+    #expect(ResubmitEligibility.tasks(of: "7", in: cluster).map(\.id) == ["7_1", "7_2"])
+}
+
+// MARK: Race decision
+
+@Test func firstStartedWinsAndTheOtherSideIsCancelled() {
+    let early = SlurmTime.date("2026-12-06T08:00:00")
+    let late = SlurmTime.date("2026-12-06T09:00:00")
+
+    #expect(RaceDecision.decide(original: .pending, copy: .pending) == .wait)
+    #expect(RaceDecision.decide(original: .started(early), copy: .pending) == .cancel(loser: .copy))
+    #expect(RaceDecision.decide(original: .pending, copy: .started(early)) == .cancel(loser: .original))
+    #expect(RaceDecision.decide(original: .started(late), copy: .started(early)) == .cancel(loser: .original))
+    #expect(RaceDecision.decide(original: .started(early), copy: .started(late)) == .cancel(loser: .copy))
+}
+
+@Test func aTieOrUnknownStartTimeKeepsTheOriginal() {
+    let start = SlurmTime.date("2026-12-06T08:00:00")
+
+    #expect(RaceDecision.decide(original: .started(start), copy: .started(start)) == .cancel(loser: .copy))
+    #expect(RaceDecision.decide(original: .started(nil), copy: .started(start)) == .cancel(loser: .copy))
+}
+
+@Test func aSideThatVanishedNeedsNoCancel() {
+    #expect(RaceDecision.decide(original: .gone, copy: .started(nil)) == .finish)
+    #expect(RaceDecision.decide(original: .started(nil), copy: .gone) == .finish)
+    #expect(RaceDecision.decide(original: .gone, copy: .pending) == .finish)
+    #expect(RaceDecision.decide(original: .pending, copy: .gone) == .finish)
+}
+
+// MARK: Real samples (Task 1 fixtures)
+
+@Test func fixtureSqueueRowsStartWithJobIDsTheEligibilityRulesUnderstand() throws {
+    let rows = try ResubmitFixture.text("squeue-sample.txt").split(whereSeparator: \.isNewline)
+
+    #expect(!rows.isEmpty)
+    for row in rows {
+        let id = String(row.split(separator: "|", omittingEmptySubsequences: false).first ?? "")
+        #expect(ResubmitEligibility.masterID(of: id) != nil, "unrecognised job id in row: \(row)")
+    }
+}
+
+@Test func fixtureScontrolOutputForAPendingJobCarriesTheSubmitLine() throws {
+    let text = try ResubmitFixture.text("scontrol-show-pending-job.txt")
+
+    #expect(text.contains("JobState=PENDING"))
+    #expect(text.contains("SubmitLine="))
+}
+```
+
+- [ ] **Step 2: Run to verify it fails.**
+
+
+```bash
+swt --filter ResubmitEligibilityTests
+```
+Expected: FAIL (`ResubmitEligibility`, `RaceDecision` do not exist).
+
+- [ ] **Step 3: Implement.** Create `Sources/SlurmMonitorCore/Resubmit/ResubmitEligibility.swift`:
+
+
+```swift
+import Foundation
+
+/// A pending job (or whole pending array) that has waited long enough to move.
+public struct EligibleJob: Equatable, Sendable {
+    public var cluster: ClusterConfig
+    public var masterJobID: String
+    public var jobName: String
+    public var isArray: Bool
+    public var tasks: [ActiveJob]
+}
+
+/// Decides which pending jobs may start a cross-cluster move.
+public enum ResubmitEligibility {
+    /// `"123"`, `"123_5"`, and `"123_[0-9%2]"` map to `"123"`; heterogeneous (`+`) or non-numeric IDs map to `nil`.
+    public static func masterID(of jobID: String) -> String? {
+        let digits = jobID.prefix(while: \.isNumber)
+        guard !digits.isEmpty else { return nil }
+        let rest = jobID.dropFirst(digits.count)
+        guard rest.isEmpty || rest.hasPrefix("_") else { return nil }
+        return String(digits)
+    }
+
+    /// Every visible active row of `masterJobID` on `view`.
+    public static func tasks(of masterJobID: String, in view: ClusterView) -> [ActiveJob] {
+        (view.snapshot?.active ?? []).filter { masterID(of: $0.id) == masterJobID }
+    }
+
+    public static func eligibleJobs(
+        clusters: [ClusterView],
+        moves: [ResubmitMove],
+        waitInterval: TimeInterval,
+        now: Date
+    ) -> [EligibleJob] {
+        var result: [EligibleJob] = []
+
+        for view in clusters where view.config.enabled && view.status == .live {
+            guard let active = view.snapshot?.active else { continue }
+
+            var order: [String] = []
+            var groups: [String: [ActiveJob]] = [:]
+            for job in active {
+                guard let master = masterID(of: job.id) else { continue }
+                if groups[master] == nil { order.append(master) }
+                groups[master, default: []].append(job)
+            }
+
+            for master in order {
+                guard let tasks = groups[master], tasks.allSatisfy({ $0.state == .pending }) else { continue }
+                guard !moves.contains(where: { $0.involves(clusterID: view.config.id, masterJobID: master) }) else { continue }
+                guard let submitted = tasks.compactMap(\.submitTime).min() else { continue }
+                guard now.timeIntervalSince(submitted) >= waitInterval else { continue }
+                result.append(
+                    EligibleJob(
+                        cluster: view.config,
+                        masterJobID: master,
+                        jobName: tasks[0].name,
+                        isArray: tasks.contains { $0.id.contains("_") },
+                        tasks: tasks
+                    )
+                )
+            }
+        }
+        return result
+    }
+}
+
+/// What to do next when both copies of a job are queued.
+public enum RaceAction: Equatable, Sendable {
+    case wait
+    case cancel(loser: ResubmitSide)
+    case finish
+}
+
+/// First-started wins; a tie or unknown start time keeps the original.
+public enum RaceDecision {
+    public static func decide(original: SideState, copy: SideState) -> RaceAction {
+        switch (original, copy) {
+        case (.started(let originalStart), .started(let copyStart)):
+            if let originalStart, let copyStart, copyStart < originalStart {
+                return .cancel(loser: .original)
+            }
+            return .cancel(loser: .copy)
+        case (.started, .gone), (.gone, .started):
+            return .finish
+        case (.started, .pending):
+            return .cancel(loser: .copy)
+        case (.pending, .started):
+            return .cancel(loser: .original)
+        case (.gone, _), (_, .gone):
+            return .finish
+        case (.pending, .pending):
+            return .wait
+        }
+    }
+}
+```
+
+- [ ] **Step 4: Run to verify it passes.**
+
+
+```bash
+swt --filter ResubmitEligibilityTests
+```
+Expected: `Test run with 11 tests in 0 suites passed` (9 synthetic + 2 fixture tests).
+
+- [ ] **Step 5: Commit.**
+
+
+```bash
+cd "$WT" && git add Sources/SlurmMonitorCore/Resubmit/ResubmitEligibility.swift Tests/SlurmMonitorCoreTests/ResubmitEligibilityTests.swift \
+  && git commit -m "feat(resubmit): decide which pending jobs may move and which side wins the race"
+```
+
+---
+
+
+## Task 9: `ResubmitCoordinator` pipeline (inspect, pick, transfer, submit)
+
+**Files:**
+- Create: `Sources/SlurmMonitorCore/Resubmit/ResubmitCoordinator.swift`
+- Create: `Tests/SlurmMonitorCoreTests/ResubmitRig.swift`
+- Create: `Tests/SlurmMonitorCoreTests/ResubmitCoordinatorTests.swift`
+
+**Interfaces:**
+- Consumes (all existing in the repo): `SlurmJobInspector.inspect(jobs:username:transport:timeout:)` and `InspectedJobResult` (the pending master job id is wrapped in an `EndedJob` so the inspector reads its `scontrol` metadata and resolves `editRoot`, exactly as for failed jobs), `FailedTaskSpec`, `SummaryMailer.send(to:settings:subject:body:)`, `AutoDebugNotification`, `ClusterError`, `ConnectionChain`, `FakeTransport`.
+  From earlier tasks: `ResubmitStore`/`ResubmitMove` (3), `TargetPicker` (7), `ResubmitRemote`/`ResubmitPaths` (6), `GlobusTransferring` (5), `ResubmitEligibility` (8), `AppSettings.autoResubmit*` (2).
+- Produces:
+  - `@MainActor public final class ResubmitCoordinator: ObservableObject`
+    - `init(store:globus:collections:mailer:transports:notifier:now:waitOverride:stallWindow:)`
+    - `@Published moves: [ResubmitMove]`, `@Published globusStatus: GlobusSessionStatus?`, `hasActiveWork: Bool`
+    - `reconcile(clusters:settings:) async`
+    - `move(forClusterID:jobID:) -> (move: ResubmitMove, side: ResubmitSide)?`
+  - Test support: `ResubmitRig` (scripted remote world behind two `FakeTransport`s), `ResubmitGlobus`, `ResubmitMailer`, `ResubmitNotes`, `ResubmitClock`, `resubmitOn`.
+
+Pipeline and failure rules implemented here (spec §5.3–§5.7, §5.9, §5.10):
+- `reconcile` first advances every non-terminal move, then (feature on) checks the Globus session and starts a move for each newly eligible job. A re-entrancy guard makes a double refresh harmless.
+- `runStart`: inspect (pending id wrapped in an `EndedJob`) → repository probe (size, logical root, script text) → warn about paths outside the repo (notification only, move continues) → `TargetPicker` → `mkdir -p` on the destination → **one** `globus transfer`. The task id is saved immediately after Globus accepts it. A move that finds another `.transferring` move targeting the same destination tree waits (spec §5.3 serialization).
+- Transient transport trouble (`ClusterError`, an unreachable cluster, a probe that was cut off) leaves the move where it is and retries on the next reconcile. Real answers (ineligible job, no qualifying cluster, Globus failure, rejected `sbatch`) fail the move: macOS notification always, email only when `settings.shouldEmailResubmitFailures`.
+- `runTransfer`: succeeded → submit; failed → fail; no progress for `stallWindow` → cancel the task and fail; an expired session or missing CLI mid-transfer fails with the Globus message. `runSubmit` runs the idempotent submit script from the original `WorkDir`, records the copy job id, and enters `.racing`. Racing and cancelling are Task 10, so `.racing`/`.cancellingLoser` moves are left alone for now.
+
+- [ ] **Step 1: Write the failing tests.** Create the shared test support `Tests/SlurmMonitorCoreTests/ResubmitRig.swift`:
+
+
+```swift
+import Foundation
+@testable import SlurmMonitorCore
+
+final class ResubmitClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: Date
+
+    init(_ start: Date) {
+        current = start
+    }
+
+    var now: Date {
+        lock.lock()
+        defer { lock.unlock() }
+        return current
+    }
+
+    func advance(by seconds: TimeInterval) {
+        lock.lock()
+        current = current.addingTimeInterval(seconds)
+        lock.unlock()
+    }
+}
+
+final class ResubmitNotes: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: [AutoDebugNotification] = []
+
+    var items: [AutoDebugNotification] {
+        lock.lock()
+        defer { lock.unlock() }
+        return stored
+    }
+
+    func record(_ item: AutoDebugNotification) {
+        lock.lock()
+        stored.append(item)
+        lock.unlock()
+    }
+}
+
+final class ResubmitMailer: SummaryMailer, @unchecked Sendable {
+    struct Sent: Equatable, Sendable {
+        let recipient: String
+        let subject: String
+        let body: String
+    }
+
+    private let lock = NSLock()
+    private var stored: [Sent] = []
+
+    var sent: [Sent] {
+        lock.lock()
+        defer { lock.unlock() }
+        return stored
+    }
+
+    func remoteDeliveryConfig(for settings: AppSettings) -> RemoteSMTPDeliveryConfig? { nil }
+
+    func send(to recipient: String, settings: AppSettings, subject: String, body: String) async -> Result<Void, MailerError> {
+        lock.lock()
+        stored.append(Sent(recipient: recipient, subject: subject, body: body))
+        lock.unlock()
+        return .success(())
+    }
+}
+
+final class ResubmitGlobus: GlobusTransferring, @unchecked Sendable {
+    struct Start: Equatable, Sendable {
+        let source: GlobusEndpointPath
+        let destination: GlobusEndpointPath
+        let label: String
+    }
+
+    private let lock = NSLock()
+    private var _session: GlobusSessionStatus = .signedIn
+    private var _startResult: Result<String, GlobusError> = .success("task-1")
+    private var _taskResult: Result<GlobusTaskStatus, GlobusError> = .success(.active(progress: 0))
+    private var _cancelResult: Result<Void, GlobusError> = .success(())
+    private var _loginResult: Result<Void, GlobusError> = .success(())
+    private var _starts: [Start] = []
+    private var _cancelled: [String] = []
+    private var _sessionChecks = 0
+
+    var session: GlobusSessionStatus {
+        get { locked { _session } }
+        set { locked { _session = newValue } }
+    }
+
+    var startResult: Result<String, GlobusError> {
+        get { locked { _startResult } }
+        set { locked { _startResult = newValue } }
+    }
+
+    var taskResult: Result<GlobusTaskStatus, GlobusError> {
+        get { locked { _taskResult } }
+        set { locked { _taskResult = newValue } }
+    }
+
+    var cancelResult: Result<Void, GlobusError> {
+        get { locked { _cancelResult } }
+        set { locked { _cancelResult = newValue } }
+    }
+
+    var loginResult: Result<Void, GlobusError> {
+        get { locked { _loginResult } }
+        set { locked { _loginResult = newValue } }
+    }
+
+    var starts: [Start] { locked { _starts } }
+    var cancelled: [String] { locked { _cancelled } }
+    var sessionChecks: Int { locked { _sessionChecks } }
+
+    func sessionStatus() async -> GlobusSessionStatus {
+        locked {
+            _sessionChecks += 1
+            return _session
+        }
+    }
+
+    func login() async -> Result<Void, GlobusError> {
+        locked {
+            if case .success = _loginResult { _session = .signedIn }
+            return _loginResult
+        }
+    }
+
+    func startTransfer(source: GlobusEndpointPath, destination: GlobusEndpointPath, label: String) async -> Result<String, GlobusError> {
+        locked {
+            _starts.append(Start(source: source, destination: destination, label: label))
+            return _startResult
+        }
+    }
+
+    func taskStatus(_ taskID: String) async -> Result<GlobusTaskStatus, GlobusError> {
+        locked { _taskResult }
+    }
+
+    func cancel(_ taskID: String) async -> Result<Void, GlobusError> {
+        locked {
+            _cancelled.append(taskID)
+            return _cancelResult
+        }
+    }
+
+    private func locked<T>(_ body: () -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return body()
+    }
+}
+
+/// Scripted remote world behind the source and destination `FakeTransport`s.
+final class ResubmitWorld: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values = Values()
+
+    struct Values {
+        var sourceSide = "100_[0-99%10]|PENDING|N/A"
+        var destinationSide = "555_[0-99%10]|PENDING|N/A"
+        var scancelOutput = "@@OK"
+        var submitOutput = "@@JOB 555"
+        var testOnly = "sbatch: Job 1 to start at 2026-12-05T12:00:00 using 1 processors on nodes n1 in partition p"
+        var scriptText = "#!/bin/bash\npython /project/def-pi/repo/train.py\n"
+        var scancels: [String] = []
+        var submitScripts: [String] = []
+    }
+
+    func read<T>(_ keyPath: KeyPath<Values, T>) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return values[keyPath: keyPath]
+    }
+
+    func set<T>(_ keyPath: WritableKeyPath<Values, T>, _ value: T) {
+        lock.lock()
+        values[keyPath: keyPath] = value
+        lock.unlock()
+    }
+
+    func recordScancel(_ entry: String) {
+        lock.lock()
+        values.scancels.append(entry)
+        lock.unlock()
+    }
+
+    func recordSubmit(_ script: String) {
+        lock.lock()
+        values.submitScripts.append(script)
+        lock.unlock()
+    }
+}
+
+private let submitLine = "sbatch -J train --array=0-99%10 /lustre/project/123/repo/train.slurm --lr 1e-4"
+
+private func inspectorMetadata() -> String {
+    """
+    @@SCONTROL
+    JobId=100 JobName=train WorkDir=/project/def-pi/repo/run Command=/lustre/project/123/repo/train.slurm SubmitTime=Unknown StartTime=Unknown SubmitLine=\(submitLine)
+    @@SACCT_META
+    100|Unknown|Unknown|/project/def-pi/repo/run
+    @@SUBMITLINE
+    100|\(submitLine)
+    @@END
+    """
+}
+
+private func inspectorContext() -> String {
+    """
+    @@CTX_START 100
+    SCRIPT=/lustre/project/123/repo/train.slurm
+    EXISTS=1
+    EDIT_ROOT=/lustre/project/123/repo
+    LOG_PATH=/project/def-pi/repo/run/slurm-100.out
+    TAIL_B64=
+    @@CTX_END
+    @@END
+    """
+}
+
+private func repoProbe(_ scriptText: String) -> String {
+    """
+    @@REPO
+    BYTES=1000000
+    FILES=100
+    LOGICAL_ROOT=/project/def-pi/repo
+    @@SCRIPT_B64
+    \(Data(scriptText.utf8).base64EncodedString())
+    @@END
+    """
+}
+
+@MainActor
+final class ResubmitRig {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let clock = ResubmitClock(Date(timeIntervalSince1970: 1_800_000_000))
+    let globus = ResubmitGlobus()
+    let mailer = ResubmitMailer()
+    let notes = ResubmitNotes()
+    let world = ResubmitWorld()
+    let source = ClusterConfig(name: "rorqual", host: "rorqual.example.org", username: "tester")
+    let destination = ClusterConfig(name: "nibi", host: "nibi.example.org", username: "tester")
+    let sourceTransport: FakeTransport
+    let destinationTransport: FakeTransport
+    var stallWindow: TimeInterval = 1_800
+
+    init() {
+        let world = self.world
+        let sourceName = source.name
+        let destinationName = destination.name
+        sourceTransport = FakeTransport(runHandler: { script, _ in
+            if script.contains("@@SCONTROL") { return inspectorMetadata() }
+            if script.contains("_slurm_inspect_target") { return inspectorContext() }
+            if script.contains("@@REPO") { return repoProbe(world.read(\.scriptText)) }
+            if script.contains("@@SQUEUE") { return "@@SQUEUE\n\(world.read(\.sourceSide))\n@@SACCT\n@@END\n" }
+            if script.contains("scancel") {
+                world.recordScancel("\(sourceName):\(script)")
+                return world.read(\.scancelOutput) + "\n@@END\n"
+            }
+            return ""
+        })
+        destinationTransport = FakeTransport(runHandler: { script, _ in
+            if script.contains("@@TESTONLY") {
+                return "@@NOW\n2026-12-05T10:00:00\n@@PATH\nCREATABLE\n@@DISK\n/project (group def-pi)   100GB/1TB   10/1000k\n@@TESTONLY\n\(world.read(\.testOnly))\n@@END\n"
+            }
+            if script.contains("mkdir -p") { return "@@OK\n@@END\n" }
+            if script.contains("smon-move:") {
+                world.recordSubmit(script)
+                return world.read(\.submitOutput) + "\n@@END\n"
+            }
+            if script.contains("@@SQUEUE") { return "@@SQUEUE\n\(world.read(\.destinationSide))\n@@SACCT\n@@END\n" }
+            if script.contains("scancel") {
+                world.recordScancel("\(destinationName):\(script)")
+                return world.read(\.scancelOutput) + "\n@@END\n"
+            }
+            return ""
+        })
+    }
+
+    var store: ResubmitStore {
+        ResubmitStore(fileURL: directory.appendingPathComponent("resubmit-moves.json"))
+    }
+
+    /// A fresh coordinator over the same on-disk store (also used to simulate an app restart).
+    func makeCoordinator() -> ResubmitCoordinator {
+        let clock = self.clock
+        let notes = self.notes
+        let source = self.source
+        let destination = self.destination
+        let sourceTransport = self.sourceTransport
+        let destinationTransport = self.destinationTransport
+        return ResubmitCoordinator(
+            store: store,
+            globus: globus,
+            collections: { GlobusCollections(["rorqual": "col-rorqual", "nibi": "col-nibi"]) },
+            mailer: mailer,
+            transports: { config in
+                if config.id == source.id { return [sourceTransport] }
+                if config.id == destination.id { return [destinationTransport] }
+                return []
+            },
+            notifier: { notes.record($0) },
+            now: { clock.now },
+            stallWindow: stallWindow
+        )
+    }
+
+    /// Cluster views with `jobs` visible on the source; the destination is live with an empty queue.
+    func views(jobs: [ActiveJob]? = nil, destinationStatus: ClusterStatus = .live) -> [ClusterView] {
+        let pending = jobs ?? [pendingArray()]
+        return [
+            ClusterView(
+                config: source,
+                status: .live,
+                snapshot: ClusterSnapshot(clusterID: source.id, fetchedAt: clock.now, active: pending)
+            ),
+            ClusterView(
+                config: destination,
+                status: destinationStatus,
+                snapshot: ClusterSnapshot(clusterID: destination.id, fetchedAt: clock.now, active: [])
+            )
+        ]
+    }
+
+    func pendingArray(submittedHoursAgo: Double = 30) -> ActiveJob {
+        ActiveJob(
+            id: "100_[0-99%10]",
+            name: "train",
+            state: .pending,
+            partition: "p",
+            account: "def-pi",
+            timeLimit: 3_600,
+            nodes: 1,
+            cpus: 4,
+            memory: "4000M",
+            reasonOrNodes: "Priority",
+            submitTime: clock.now.addingTimeInterval(-submittedHoursAgo * 3_600)
+        )
+    }
+
+    func cleanUp() {
+        try? FileManager.default.removeItem(at: directory)
+    }
+}
+
+let resubmitOn = AppSettings(autoResubmitEnabled: true)
+```
+
+Create `Tests/SlurmMonitorCoreTests/ResubmitCoordinatorTests.swift`:
+
+
+```swift
+import Foundation
+import Testing
+@testable import SlurmMonitorCore
+
+@MainActor
+@Test func coordinatorDoesNothingWhileTheSettingIsOff() async {
+    let rig = ResubmitRig()
+    defer { rig.cleanUp() }
+    let coordinator = rig.makeCoordinator()
+
+    await coordinator.reconcile(clusters: rig.views(), settings: AppSettings())
+
+    #expect(coordinator.moves.isEmpty)
+    #expect(rig.globus.sessionChecks == 0)
+    #expect(rig.globus.starts.isEmpty)
+}
+
+@MainActor
+@Test func coordinatorPausesAndNotifiesOnceWhenGlobusIsSignedOut() async {
+    let rig = ResubmitRig()
+    defer { rig.cleanUp() }
+    rig.globus.session = .signedOut
+    let coordinator = rig.makeCoordinator()
+
+    await coordinator.reconcile(clusters: rig.views(), settings: resubmitOn)
+    await coordinator.reconcile(clusters: rig.views(), settings: resubmitOn)
+
+    #expect(coordinator.moves.isEmpty)
+    #expect(coordinator.globusStatus == .signedOut)
+    #expect(rig.notes.items.map(\.title) == ["Automatic resubmission is paused"])
+}
+
+@MainActor
+@Test func coordinatorLeavesJobsUnderTheWaitIntervalAlone() async {
+    let rig = ResubmitRig()
+    defer { rig.cleanUp() }
+    let coordinator = rig.makeCoordinator()
+
+    await coordinator.reconcile(
+        clusters: rig.views(jobs: [rig.pendingArray(submittedHoursAgo: 23)]),
+        settings: resubmitOn
+    )
+
+    #expect(coordinator.moves.isEmpty)
+}
+
+@MainActor
+@Test func coordinatorStartsOneTransferOfTheMirroredRepository() async throws {
+    let rig = ResubmitRig()
+    defer { rig.cleanUp() }
+    let coordinator = rig.makeCoordinator()
+
+    await coordinator.reconcile(clusters: rig.views(), settings: resubmitOn)
+    await coordinator.reconcile(clusters: rig.views(), settings: resubmitOn)
+
+    let move = try #require(coordinator.moves.first)
+    #expect(coordinator.moves.count == 1)
+    #expect(move.step == .transferring)
+    #expect(move.originalJobID == "100")
+    #expect(move.isArray)
+    #expect(move.arrayRange == "0-99%10")
+    #expect(move.destinationClusterName == "nibi")
+    #expect(move.editRoot == "/project/def-pi/repo")
+    #expect(move.scriptPath == "/project/def-pi/repo/train.slurm")
+    #expect(move.globusTaskID == "task-1")
+    #expect(
+        rig.globus.starts == [
+            ResubmitGlobus.Start(
+                source: GlobusEndpointPath(collectionID: "col-rorqual", path: "/project/def-pi/repo"),
+                destination: GlobusEndpointPath(collectionID: "col-nibi", path: "/project/def-pi/repo"),
+                label: "smon-\(move.id.uuidString.lowercased())"
+            )
+        ]
+    )
+    #expect(rig.sourceTransport.scripts.allSatisfy { !$0.contains("scancel") })
+}
+
+@MainActor
+@Test func coordinatorWarnsAboutScriptPathsOutsideTheRepositoryButStillMoves() async throws {
+    let rig = ResubmitRig()
+    defer { rig.cleanUp() }
+    rig.world.set(\.scriptText, "#!/bin/bash\npython /project/def-pi/repo/train.py --data /project/def-pi/shared/data.csv\n")
+    let coordinator = rig.makeCoordinator()
+
+    await coordinator.reconcile(clusters: rig.views(), settings: resubmitOn)
+
+    let move = try #require(coordinator.moves.first)
+    #expect(move.step == .transferring)
+    #expect(move.warning?.contains("/project/def-pi/shared/data.csv") == true)
+    #expect(rig.notes.items.map(\.title) == ["Resubmission: paths outside the repository"])
+}
+
+@MainActor
+@Test func coordinatorFailsAndNotifiesWhenNoClusterQualifies() async throws {
+    let rig = ResubmitRig()
+    defer { rig.cleanUp() }
+    rig.world.set(\.testOnly, "sbatch: error: Invalid account")
+    let coordinator = rig.makeCoordinator()
+
+    await coordinator.reconcile(clusters: rig.views(), settings: resubmitOn)
+
+    let move = try #require(coordinator.moves.first)
+    #expect(move.step == .failed)
+    #expect(move.lastError == "nibi: sbatch --test-only rejected: sbatch: error: Invalid account")
+    #expect(rig.globus.starts.isEmpty)
+    #expect(rig.notes.items.map(\.title) == ["Resubmission failed"])
+    #expect(rig.mailer.sent.isEmpty)
+}
+
+@MainActor
+@Test func coordinatorEmailsFailuresOnlyWhenTheCheckboxAndAddressAreSet() async throws {
+    let rig = ResubmitRig()
+    defer { rig.cleanUp() }
+    rig.world.set(\.testOnly, "sbatch: error: Invalid account")
+    let coordinator = rig.makeCoordinator()
+    let settings = AppSettings(
+        notificationEmail: " me@example.com ",
+        autoResubmitEnabled: true,
+        emailResubmitFailuresEnabled: true
+    )
+
+    await coordinator.reconcile(clusters: rig.views(), settings: settings)
+
+    let sent = try #require(rig.mailer.sent.first)
+    #expect(sent.recipient == "me@example.com")
+    #expect(sent.subject == "Slurm Monitor: resubmission failed for train")
+    #expect(sent.body.contains("rorqual → no cluster chosen: choose cluster failed"))
+    #expect(coordinator.moves.first?.emailStatus == "sent")
+}
+
+@MainActor
+@Test func coordinatorFailsTheMoveWhenSourceInspectionIsIneligible() async throws {
+    let rig = ResubmitRig()
+    defer { rig.cleanUp() }
+    rig.sourceTransport.runHandler = { script, _ in
+        if script.contains("@@SCONTROL") {
+            return "@@SCONTROL\nJobId=100 JobName=train WorkDir=/w Command=(null) SubmitTime=Unknown StartTime=Unknown SubmitLine=sbatch --wrap=\"sleep 1\"\n@@SACCT_META\n@@SUBMITLINE\n@@END\n"
+        }
+        return ""
+    }
+    let coordinator = rig.makeCoordinator()
+
+    await coordinator.reconcile(clusters: rig.views(), settings: resubmitOn)
+
+    #expect(coordinator.moves.first?.step == .failed)
+    #expect(rig.globus.starts.isEmpty)
+}
+
+@MainActor
+@Test func finishedTransferSubmitsTheTaggedCopyAndStartsTheRace() async throws {
+    let rig = ResubmitRig()
+    defer { rig.cleanUp() }
+    let coordinator = rig.makeCoordinator()
+    await coordinator.reconcile(clusters: rig.views(), settings: resubmitOn)
+    rig.globus.taskResult = .success(.succeeded)
+
+    await coordinator.reconcile(clusters: rig.views(), settings: resubmitOn)
+
+    let move = try #require(coordinator.moves.first)
+    #expect(move.step == .racing)
+    #expect(move.copyJobID == "555")
+    let script = try #require(rig.world.read(\.submitScripts).first)
+    #expect(script.contains("'--array=0-99%10'"))
+    #expect(script.contains("--comment=smon-move:\(move.id.uuidString.lowercased())"))
+    #expect(script.contains("cd '/project/def-pi/repo/run'"))
+    #expect(script.contains("'/project/def-pi/repo/train.slurm' '--lr' '1e-4'"))
+    #expect(rig.world.read(\.scancels).isEmpty)
+}
+
+@MainActor
+@Test func aRejectedCopySubmissionFailsTheMoveWithoutCancellingTheOriginal() async throws {
+    let rig = ResubmitRig()
+    defer { rig.cleanUp() }
+    rig.world.set(\.submitOutput, "@@ERR sbatch: error: Invalid account")
+    let coordinator = rig.makeCoordinator()
+    await coordinator.reconcile(clusters: rig.views(), settings: resubmitOn)
+    rig.globus.taskResult = .success(.succeeded)
+
+    await coordinator.reconcile(clusters: rig.views(), settings: resubmitOn)
+
+    #expect(coordinator.moves.first?.step == .failed)
+    #expect(coordinator.moves.first?.lastError == "sbatch: error: Invalid account")
+    #expect(rig.world.read(\.scancels).isEmpty)
+}
+
+@MainActor
+@Test func aFailedTransferFailsTheMoveAndLeavesTheOriginalQueued() async throws {
+    let rig = ResubmitRig()
+    defer { rig.cleanUp() }
+    let coordinator = rig.makeCoordinator()
+    await coordinator.reconcile(clusters: rig.views(), settings: resubmitOn)
+    rig.globus.taskResult = .success(.failed("Endpoint not found"))
+
+    await coordinator.reconcile(clusters: rig.views(), settings: resubmitOn)
+
+    #expect(coordinator.moves.first?.step == .failed)
+    #expect(coordinator.moves.first?.lastError == "Endpoint not found")
+    #expect(rig.world.read(\.scancels).isEmpty)
+}
+
+@MainActor
+@Test func aTransferWithNoProgressForTheStallWindowIsCancelledAndFailed() async throws {
+    let rig = ResubmitRig()
+    defer { rig.cleanUp() }
+    let coordinator = rig.makeCoordinator()
+    await coordinator.reconcile(clusters: rig.views(), settings: resubmitOn)
+    rig.globus.taskResult = .success(.active(progress: 10))
+
+    await coordinator.reconcile(clusters: rig.views(), settings: resubmitOn)
+    rig.clock.advance(by: 1_799)
+    await coordinator.reconcile(clusters: rig.views(), settings: resubmitOn)
+    #expect(coordinator.moves.first?.step == .transferring)
+
+    rig.clock.advance(by: 2)
+    await coordinator.reconcile(clusters: rig.views(), settings: resubmitOn)
+
+    #expect(coordinator.moves.first?.step == .failed)
+    #expect(coordinator.moves.first?.lastError == "Transfer stalled for 30 minutes (no progress)")
+    #expect(rig.globus.cancelled == ["task-1"])
+}
+
+@MainActor
+@Test func aSessionThatExpiresMidTransferFailsTheMove() async throws {
+    let rig = ResubmitRig()
+    defer { rig.cleanUp() }
+    let coordinator = rig.makeCoordinator()
+    await coordinator.reconcile(clusters: rig.views(), settings: resubmitOn)
+    rig.globus.taskResult = .failure(.commandFailed("Authentication required"))
+    rig.globus.session = .signedOut
+
+    await coordinator.reconcile(clusters: rig.views(), settings: resubmitOn)
+
+    #expect(coordinator.moves.first?.step == .failed)
+    #expect(coordinator.moves.first?.lastError == GlobusError.notSignedIn.message)
+}
+
+@MainActor
+@Test func aRestartResumesTheTransferWithoutStartingASecondOne() async throws {
+    let rig = ResubmitRig()
+    defer { rig.cleanUp() }
+    let first = rig.makeCoordinator()
+    await first.reconcile(clusters: rig.views(), settings: resubmitOn)
+    #expect(first.moves.first?.step == .transferring)
+
+    let restarted = rig.makeCoordinator()
+    rig.globus.taskResult = .success(.succeeded)
+    await restarted.reconcile(clusters: rig.views(), settings: resubmitOn)
+
+    #expect(rig.globus.starts.count == 1)
+    #expect(restarted.moves.count == 1)
+    #expect(restarted.moves.first?.step == .racing)
+}
+
+@MainActor
+@Test func theSameJobIsNeverMovedTwice() async throws {
+    let rig = ResubmitRig()
+    defer { rig.cleanUp() }
+    let coordinator = rig.makeCoordinator()
+
+    for _ in 0..<3 {
+        await coordinator.reconcile(clusters: rig.views(), settings: resubmitOn)
+    }
+
+    #expect(coordinator.moves.count == 1)
+    #expect(rig.globus.starts.count == 1)
+}
+
+@MainActor
+@Test func unreachableSourceKeepsAMoveWaitingInsteadOfFailingIt() async throws {
+    let rig = ResubmitRig()
+    defer { rig.cleanUp() }
+    rig.sourceTransport.probeResult = .unavailable(.needsLogin)
+    let coordinator = rig.makeCoordinator()
+
+    await coordinator.reconcile(clusters: rig.views(), settings: resubmitOn)
+
+    #expect(coordinator.moves.first?.step == .inspecting)
+    #expect(rig.notes.items.isEmpty)
+}
+
+@MainActor
+@Test func coordinatorDoesNotEmailWhenTheCheckboxIsOffOrTheAddressIsEmpty() async throws {
+    let rig = ResubmitRig()
+    defer { rig.cleanUp() }
+    rig.world.set(\.testOnly, "sbatch: error: Invalid account")
+    let coordinator = rig.makeCoordinator()
+
+    await coordinator.reconcile(
+        clusters: rig.views(),
+        settings: AppSettings(notificationEmail: "me@example.com", autoResubmitEnabled: true, emailResubmitFailuresEnabled: false)
+    )
+    #expect(coordinator.moves.first?.step == .failed)
+    #expect(rig.notes.items.map(\.title) == ["Resubmission failed"])
+    #expect(rig.mailer.sent.isEmpty)
+
+    let second = ResubmitRig()
+    defer { second.cleanUp() }
+    second.world.set(\.testOnly, "sbatch: error: Invalid account")
+    let other = second.makeCoordinator()
+
+    await other.reconcile(
+        clusters: second.views(),
+        settings: AppSettings(notificationEmail: "  ", autoResubmitEnabled: true, emailResubmitFailuresEnabled: true)
+    )
+    #expect(other.moves.first?.step == .failed)
+    #expect(second.mailer.sent.isEmpty)
+}
+
+@MainActor
+@Test func aSecondMoveWaitsWhileAnotherTransfersTheSameDestinationTree() async throws {
+    let rig = ResubmitRig()
+    defer { rig.cleanUp() }
+    var other = ResubmitMove(
+        sourceClusterID: rig.source.id,
+        sourceClusterName: "rorqual",
+        originalJobID: "999",
+        jobName: "other",
+        isArray: false,
+        step: .transferring,
+        createdAt: rig.clock.now
+    )
+    other.destinationClusterID = rig.destination.id
+    other.destinationClusterName = "nibi"
+    other.editRoot = "/project/def-pi/repo"
+    other.globusTaskID = "other-task"
+    try rig.store.save(PersistedResubmitState(moves: [other]), now: rig.clock.now)
+    let coordinator = rig.makeCoordinator()
+
+    await coordinator.reconcile(clusters: rig.views(), settings: resubmitOn)
+
+    #expect(rig.globus.starts.isEmpty)
+    let waiting = try #require(coordinator.moves.first { $0.originalJobID == "100" })
+    #expect(waiting.step == .picking)
+
+    rig.globus.taskResult = .success(.succeeded)
+    await coordinator.reconcile(clusters: rig.views(), settings: resubmitOn)
+
+    #expect(rig.globus.starts.count == 1)
+    #expect(coordinator.moves.first { $0.originalJobID == "100" }?.step == .transferring)
+}
+```
+
+- [ ] **Step 2: Run to verify it fails.**
+
+
+```bash
+swt --filter ResubmitCoordinatorTests
+```
+Expected: FAIL (`ResubmitCoordinator` does not exist).
+
+- [ ] **Step 3: Implement.** Create `Sources/SlurmMonitorCore/Resubmit/ResubmitCoordinator.swift`:
+
+
+```swift
+import Combine
+import Foundation
+
+/// `@MainActor` orchestrator that moves long-pending jobs to another cluster: inspect, pick, transfer, submit, race.
+@MainActor
+public final class ResubmitCoordinator: ObservableObject {
+    private static let remoteTimeout: TimeInterval = 30
+    private static let probeTimeout: TimeInterval = 120
+
+    @Published public private(set) var moves: [ResubmitMove] = []
+    @Published public private(set) var globusStatus: GlobusSessionStatus?
+
+    private let store: ResubmitStore
+    private let globus: GlobusTransferring
+    private let collections: @Sendable () -> GlobusCollections
+    private let mailer: SummaryMailer
+    private let transports: @Sendable (ClusterConfig) -> [ClusterTransport]
+    private let notifier: @Sendable (AutoDebugNotification) -> Void
+    private let now: @Sendable () -> Date
+    private let waitOverride: TimeInterval?
+    private let stallWindow: TimeInterval
+
+    private var settings = AppSettings()
+    private var isReconciling = false
+    private var lastGlobusIssue: GlobusSessionStatus?
+
+    /// `true` while a Globus transfer is polling or a losing-side `scancel` is being retried.
+    public var hasActiveWork: Bool {
+        moves.contains { $0.step == .transferring || $0.step == .cancellingLoser }
+    }
+
+    public init(
+        store: ResubmitStore,
+        globus: GlobusTransferring,
+        collections: @escaping @Sendable () -> GlobusCollections,
+        mailer: SummaryMailer,
+        transports: @escaping @Sendable (ClusterConfig) -> [ClusterTransport],
+        notifier: @escaping @Sendable (AutoDebugNotification) -> Void = { _ in },
+        now: @escaping @Sendable () -> Date = { Date() },
+        waitOverride: TimeInterval? = nil,
+        stallWindow: TimeInterval = 1_800
+    ) {
+        self.store = store
+        self.globus = globus
+        self.collections = collections
+        self.mailer = mailer
+        self.transports = transports
+        self.notifier = notifier
+        self.now = now
+        self.waitOverride = waitOverride
+        self.stallWindow = stallWindow
+        self.moves = (try? store.load().moves) ?? []
+    }
+
+    /// The move (and which side) that `jobID` on `clusterID` belongs to, for the Jobs-tab badge.
+    public func move(forClusterID clusterID: UUID, jobID: String) -> (move: ResubmitMove, side: ResubmitSide)? {
+        guard let master = ResubmitEligibility.masterID(of: jobID) else { return nil }
+        guard let move = moves.last(where: { $0.involves(clusterID: clusterID, masterJobID: master) }) else {
+            return nil
+        }
+        return (move, move.sourceClusterID == clusterID && move.originalJobID == master ? .original : .copy)
+    }
+
+    // MARK: - Reconcile
+
+    public func reconcile(clusters: [ClusterView], settings: AppSettings) async {
+        guard !isReconciling else { return }
+        isReconciling = true
+        defer { isReconciling = false }
+        self.settings = settings
+
+        for id in moves.filter({ !$0.step.isTerminal }).map(\.id) {
+            await advance(id, clusters: clusters)
+        }
+
+        guard settings.autoResubmitEnabled else {
+            lastGlobusIssue = nil
+            return
+        }
+
+        let status = await globus.sessionStatus()
+        globusStatus = status
+        guard status == .signedIn else {
+            notifyGlobusIssue(status)
+            return
+        }
+        lastGlobusIssue = nil
+
+        let interval = waitOverride ?? settings.autoResubmitWaitInterval.seconds
+        let eligible = ResubmitEligibility.eligibleJobs(
+            clusters: clusters,
+            moves: moves,
+            waitInterval: interval,
+            now: now()
+        )
+        for job in eligible {
+            let move = ResubmitMove(
+                sourceClusterID: job.cluster.id,
+                sourceClusterName: job.cluster.name,
+                originalJobID: job.masterJobID,
+                jobName: job.jobName,
+                isArray: job.isArray,
+                createdAt: now()
+            )
+            moves.append(move)
+            persist()
+            await advance(move.id, clusters: clusters)
+        }
+    }
+
+    private func advance(_ id: UUID, clusters: [ClusterView]) async {
+        guard let move = move(id), !move.step.isTerminal else { return }
+        switch move.step {
+        case .inspecting, .picking:
+            await runStart(id, clusters: clusters)
+        case .transferring:
+            await runTransfer(id, clusters: clusters)
+        case .submitting:
+            await runSubmit(id, clusters: clusters)
+        case .racing, .cancellingLoser:
+            break
+        case .succeeded, .failed, .cancelled:
+            break
+        }
+    }
+
+    // MARK: - Inspect, pick, start transfer
+
+    private func runStart(_ id: UUID, clusters: [ClusterView]) async {
+        guard let move = move(id) else { return }
+        guard let source = clusters.first(where: { $0.config.id == move.sourceClusterID }) else {
+            await fail(id, step: "inspect", error: "Source cluster is no longer configured")
+            return
+        }
+        guard source.status == .live else { return }
+
+        let tasks = ResubmitEligibility.tasks(of: move.originalJobID, in: source)
+        guard let representative = tasks.first, tasks.allSatisfy({ $0.state == .pending }) else {
+            update(id) { $0.step = .cancelled; $0.lastError = "Job started before the move began" }
+            return
+        }
+        guard let sourceTransport = await usableTransport(for: source.config) else { return }
+        guard let sourceCollection = collections().collectionID(forCluster: source.config.name) else {
+            await fail(id, step: "inspect", error: GlobusError.noCollection(source.config.name).message)
+            return
+        }
+
+        // 1. Inspect the script, its repository root, and the repository size.
+        let wrapped = EndedJob(
+            id: move.originalJobID,
+            name: move.jobName,
+            state: .failed,
+            exitCode: "0:0",
+            rawState: "PENDING"
+        )
+        let spec: FailedTaskSpec
+        let probe: RepoProbe
+        do {
+            let inspected = try await SlurmJobInspector.inspect(
+                jobs: [wrapped],
+                username: source.config.username,
+                transport: sourceTransport,
+                timeout: Self.remoteTimeout
+            )
+            switch inspected.first {
+            case .eligible(let found):
+                spec = found
+            case .ineligible(_, let reason):
+                await fail(id, step: "inspect", error: reason)
+                return
+            case nil:
+                await fail(id, step: "inspect", error: "Slurm returned no job metadata")
+                return
+            }
+            let output = try await sourceTransport.run(
+                ResubmitRemote.repoProbeScript(
+                    editRoot: spec.editRoot,
+                    workDir: spec.workDir,
+                    scriptPath: spec.canonicalScriptPath
+                ),
+                timeout: Self.probeTimeout
+            )
+            guard let parsed = ResubmitRemote.parseRepoProbe(output) else {
+                await fail(id, step: "inspect", error: "Repository size probe returned incomplete output")
+                return
+            }
+            probe = parsed
+        } catch is ClusterError {
+            return
+        } catch {
+            await fail(id, step: "inspect", error: "\(error)")
+            return
+        }
+
+        let logicalRoot = probe.logicalRoot ?? spec.editRoot
+        let outside = ResubmitPaths.outsidePaths(inScript: probe.scriptText, roots: [spec.editRoot, logicalRoot])
+        let workDirOutside = !(spec.workDir == logicalRoot || spec.workDir.hasPrefix(logicalRoot + "/")
+            || spec.workDir == spec.editRoot || spec.workDir.hasPrefix(spec.editRoot + "/"))
+        var warnings = outside
+        if workDirOutside { warnings.append(spec.workDir) }
+
+        update(id) {
+            $0.editRoot = logicalRoot
+            $0.workDir = spec.workDir
+            $0.scriptPath = ResubmitPaths.mirroredScriptPath(
+                canonicalScript: spec.canonicalScriptPath,
+                physicalRoot: spec.editRoot,
+                logicalRoot: logicalRoot
+            )
+            $0.submitLine = spec.submitLine
+            $0.scriptArgs = spec.scriptArgs
+            $0.arrayRange = ResubmitPaths.arrayRange(fromSubmitLine: spec.submitLine)
+            $0.step = .picking
+            if !warnings.isEmpty {
+                $0.warning = "Only the repository is copied; these paths are outside it: " + warnings.joined(separator: ", ")
+            }
+        }
+        if let warning = self.move(id)?.warning {
+            notifier(AutoDebugNotification(title: "Resubmission: paths outside the repository", body: "\(move.jobName): \(warning)"))
+        }
+
+        // 2. Pick the destination cluster.
+        let picker = TargetPicker(transports: transports, collections: collections(), now: now)
+        let selection: TargetSelection
+        switch await picker.pick(
+            request: PickRequest(
+                destinationPath: logicalRoot,
+                repoBytes: probe.bytes,
+                repoFiles: probe.fileCount,
+                test: TestOnlyRequest(job: representative)
+            ),
+            source: source.config,
+            clusters: clusters
+        ) {
+        case .success(let chosen):
+            selection = chosen
+        case .failure(let error):
+            await fail(id, step: "choose cluster", error: error.summary)
+            return
+        }
+        update(id) {
+            $0.destinationClusterID = selection.cluster.id
+            $0.destinationClusterName = selection.cluster.name
+        }
+
+        // Two moves for the same destination tree must not run Globus tasks at the same time; wait for the other one.
+        let destinationBusy = moves.contains {
+            $0.id != id && $0.step == .transferring
+                && $0.destinationClusterID == selection.cluster.id && $0.editRoot == logicalRoot
+        }
+        if destinationBusy { return }
+
+        // 3. Create the mirrored directory, then start exactly one Globus transfer.
+        guard let destTransport = await usableTransport(for: selection.cluster) else {
+            await fail(id, step: "prepare destination", error: "\(selection.cluster.name) became unreachable")
+            return
+        }
+        do {
+            let output = try await destTransport.run(ResubmitRemote.mkdirScript(path: logicalRoot), timeout: Self.remoteTimeout)
+            if case .failure(let error) = ResubmitRemote.parseOK(output) {
+                await fail(id, step: "prepare destination", error: error.message)
+                return
+            }
+        } catch {
+            await fail(id, step: "prepare destination", error: "\(error)")
+            return
+        }
+
+        let label = "smon-\(move.id.uuidString.lowercased())"
+        switch await globus.startTransfer(
+            source: GlobusEndpointPath(collectionID: sourceCollection, path: logicalRoot),
+            destination: GlobusEndpointPath(collectionID: selection.collectionID, path: logicalRoot),
+            label: label
+        ) {
+        case .success(let taskID):
+            update(id) {
+                $0.globusTaskID = taskID
+                $0.step = .transferring
+                $0.progressMarker = nil
+                $0.progressAt = now()
+            }
+        case .failure(let error):
+            await fail(id, step: "start transfer", error: error.message)
+        }
+    }
+
+    // MARK: - Poll transfer
+
+    private func runTransfer(_ id: UUID, clusters: [ClusterView]) async {
+        guard let move = move(id) else { return }
+        guard let taskID = move.globusTaskID else {
+            update(id) { $0.step = .picking }
+            await runStart(id, clusters: clusters)
+            return
+        }
+
+        switch await globus.taskStatus(taskID) {
+        case .success(.succeeded):
+            update(id) { $0.step = .submitting }
+            await runSubmit(id, clusters: clusters)
+        case .success(.failed(let message)):
+            await fail(id, step: "transfer", error: message)
+        case .success(.active(let progress)):
+            await recordProgress(id, taskID: taskID, progress: progress, note: "no progress")
+        case .success(.inactive(let reason, let progress)):
+            await recordProgress(id, taskID: taskID, progress: progress, note: reason)
+        case .failure(let error):
+            let session = await globus.sessionStatus()
+            if session != .signedIn {
+                let cause: GlobusError = session == .cliMissing ? .cliMissing : .notSignedIn
+                await fail(id, step: "transfer", error: cause.message)
+            } else {
+                await recordProgress(id, taskID: taskID, progress: move.progressMarker ?? 0, note: error.message)
+            }
+        }
+    }
+
+    private func recordProgress(_ id: UUID, taskID: String, progress: Int64, note: String) async {
+        guard let move = move(id) else { return }
+        if move.progressMarker != progress {
+            update(id) { $0.progressMarker = progress; $0.progressAt = now() }
+            return
+        }
+        let since = move.progressAt ?? now()
+        if now().timeIntervalSince(since) >= stallWindow {
+            _ = await globus.cancel(taskID)
+            await fail(id, step: "transfer", error: "Transfer stalled for \(Int(stallWindow / 60)) minutes (\(note))")
+        }
+    }
+
+    // MARK: - Submit on destination
+
+    private func runSubmit(_ id: UUID, clusters: [ClusterView]) async {
+        guard let move = move(id) else { return }
+        guard let destination = clusters.first(where: { $0.config.id == move.destinationClusterID }) else {
+            await fail(id, step: "submit", error: "Destination cluster is no longer configured")
+            return
+        }
+        guard let transport = await usableTransport(for: destination.config) else { return }
+        guard let command = ResubmitPaths.submitCommand(for: move), let workDir = move.workDir else {
+            await fail(id, step: "submit", error: "Could not rebuild the sbatch command")
+            return
+        }
+
+        let script = ResubmitRemote.submitScript(workDir: workDir, command: command, commentTag: move.commentTag)
+        let output: String
+        do {
+            output = try await transport.run(script, timeout: Self.remoteTimeout)
+        } catch {
+            update(id) { $0.lastError = "\(error)" }
+            return
+        }
+        switch ResubmitRemote.parseSubmit(output) {
+        case .job(let jobID):
+            update(id) { $0.copyJobID = jobID; $0.step = .racing; $0.lastError = nil }
+        case .error(let message):
+            await fail(id, step: "submit", error: message)
+        case nil:
+            update(id) { $0.lastError = "Incomplete sbatch output" }
+        }
+    }
+
+    // MARK: - Remote helpers
+
+    private func usableTransport(for config: ClusterConfig) async -> ClusterTransport? {
+        if case .success(let transport) = await ConnectionChain(transports(config)).firstUsable() {
+            return transport
+        }
+        return nil
+    }
+
+    // MARK: - Failure reporting
+
+    private func fail(_ id: UUID, step: String, error: String) async {
+        update(id) { $0.step = .failed; $0.lastError = error }
+        await report(id, step: step, error: error)
+    }
+
+    /// Always posts a macOS notification; also emails when the Settings checkbox is on and an address is saved.
+    private func report(_ id: UUID, step: String, error: String) async {
+        guard let move = move(id) else { return }
+        let destination = move.destinationClusterName ?? "no cluster chosen"
+        let body = "\(move.jobName) (\(move.originalJobID)) on \(move.sourceClusterName) → \(destination): \(step) failed: \(error)"
+        notifier(AutoDebugNotification(title: "Resubmission failed", body: body))
+
+        guard settings.shouldEmailResubmitFailures else { return }
+        let result = await mailer.send(
+            to: settings.notificationEmail.trimmingCharacters(in: .whitespacesAndNewlines),
+            settings: settings,
+            subject: "Slurm Monitor: resubmission failed for \(move.jobName)",
+            body: body
+        )
+        switch result {
+        case .success:
+            update(id) { $0.emailStatus = "sent" }
+        case .failure(let mailError):
+            update(id) { $0.emailStatus = "email failed: \(mailError)" }
+        }
+    }
+
+    private func notifyGlobusIssue(_ status: GlobusSessionStatus) {
+        guard lastGlobusIssue != status else { return }
+        lastGlobusIssue = status
+        let error: GlobusError = status == .cliMissing ? .cliMissing : .notSignedIn
+        notifier(AutoDebugNotification(title: "Automatic resubmission is paused", body: error.message))
+    }
+
+    // MARK: - State
+
+    private func move(_ id: UUID) -> ResubmitMove? {
+        moves.first { $0.id == id }
+    }
+
+    private func update(_ id: UUID, _ change: (inout ResubmitMove) -> Void) {
+        guard let index = moves.firstIndex(where: { $0.id == id }) else { return }
+        change(&moves[index])
+        moves[index].updatedAt = now()
+        persist()
+    }
+
+    private func persist() {
+        try? store.save(PersistedResubmitState(moves: moves), now: now())
+    }
+}
+```
+
+Why this shape: one `update(_:_:)` helper stamps `updatedAt` and persists after every state change, so a crash can only lose the step in flight; every remote call is a single script with an `@@END` marker; and nothing in this file calls `scancel` yet, which is what makes "never cancel the original early" testable in the next task.
+
+- [ ] **Step 4: Run to verify it passes.**
+
+
+```bash
+swt --filter ResubmitCoordinatorTests
+```
+Expected: `Test run with 18 tests in 0 suites passed`.
+
+- [ ] **Step 5: Commit.**
+
+
+```bash
+cd "$WT" && git add Sources/SlurmMonitorCore/Resubmit/ResubmitCoordinator.swift Tests/SlurmMonitorCoreTests/ResubmitRig.swift Tests/SlurmMonitorCoreTests/ResubmitCoordinatorTests.swift \
+  && git commit -m "feat(resubmit): coordinator pipeline from inspection to the submitted copy"
+```
+
+---
+
+## Task 10: Race, cancel the loser, and manual cancel
+
+**Files:**
+- Modify: `Sources/SlurmMonitorCore/Resubmit/ResubmitCoordinator.swift`
+- Create: `Tests/SlurmMonitorCoreTests/ResubmitRaceTests.swift`
+
+**Interfaces:**
+- Consumes: Task 9's coordinator (`update`, `usableTransport`, `report`), `RaceDecision` (8), `ResubmitRemote.sideStateScript/parseSideState/scancelScript/parseScancel` (6), `ResubmitStep.cancellingLoser`.
+- Produces:
+  - `ResubmitCoordinator.cancelMove(_ id: UUID, clusters: [ClusterView]) async -> Bool`
+  - race handling inside `reconcile` for `.racing` and `.cancellingLoser`
+
+Behaviour (spec §5.8, §5.9, §5.11):
+- Each reconcile looks both sides up remotely (`squeue` + `sacct`); if either lookup is unknown, nothing happens this round. `RaceDecision` picks the loser; the step becomes `.cancellingLoser` (persisted with the loser) *before* `scancel`, so a restart retries the same job.
+- A failed `scancel` keeps the move in `.cancellingLoser`, retries every reconcile and on the short timer, and notifies/emails only on the first failure and when the error text changes.
+- Manual cancel: during inspect/pick it just marks the move cancelled; during transfer it cancels the Globus task first (and stays open if Globus refuses); while racing it cancels **only the copy**, and only if the copy is still pending. No failure notification for a user cancel.
+
+- [ ] **Step 1: Write the failing tests.** Create `Tests/SlurmMonitorCoreTests/ResubmitRaceTests.swift`:
+
+
+```swift
+import Foundation
+import Testing
+@testable import SlurmMonitorCore
+
+/// A coordinator that has finished the transfer and submitted the copy (step `.racing`).
+@MainActor
+private func racingRig() async -> (rig: ResubmitRig, coordinator: ResubmitCoordinator) {
+    let rig = ResubmitRig()
+    let coordinator = rig.makeCoordinator()
+    await coordinator.reconcile(clusters: rig.views(), settings: resubmitOn)
+    rig.globus.taskResult = .success(.succeeded)
+    await coordinator.reconcile(clusters: rig.views(), settings: resubmitOn)
+    return (rig, coordinator)
+}
+
+@MainActor
+@Test func whenTheCopyStartsFirstTheOriginalIsCancelled() async throws {
+    let (rig, coordinator) = await racingRig()
+    defer { rig.cleanUp() }
+    rig.world.set(\.destinationSide, "555_0|RUNNING|2026-12-06T08:00:00")
+
+    await coordinator.reconcile(clusters: rig.views(), settings: resubmitOn)
+
+    let move = try #require(coordinator.moves.first)
+    #expect(move.step == .succeeded)
+    #expect(move.loser == .original)
+    let cancels = rig.world.read(\.scancels)
+    #expect(cancels.count == 1)
+    #expect(cancels.first?.hasPrefix("rorqual:") == true)
+    #expect(cancels.first?.contains("scancel '100'") == true)
+}
+
+@MainActor
+@Test func whenTheOriginalStartsFirstTheCopyIsCancelled() async throws {
+    let (rig, coordinator) = await racingRig()
+    defer { rig.cleanUp() }
+    rig.world.set(\.sourceSide, "100_0|RUNNING|2026-12-06T08:00:00")
+
+    await coordinator.reconcile(clusters: rig.views(), settings: resubmitOn)
+
+    #expect(coordinator.moves.first?.step == .succeeded)
+    #expect(coordinator.moves.first?.loser == .copy)
+    let cancels = rig.world.read(\.scancels)
+    #expect(cancels.count == 1)
+    #expect(cancels.first?.hasPrefix("nibi:") == true)
+    #expect(cancels.first?.contains("scancel '555'") == true)
+}
+
+@MainActor
+@Test func whileBothAreQueuedNothingIsCancelled() async throws {
+    let (rig, coordinator) = await racingRig()
+    defer { rig.cleanUp() }
+
+    await coordinator.reconcile(clusters: rig.views(), settings: resubmitOn)
+
+    #expect(coordinator.moves.first?.step == .racing)
+    #expect(rig.world.read(\.scancels).isEmpty)
+}
+
+@MainActor
+@Test func anOriginalThatVanishedEndsTheRaceWithoutACancel() async throws {
+    let (rig, coordinator) = await racingRig()
+    defer { rig.cleanUp() }
+    rig.world.set(\.sourceSide, "")
+
+    await coordinator.reconcile(clusters: rig.views(), settings: resubmitOn)
+
+    #expect(coordinator.moves.first?.step == .succeeded)
+    #expect(rig.world.read(\.scancels).isEmpty)
+}
+
+@MainActor
+@Test func aFailedCancelIsRetriedAndReportedOnlyOnce() async throws {
+    let (rig, coordinator) = await racingRig()
+    defer { rig.cleanUp() }
+    rig.world.set(\.destinationSide, "555_0|RUNNING|2026-12-06T08:00:00")
+    rig.world.set(\.scancelOutput, "@@ERR Permission denied")
+
+    for _ in 0..<3 {
+        await coordinator.reconcile(clusters: rig.views(), settings: resubmitOn)
+    }
+
+    #expect(coordinator.moves.first?.step == .cancellingLoser)
+    #expect(coordinator.hasActiveWork)
+    #expect(rig.world.read(\.scancels).count == 3)
+    #expect(rig.notes.items.map(\.title) == ["Resubmission failed"])
+
+    rig.world.set(\.scancelOutput, "@@OK")
+    await coordinator.reconcile(clusters: rig.views(), settings: resubmitOn)
+
+    #expect(coordinator.moves.first?.step == .succeeded)
+    #expect(!coordinator.hasActiveWork)
+}
+
+@MainActor
+@Test func aRestartDuringTheCancelRetriesTheSameLoser() async throws {
+    let (rig, coordinator) = await racingRig()
+    defer { rig.cleanUp() }
+    rig.world.set(\.destinationSide, "555_0|RUNNING|2026-12-06T08:00:00")
+    rig.world.set(\.scancelOutput, "@@ERR Permission denied")
+    await coordinator.reconcile(clusters: rig.views(), settings: resubmitOn)
+
+    rig.world.set(\.sourceSide, "100_[0-99%10]|PENDING|N/A")
+    rig.world.set(\.destinationSide, "555_[0-99%10]|PENDING|N/A")
+    rig.world.set(\.scancelOutput, "@@OK")
+    let restarted = rig.makeCoordinator()
+    await restarted.reconcile(clusters: rig.views(), settings: resubmitOn)
+
+    #expect(restarted.moves.first?.step == .succeeded)
+    #expect(restarted.moves.first?.loser == .original)
+    #expect(rig.world.read(\.scancels).last?.hasPrefix("rorqual:") == true)
+}
+
+@MainActor
+@Test func manualCancelDuringTheTransferCancelsTheGlobusTask() async throws {
+    let rig = ResubmitRig()
+    defer { rig.cleanUp() }
+    let coordinator = rig.makeCoordinator()
+    await coordinator.reconcile(clusters: rig.views(), settings: resubmitOn)
+    let id = try #require(coordinator.moves.first?.id)
+
+    let cancelled = await coordinator.cancelMove(id, clusters: rig.views())
+
+    #expect(cancelled)
+    #expect(coordinator.moves.first?.step == .cancelled)
+    #expect(rig.globus.cancelled == ["task-1"])
+}
+
+@MainActor
+@Test func manualCancelStaysOpenWhenGlobusRefusesToCancel() async throws {
+    let rig = ResubmitRig()
+    defer { rig.cleanUp() }
+    let coordinator = rig.makeCoordinator()
+    await coordinator.reconcile(clusters: rig.views(), settings: resubmitOn)
+    rig.globus.cancelResult = .failure(.commandFailed("timed out"))
+    let id = try #require(coordinator.moves.first?.id)
+
+    let cancelled = await coordinator.cancelMove(id, clusters: rig.views())
+
+    #expect(!cancelled)
+    #expect(coordinator.moves.first?.step == .transferring)
+}
+
+@MainActor
+@Test func manualCancelWhileBothAreQueuedCancelsTheCopyOnly() async throws {
+    let (rig, coordinator) = await racingRig()
+    defer { rig.cleanUp() }
+    let id = try #require(coordinator.moves.first?.id)
+
+    let cancelled = await coordinator.cancelMove(id, clusters: rig.views())
+
+    #expect(cancelled)
+    #expect(coordinator.moves.first?.step == .cancelled)
+    let cancels = rig.world.read(\.scancels)
+    #expect(cancels.count == 1)
+    #expect(cancels.first?.hasPrefix("nibi:") == true)
+}
+
+@MainActor
+@Test func manualCancelIsRefusedOnceTheCopyHasStarted() async throws {
+    let (rig, coordinator) = await racingRig()
+    defer { rig.cleanUp() }
+    rig.world.set(\.destinationSide, "555_0|RUNNING|2026-12-06T08:00:00")
+    let id = try #require(coordinator.moves.first?.id)
+
+    let cancelled = await coordinator.cancelMove(id, clusters: rig.views())
+
+    #expect(!cancelled)
+    #expect(coordinator.moves.first?.step == .racing)
+    #expect(rig.world.read(\.scancels).isEmpty)
+}
+
+@MainActor
+@Test func hasActiveWorkIsTrueOnlyWhileTransferringOrCancellingTheLoser() async throws {
+    let rig = ResubmitRig()
+    defer { rig.cleanUp() }
+    let coordinator = rig.makeCoordinator()
+    #expect(!coordinator.hasActiveWork)
+
+    await coordinator.reconcile(clusters: rig.views(), settings: resubmitOn)
+    #expect(coordinator.hasActiveWork)
+
+    rig.globus.taskResult = .success(.succeeded)
+    await coordinator.reconcile(clusters: rig.views(), settings: resubmitOn)
+    #expect(coordinator.moves.first?.step == .racing)
+    #expect(!coordinator.hasActiveWork)
+}
+
+@MainActor
+@Test func jobsMapBackToTheirMoveAndSide() async throws {
+    let (rig, coordinator) = await racingRig()
+    defer { rig.cleanUp() }
+
+    let original = coordinator.move(forClusterID: rig.source.id, jobID: "100_[0-99%10]")
+    let copy = coordinator.move(forClusterID: rig.destination.id, jobID: "555_3")
+
+    #expect(original?.side == .original)
+    #expect(copy?.side == .copy)
+    #expect(coordinator.move(forClusterID: rig.source.id, jobID: "999") == nil)
+}
+```
+
+- [ ] **Step 2: Run to verify it fails.**
+
+
+```bash
+swt --filter ResubmitRaceTests
+```
+Expected: FAIL to compile (`value of type 'ResubmitCoordinator' has no member 'cancelMove'`).
+
+- [ ] **Step 3: Implement.** Make three edits in `Sources/SlurmMonitorCore/Resubmit/ResubmitCoordinator.swift`.
+
+(a) In `advance`, replace the placeholder case
+
+```swift
+        case .racing, .cancellingLoser:
+            break
+```
+with
+```swift
+        case .racing, .cancellingLoser:
+            await runRace(id, clusters: clusters)
+```
+
+(b) Insert this block directly above `    // MARK: - Remote helpers`:
+
+
+```swift
+    // MARK: - Race
+
+    private func runRace(_ id: UUID, clusters: [ClusterView]) async {
+        guard let move = move(id), let copyJobID = move.copyJobID else { return }
+        guard let source = clusters.first(where: { $0.config.id == move.sourceClusterID }),
+              let destination = clusters.first(where: { $0.config.id == move.destinationClusterID })
+        else {
+            return
+        }
+
+        let action: RaceAction
+        if move.step == .cancellingLoser, let loser = move.loser {
+            action = .cancel(loser: loser)
+        } else {
+            guard let originalState = await sideState(of: source.config, jobID: move.originalJobID),
+                  let copyState = await sideState(of: destination.config, jobID: copyJobID)
+            else {
+                return
+            }
+            action = RaceDecision.decide(original: originalState, copy: copyState)
+        }
+
+        switch action {
+        case .wait:
+            return
+        case .finish:
+            update(id) { $0.step = .succeeded; $0.lastError = nil }
+        case .cancel(let loser):
+            update(id) { $0.loser = loser; $0.step = .cancellingLoser }
+            let target = loser == .original ? source.config : destination.config
+            let jobID = loser == .original ? move.originalJobID : copyJobID
+            switch await scancel(jobID, on: target) {
+            case .ok:
+                update(id) { $0.step = .succeeded; $0.lastError = nil }
+            case .error(let message):
+                update(id) { $0.lastError = message }
+                if self.move(id)?.lastNotifiedError != message {
+                    update(id) { $0.lastNotifiedError = message }
+                    await report(id, step: "cancel \(loser.rawValue) job", error: message)
+                }
+            }
+        }
+    }
+
+    // MARK: - Manual cancel
+
+    /// Cancels a move that has not produced a started job. Returns `false` when it is too late or a command failed.
+    public func cancelMove(_ id: UUID, clusters: [ClusterView]) async -> Bool {
+        guard let move = move(id) else { return false }
+        switch move.step {
+        case .inspecting, .picking:
+            update(id) { $0.step = .cancelled }
+            return true
+        case .transferring:
+            if let taskID = move.globusTaskID, case .failure = await globus.cancel(taskID) {
+                return false
+            }
+            update(id) { $0.step = .cancelled }
+            return true
+        case .racing:
+            guard let destination = clusters.first(where: { $0.config.id == move.destinationClusterID }),
+                  let copyJobID = move.copyJobID,
+                  await sideState(of: destination.config, jobID: copyJobID) == .pending
+            else {
+                return false
+            }
+            guard case .ok = await scancel(copyJobID, on: destination.config) else { return false }
+            update(id) { $0.step = .cancelled }
+            return true
+        case .submitting, .cancellingLoser, .succeeded, .failed, .cancelled:
+            return false
+        }
+    }
+```
+
+(c) Insert these two helpers directly above `    // MARK: - Failure reporting` (after `usableTransport`):
+
+
+```swift
+    private func sideState(of config: ClusterConfig, jobID: String) async -> SideState? {
+        guard let transport = await usableTransport(for: config),
+              let output = try? await transport.run(
+                  ResubmitRemote.sideStateScript(jobID: jobID),
+                  timeout: Self.remoteTimeout
+              )
+        else {
+            return nil
+        }
+        return ResubmitRemote.parseSideState(output)
+    }
+
+    private func scancel(_ jobID: String, on config: ClusterConfig) async -> ScancelResult {
+        guard let transport = await usableTransport(for: config) else {
+            return .error("\(config.name) is not logged in")
+        }
+        do {
+            let output = try await transport.run(ResubmitRemote.scancelScript(jobID: jobID), timeout: Self.remoteTimeout)
+            return ResubmitRemote.parseScancel(output) ?? .error("Incomplete scancel output")
+        } catch {
+            return .error("\(error)")
+        }
+    }
+```
+
+- [ ] **Step 4: Run to verify it passes.**
+
+
+```bash
+swt --filter ResubmitRaceTests
+swt --filter ResubmitCoordinatorTests
+```
+Expected: `Test run with 12 tests in 0 suites passed` for `ResubmitRaceTests`, and `Test run with 18 tests in 0 suites passed` for `ResubmitCoordinatorTests` (unchanged).
+
+- [ ] **Step 5: Commit.**
+
+
+```bash
+cd "$WT" && git add Sources/SlurmMonitorCore/Resubmit/ResubmitCoordinator.swift Tests/SlurmMonitorCoreTests/ResubmitRaceTests.swift \
+  && git commit -m "feat(resubmit): race both copies, cancel the loser with retry, and support manual cancel"
+```
+
+---
+
+## Task 11: Globus status hooks and `AppEnvironment` wiring
+
+**Files:**
+- Modify: `Sources/SlurmMonitorCore/Resubmit/ResubmitCoordinator.swift`
+- Modify: `Tests/SlurmMonitorCoreTests/ResubmitCoordinatorTests.swift`
+- Modify: `Sources/SlurmMonitorApp/AppEnvironment.swift`
+
+**Interfaces:**
+- Consumes: `GlobusTransferring.sessionStatus()/login()` (5), `ResubmitCoordinator` (9, 10), existing `AppEnvironment` members (`model`, `settings`, `runner`, `paths`, `didBootstrap`, `cancellables`, the local `mailer`, `notifier`, `transportFactory`).
+- Produces:
+  - `ResubmitCoordinator.refreshGlobusStatus() async`, `signInToGlobus() async -> Result<Void, GlobusError>`
+  - `AppPaths.resubmitMoves`, `AppPaths.globusCollections`
+  - `AppEnvironment.resubmit`, `refreshGlobusStatus()`, `signInToGlobus()`, `cancelResubmitMove(_:)`, `reconcileResubmit()`, `updateResubmitLoop()` (30 s loop only while `resubmit.hasActiveWork`)
+  - test-only wait override: environment variable `SLURM_MONITOR_RESUBMIT_WAIT_SECONDS` (spec §6 manual checklist hook)
+
+**Verification limit:** the coordinator hooks are unit-tested below. The `AppEnvironment` edits are app glue (timers, Combine sinks) with no unit-test seam in this repo; they are verified by `swift build` here and by the manual checklist in Task 14.
+
+- [ ] **Step 1: Write the failing tests.** Append to `Tests/SlurmMonitorCoreTests/ResubmitCoordinatorTests.swift`:
+
+
+```swift
+@MainActor
+@Test func coordinatorReportsGlobusStatusEvenWhileTheFeatureIsOff() async {
+    let rig = ResubmitRig()
+    defer { rig.cleanUp() }
+    rig.globus.session = .cliMissing
+    let coordinator = rig.makeCoordinator()
+
+    await coordinator.refreshGlobusStatus()
+
+    #expect(coordinator.globusStatus == .cliMissing)
+}
+
+@MainActor
+@Test func signingInToGlobusRefreshesTheStatus() async {
+    let rig = ResubmitRig()
+    defer { rig.cleanUp() }
+    rig.globus.session = .signedOut
+    let coordinator = rig.makeCoordinator()
+
+    let result = await coordinator.signInToGlobus()
+
+    #expect(result.failureValue == nil)
+    #expect(coordinator.globusStatus == .signedIn)
+}
+
+@MainActor
+@Test func aFailedGlobusSignInIsReturnedToTheCaller() async {
+    let rig = ResubmitRig()
+    defer { rig.cleanUp() }
+    rig.globus.session = .signedOut
+    rig.globus.loginResult = .failure(.commandFailed("browser closed"))
+    let coordinator = rig.makeCoordinator()
+
+    let result = await coordinator.signInToGlobus()
+
+    #expect(result.failureValue == .commandFailed("browser closed"))
+    #expect(coordinator.globusStatus == .signedOut)
+}
+```
+
+- [ ] **Step 2: Run to verify it fails.**
+
+
+```bash
+swt --filter ResubmitCoordinatorTests
+```
+Expected: FAIL to compile (`value of type 'ResubmitCoordinator' has no member 'refreshGlobusStatus'`).
+
+- [ ] **Step 3: Implement the coordinator hooks.** In `ResubmitCoordinator.swift`, insert directly above `    // MARK: - Reconcile`:
+
+
+```swift
+    /// Refreshes `globusStatus` for the Settings row; works while the feature is off.
+    public func refreshGlobusStatus() async {
+        globusStatus = await globus.sessionStatus()
+    }
+
+    /// Runs `globus login` (opens the browser), then refreshes `globusStatus`.
+    public func signInToGlobus() async -> Result<Void, GlobusError> {
+        let result = await globus.login()
+        await refreshGlobusStatus()
+        return result
+    }
+```
+
+- [ ] **Step 4: Run to verify it passes.**
+
+
+```bash
+swt --filter ResubmitCoordinatorTests
+```
+Expected: `Test run with 21 tests in 0 suites passed`.
+
+- [ ] **Step 5: Wire `AppPaths` and `AppEnvironment`.** All edits are in `Sources/SlurmMonitorApp/AppEnvironment.swift`.
+
+(a) `AppPaths`: add two properties after `let debugSessions: URL`
+```swift
+    let resubmitMoves: URL
+    let globusCollections: URL
+```
+and two assignments after `self.debugSessions = ...`
+```swift
+        self.resubmitMoves = root.appendingPathComponent("resubmit-moves.json", isDirectory: false)
+        self.globusCollections = root.appendingPathComponent("globus-collections.json", isDirectory: false)
+```
+
+(b) Properties. After `let autoDebug: AutoDebugCoordinator` add:
+```swift
+    let resubmit: ResubmitCoordinator
+```
+After `private let autoDebugTaskLock = ...` add:
+```swift
+    private let resubmitTaskLock = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
+```
+After `private var autoDebugLoopMode: AutoDebugLoopMode?` add:
+```swift
+    private var isResubmitLoopRunning = false
+```
+
+(c) Settings changes. In `settings.didSet`, after the closing brace of the `if settings.autoDebugEnabled != oldValue.autoDebugEnabled { ... }` block, add:
+```swift
+            if settings.autoResubmitEnabled != oldValue.autoResubmitEnabled
+                || settings.autoResubmitWaitInterval != oldValue.autoResubmitWaitInterval {
+                Task { @MainActor [weak self] in
+                    await self?.reconcileResubmit()
+                }
+            }
+```
+
+(d) Construction. In `init`, directly after the `self.autoDebug = AutoDebugCoordinator(...)` statement add:
+```swift
+        let collectionsURL = paths.globusCollections
+        let waitOverride = ProcessInfo.processInfo.environment["SLURM_MONITOR_RESUBMIT_WAIT_SECONDS"]
+            .flatMap { TimeInterval($0) }
+        self.resubmit = ResubmitCoordinator(
+            store: ResubmitStore(fileURL: paths.resubmitMoves),
+            globus: GlobusTransfer(runner: runner),
+            collections: { GlobusCollections.load(from: collectionsURL) },
+            mailer: mailer,
+            transports: transportFactory,
+            notifier: notifier,
+            waitOverride: waitOverride
+        )
+```
+and after the `self.autoDebug.$sessions ... .store(in: &cancellables)` chain add:
+```swift
+        self.resubmit.objectWillChange
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+            .store(in: &cancellables)
+
+        self.resubmit.$moves
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.updateResubmitLoop()
+                }
+            }
+            .store(in: &cancellables)
+```
+
+(e) `deinit`. After `autoDebugTask?.cancel()` add:
+```swift
+        let resubmitTask = resubmitTaskLock.withLock { current -> Task<Void, Never>? in
+            let existing = current
+            current = nil
+            return existing
+        }
+        resubmitTask?.cancel()
+```
+
+(f) Reconcile hooks. In `bootstrap()`'s startup `Task`, after `self.updateAutoDebugLoop()` (the line just before `await self.regenerateSSHConfig()`) add:
+```swift
+            await self.reconcileResubmit()
+```
+In `refreshAll`, after `clearResolvedLoginErrors()` / `await reconcileAutoDebugAndUpdateLoop()` add:
+```swift
+        await reconcileResubmit()
+```
+
+(g) New methods. Directly above `    func dismissAutoDebug(_ sessionID: UUID) {` add:
+```swift
+    func refreshGlobusStatus() async {
+        await resubmit.refreshGlobusStatus()
+    }
+
+    func signInToGlobus() async {
+        _ = await resubmit.signInToGlobus()
+        await reconcileResubmit()
+    }
+
+    func cancelResubmitMove(_ id: UUID) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = await self.resubmit.cancelMove(id, clusters: self.model.clusters)
+            self.updateResubmitLoop()
+        }
+    }
+```
+and directly below `reconcileAutoDebugAndUpdateLoop()` add:
+```swift
+    private func reconcileResubmit() async {
+        await resubmit.reconcile(clusters: model.clusters, settings: settings)
+        updateResubmitLoop()
+    }
+
+    /// Runs a 30 s loop only while a Globus transfer is polling or a losing-side `scancel` is being retried.
+    private func updateResubmitLoop() {
+        guard didBootstrap else { return }
+        let shouldRun = resubmit.hasActiveWork
+        guard shouldRun != isResubmitLoopRunning else { return }
+        isResubmitLoopRunning = shouldRun
+
+        let nextTask: Task<Void, Never>? = shouldRun
+            ? Task { [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(30))
+                    guard !Task.isCancelled, let self else { break }
+                    await self.reconcileResubmit()
+                }
+            }
+            : nil
+        let previous = resubmitTaskLock.withLock { current -> Task<Void, Never>? in
+            let old = current
+            current = nextTask
+            return old
+        }
+        previous?.cancel()
+    }
+```
+
+Why a separate loop from auto-debug's: auto-debug's loop has two modes keyed to its own flags; the resubmit loop has one job (poll Globus and retry `scancel` every 30 s while needed) and stops itself when `hasActiveWork` turns false, so nothing runs while the feature is idle.
+
+- [ ] **Step 6: Build.**
+
+
+```bash
+cd "$WT" && swift build 2>&1 | tail -5
+```
+Expected: `Build complete!`. If the compiler reports a warning in a line you added, fix it before committing.
+
+- [ ] **Step 7: Commit.**
+
+
+```bash
+cd "$WT" && git add Sources/SlurmMonitorCore/Resubmit/ResubmitCoordinator.swift Tests/SlurmMonitorCoreTests/ResubmitCoordinatorTests.swift Sources/SlurmMonitorApp/AppEnvironment.swift \
+  && git commit -m "feat(resubmit): wire the coordinator into AppEnvironment with a Globus status hook and poll loop"
+```
+
+---
+
+## Task 12: Settings section
+
+**Files:**
+- Modify: `Sources/SlurmMonitorApp/Views/SettingsView.swift`
+
+**Interfaces:**
+- Consumes: `env.settings.autoResubmitEnabled / autoResubmitWaitInterval / emailResubmitFailuresEnabled / notificationEmail` (Task 2), `ResubmitWaitInterval.allCases/displayName` (2), `env.resubmit.globusStatus` (9), `env.refreshGlobusStatus()` and `env.signInToGlobus()` (11).
+- Produces: a **Cross-cluster resubmission** section below Auto-Debug (spec §5.1): feature toggle, wait picker (enabled only when the toggle is on), failure-email checkbox (disabled when no email address is saved), and a Globus status line with a **Sign in** button.
+
+This is SwiftUI with no unit-test seam in this repo, so verification is a build plus the manual Settings check in Task 14.
+
+- [ ] **Step 1: Add state.** In `SettingsView`, after `@State private var isEditingEmailConfig = false` add:
+
+```swift
+    @State private var isSigningInToGlobus = false
+```
+
+- [ ] **Step 2: Show the section.** In `body`, replace
+
+```swift
+                autoDebugSection
+            }
+```
+with
+```swift
+                autoDebugSection
+
+                Divider()
+
+                resubmitSection
+            }
+```
+and in the existing `.onAppear { ... }` block add as its last line:
+```swift
+            Task { await env.refreshGlobusStatus() }
+```
+
+- [ ] **Step 3: Add the section and helpers.** Insert directly above `private func savedEmailConfigCard(`:
+
+```swift
+    private var resubmitSection: some View {
+        let hasEmailAddress = !env.settings.notificationEmail
+            .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+        return VStack(alignment: .leading, spacing: 10) {
+            Text("Cross-cluster resubmission")
+                .font(.subheadline.weight(.semibold))
+
+            VStack(alignment: .leading, spacing: 4) {
+                Toggle("Automatic job resubmission", isOn: $env.settings.autoResubmitEnabled)
+                Text(
+                    "Off by default. When a job stays pending longer than the wait time, its repository is copied to another logged-in cluster with Globus and the same job is submitted there. Both stay queued; the one still waiting is cancelled when the other starts."
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack {
+                Text("Wait before moving")
+                Spacer()
+                Picker("Wait before moving", selection: $env.settings.autoResubmitWaitInterval) {
+                    ForEach(ResubmitWaitInterval.allCases) { interval in
+                        Text(interval.displayName).tag(interval)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 110)
+            }
+            .disabled(!env.settings.autoResubmitEnabled)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Toggle("Email me when a resubmission fails", isOn: $env.settings.emailResubmitFailuresEnabled)
+                    .disabled(!hasEmailAddress)
+                Text(
+                    hasEmailAddress
+                        ? "Uses the address and SMTP settings from Auto-Debug above."
+                        : "Save an email address under Auto-Debug first (turn on Send summary email)."
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+
+            globusRow
+        }
+    }
+
+    private var globusRow: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Text("Globus")
+                Spacer()
+                Text(globusStatusText)
+                    .font(.caption)
+                    .foregroundStyle(globusStatusColor)
+                Button(isSigningInToGlobus ? "Signing in…" : "Sign in") {
+                    signInToGlobus()
+                }
+                .controlSize(.small)
+                .disabled(isSigningInToGlobus || env.resubmit.globusStatus == .cliMissing)
+            }
+            Text("Collection IDs: ~/.slurm-monitor/globus-collections.json")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var globusStatusText: String {
+        switch env.resubmit.globusStatus {
+        case .some(.signedIn):
+            return "Signed in"
+        case .some(.signedOut):
+            return "Not signed in"
+        case .some(.cliMissing):
+            return "globus CLI not found"
+        case .none:
+            return "Checking…"
+        }
+    }
+
+    private var globusStatusColor: Color {
+        switch env.resubmit.globusStatus {
+        case .some(.signedIn):
+            return .green
+        case .some(.signedOut), .some(.cliMissing):
+            return .orange
+        case .none:
+            return .secondary
+        }
+    }
+
+    private func signInToGlobus() {
+        isSigningInToGlobus = true
+        Task {
+            await env.signInToGlobus()
+            isSigningInToGlobus = false
+        }
+    }
+```
+
+- [ ] **Step 4: Build.**
+
+
+```bash
+cd "$WT" && swift build 2>&1 | tail -5
+```
+Expected: `Build complete!`.
+
+- [ ] **Step 5: Commit.**
+
+
+```bash
+cd "$WT" && git add Sources/SlurmMonitorApp/Views/SettingsView.swift \
+  && git commit -m "feat(resubmit): add the cross-cluster resubmission Settings section with Globus sign-in"
+```
+
+---
+
+## Task 13: Jobs-tab badge and Cancel move
+
+**Files:**
+- Modify: `Sources/SlurmMonitorCore/Resubmit/ResubmitModels.swift`
+- Modify: `Tests/SlurmMonitorCoreTests/ResubmitModelsTests.swift`
+- Modify: `Sources/SlurmMonitorApp/Views/JobsTab.swift`
+
+**Interfaces:**
+- Consumes: `ResubmitCoordinator.move(forClusterID:jobID:)` (Task 9), `AppEnvironment.resubmit` and `cancelResubmitMove(_:)` (Task 11), `ResubmitMove`, `ResubmitStep`.
+- Produces:
+  - `ResubmitStep.isCancellable` (true for `.inspecting, .picking, .transferring, .racing`)
+  - `ResubmitMove.badgeText(side:) -> String`
+  - a badge row under each job that belongs to a move, with a **Cancel move** button while the move is cancellable
+
+The text and the "can it be cancelled" rule live in `Core` so they are unit-tested; the SwiftUI row only displays them. `JobsTab` was documented as strictly read-only; **Cancel move** is its first action, so its doc comment changes too. During `.racing` the button is hidden on a row whose own job is no longer pending (that side has started and the race logic owns the state).
+
+- [ ] **Step 1: Write the failing tests.** Append to `Tests/SlurmMonitorCoreTests/ResubmitModelsTests.swift`:
+
+
+```swift
+@Test func onlyUnstartedStepsCanBeCancelledByTheUser() {
+    #expect(ResubmitStep.allCases.filter(\.isCancellable) == [.inspecting, .picking, .transferring, .racing])
+}
+
+@Test func badgeTextDescribesEachSideOfTheMove() {
+    var item = move(step: .transferring)
+    item.destinationClusterName = "nibi"
+
+    #expect(item.badgeText(side: .original) == "Moving to nibi · transferring")
+    #expect(item.badgeText(side: .copy) == "Copy of 100 from rorqual · transferring")
+
+    item.step = .failed
+    item.lastError = "Endpoint not found"
+    #expect(item.badgeText(side: .original) == "Move failed: Endpoint not found")
+
+    item.step = .cancelled
+    #expect(item.badgeText(side: .original) == "Move cancelled")
+    item.step = .succeeded
+    #expect(item.badgeText(side: .copy) == "Move finished")
+}
+```
+
+- [ ] **Step 2: Run to verify it fails.**
+
+
+```bash
+swt --filter ResubmitModelsTests
+```
+Expected: FAIL to compile (`value of type 'ResubmitStep' has no member 'isCancellable'`, `ResubmitMove` has no member `badgeText`).
+
+- [ ] **Step 3: Implement the model members.** In `ResubmitModels.swift`:
+
+(a) Directly after the closing brace of `ResubmitStep.displayName` (the `switch` ending in `case .cancelled: return "cancelled"`), add inside the enum:
+
+
+```swift
+    /// `true` while the user can still cancel the move (no job has started yet).
+    public var isCancellable: Bool {
+        switch self {
+        case .inspecting, .picking, .transferring, .racing:
+            return true
+        case .submitting, .cancellingLoser, .succeeded, .failed, .cancelled:
+            return false
+        }
+    }
+```
+
+(b) Directly above `/// `true` when `jobID` on `clusterID` is this move's original or its copy (one-move rule).` add inside `ResubmitMove`:
+
+
+```swift
+    /// One-line Jobs-tab badge for the job on `side` of this move.
+    public func badgeText(side: ResubmitSide) -> String {
+        switch step {
+        case .failed:
+            return "Move failed: \(lastError ?? "unknown error")"
+        case .cancelled:
+            return "Move cancelled"
+        case .succeeded:
+            return "Move finished"
+        case .inspecting, .picking, .transferring, .submitting, .racing, .cancellingLoser:
+            switch side {
+            case .original:
+                return "Moving to \(destinationClusterName ?? "another cluster") · \(step.displayName)"
+            case .copy:
+                return "Copy of \(originalJobID) from \(sourceClusterName) · \(step.displayName)"
+            }
+        }
+    }
+```
+
+- [ ] **Step 4: Run to verify it passes.**
+
+
+```bash
+swt --filter ResubmitModelsTests
+```
+Expected: `Test run with 8 tests in 0 suites passed`.
+
+- [ ] **Step 5: Add the row to `JobsTab`.** In `Sources/SlurmMonitorApp/Views/JobsTab.swift`:
+
+(a) Change the type's doc comment to:
+```swift
+/// Jobs tab grouping active and pending jobs by cluster with expandable details. Read-only except for the
+/// **Cancel move** button on jobs that belong to a cross-cluster resubmission.
+```
+
+(b) In `jobRow(cluster:job:)`, between `.buttonStyle(.plain)` and `if isExpanded {`, add:
+```swift
+            if let link = env.resubmit.move(forClusterID: cluster.id, jobID: job.id) {
+                resubmitRow(link.move, side: link.side, jobState: job.state)
+            }
+```
+
+(c) Add this method directly above `private func pendingMeta(for job: ActiveJob) -> some View {`:
+```swift
+    private func resubmitRow(_ move: ResubmitMove, side: ResubmitSide, jobState: JobState) -> some View {
+        let canCancel = move.step.isCancellable && (move.step != .racing || jobState == .pending)
+        return VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                Image(systemName: "arrow.left.arrow.right")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(.blue)
+                Text(move.badgeText(side: side))
+                    .font(.caption2)
+                    .foregroundStyle(move.step == .failed ? .red : .secondary)
+                    .lineLimit(2)
+                Spacer(minLength: 4)
+                if canCancel {
+                    Button("Cancel move") {
+                        env.cancelResubmitMove(move.id)
+                    }
+                    .controlSize(.mini)
+                }
+            }
+            if let warning = move.warning {
+                Text(warning)
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                    .lineLimit(3)
+            }
+        }
+    }
+```
+
+- [ ] **Step 6: Build.**
+
+
+```bash
+cd "$WT" && swift build 2>&1 | tail -5
+```
+Expected: `Build complete!`.
+
+- [ ] **Step 7: Commit.**
+
+
+```bash
+cd "$WT" && git add Sources/SlurmMonitorCore/Resubmit/ResubmitModels.swift Tests/SlurmMonitorCoreTests/ResubmitModelsTests.swift Sources/SlurmMonitorApp/Views/JobsTab.swift \
+  && git commit -m "feat(resubmit): show a move badge on jobs and let the user cancel a move"
+```
+
+---
+
+## Task 14: README, full verification, and the manual end-to-end check
+
+**Files:**
+- Modify: `README.md`
+
+**Interfaces:**
+- Consumes: everything above.
+- Produces: user-facing documentation and the verified, committed branch (not pushed).
+
+- [ ] **Step 1: Document the feature.** In `README.md`, insert this section directly above `## Development`:
+
+```markdown
+## Cross-cluster resubmission (optional, off by default)
+
+When a job stays pending longer than the wait you pick in **Settings → Cross-cluster resubmission** (12–48 hours), Slurm Monitor copies the job's repository to the other logged-in cluster that should start it soonest, submits the same job there, and cancels whichever copy is still waiting once the other starts.
+
+Requirements: the [Globus CLI](https://docs.globus.org/cli/) on your Mac, `globus login` once (Settings has a **Sign in** button), and a file `~/.slurm-monitor/globus-collections.json` that maps cluster names to Globus collection IDs:
+
+    {"collections": {"rorqual": "<collection-uuid>", "nibi": "<collection-uuid>"}}
+
+Only the job's repository (or script folder) is copied, to the same absolute path on the destination, and existing destination files are never deleted. Moves only run while the app is open and your Mac is awake. To test with a short wait, launch the app with `SLURM_MONITOR_RESUBMIT_WAIT_SECONDS=60`.
+```
+
+- [ ] **Step 2: Run the whole suite.**
+
+
+```bash
+swt
+```
+Expected: every test passes, including all existing suites; the new files add 110 Swift Testing tests (5 + 6 + 11 + 13 + 23 + 5 + 11 + 21 + 12 + 2 added to `ResubmitModelsTests` + 1 added to `ClusterStoreTests`), and the run ends with `✔ Test run with N tests in M suites passed`.
+
+- [ ] **Step 3: Build the app target and check for new warnings.**
+
+
+```bash
+cd "$WT" && swift build 2>&1 | grep -E "warning|error|Build complete"
+```
+Expected: `Build complete!` and no warnings from files under `Resubmit/`, `AppEnvironment.swift`, `SettingsView.swift`, or `JobsTab.swift`.
+
+- [ ] **Step 4: Commit the README.**
+
+
+```bash
+cd "$WT" && git add README.md && git commit -m "docs: document cross-cluster resubmission"
+```
+
+- [ ] **Step 5 (MANUAL, Yu Chu): end-to-end check on real clusters** (spec §6). Use a small test repo and a cheap job.
+  1. In Settings, click **Sign in** under Cross-cluster resubmission and confirm the status reads "Signed in". Confirm `~/.slurm-monitor/globus-collections.json` has entries for two clusters that are both `Live` in the app.
+  2. Quit the app and relaunch it from Terminal with a short wait: `SLURM_MONITOR_RESUBMIT_WAIT_SECONDS=120 open -n "build/Slurm Monitor.app"` (or `SLURM_MONITOR_RESUBMIT_WAIT_SECONDS=120 swift run SlurmMonitorApp`). Turn **Automatic job resubmission** on.
+  3. On the source cluster submit a cheap job from a small git repo that will pend (for example `sbatch --hold --time=0-00:05:00 --wrap='sleep 60'` from inside the repo, then release it with `scontrol release <id>` only if you want it to run). Within about two minutes after refresh the Jobs tab should show "Moving to <cluster> · transferring". Confirm the repo appears at the same absolute path on the destination, then that the copy is queued there (`squeue -u $USER`, comment starts with `smon-move:`), and that the Jobs tab shows "queued on both".
+  4. Release or let one side start and confirm the other is cancelled (`scancel` fires; the badge reads "Move finished").
+  5. Repeat with a 2-task array (`--array=0-1`) and once with a script that reads a path outside the repo (expect the orange "outside the repository" warning and a notification, no failure).
+  6. Force a failure: click **Sign out** equivalent by running `globus logout`, wait for the next refresh, and confirm the "Automatic resubmission is paused" notification and that the original job is still pending. Also try a destination whose collection ID is missing and confirm the "Resubmission failed" notification (and the email if you enabled it).
+  7. Click **Cancel move** on a move that is transferring and on one that is queued on both sides; confirm the original stays queued and only the copy is cancelled.
+
+- [ ] **Step 6: Stop.** Do not push. Report the branch name, `git log --oneline` for the 14 task commits, the `swt` output, and the manual-check results to Yu Chu and wait for an explicit yes before any push or PR.
+
+---
+
+## Spec Coverage Map
+
+| Spec | Where covered |
+|---|---|
+| §5.1 Settings fields, picker, checkbox, Globus sign-in, notify-once | Task 2 (fields), Task 9 (`notifyGlobusIssue`), Task 11 (hooks), Task 12 (UI) |
+| §5.2 components | Tasks 3–10 (`ResubmitStore`, `GlobusTransfer`, `TargetPicker`, `ResubmitCoordinator`), 11–13 (app) |
+| §5.3 eligibility, one-move rule, same-destination serialization | Task 8 (rules), Task 9 (`destinationBusy` test) |
+| §5.4 inspect, outside-path warning, `.git` included | Task 6 (`outsidePaths`, `repoProbeScript`), Task 9 |
+| §5.5 target choice | Task 7 (+ Task 6 probe script) |
+| §5.6 transfer, task id persisted, stall window, no delete | Task 5 (args), Task 9 (stall, session expiry, restart) |
+| §5.7 submit from same `WorkDir`, full array range | Task 6 (`submitCommand`), Task 9 |
+| §5.8 race and cancel, retry, notify once | Tasks 8 and 10 |
+| §5.9 failure notification/email rules | Task 9 (pipeline failures, email on/off), Task 10 (`scancel` failure) |
+| §5.10 persistence and restart | Task 3, Task 9 (restart tests), Task 6 (idempotent submit) |
+| §5.11 Jobs badge and Cancel move | Tasks 10 and 13 |
+| §5.12 AppEnvironment hook-up | Task 11 |
+| §6 parsing/step/settings tests and manual checklist | Tasks 2–10 tests; Task 14 Step 5 |
+| §7 builder's choices (margins, stall, poll, retention, hook name) | Global Constraints defaults; env var `SLURM_MONITOR_RESUBMIT_WAIT_SECONDS` |
+
+## Decisions and deviations from the spec (review before executing)
+
+1. **Swift Testing, not XCTest.** The request and spec say XCTest; the repo and its CI use Swift Testing, so the plan follows the repo.
+2. **Array range comes from the submit line.** `--array=<range%throttle>` is read from the inspected `SubmitLine` (`ResubmitPaths.arrayRange`). A `#SBATCH --array` directive inside the script needs no help because the copied script carries it. The spec's "`ArrayTaskThrottle` from `scontrol`" is not parsed; it would only matter for an array whose range was changed with `scontrol update` after submission.
+3. **Mirrored path is the logical root.** `WorkDir` is walked upward to find the ancestor whose `readlink -f` equals the inspected `editRoot`; that ancestor (what the user sees, such as `/project/def-pi/...`) is transferred to and created on the destination. If no ancestor matches, the inspected `editRoot` is used as is.
+4. **Start estimates are compared as waits.** Each candidate prints its own `date`; wait = estimated start − that clock. The spec said "earliest start"; this is the same ordering without time-zone skew.
+5. **The estimate omits `--partition`.** The dry run copies account, time, nodes, CPUs, memory, and GPUs but not the partition, because partition names differ per cluster and the spec wants each cluster judged on its own merits. The captured fixture `sbatch-test-only-ok.txt` (Task 1) must show the dry run is accepted without it; Task 4 has a fixture gate for exactly this.
+6. **Copy tagging.** The copy is submitted with `--comment=smon-move:<move uuid>` (placed after the user's own flags) so a restart can find an already-accepted job; this uses the job comment field, which a user script could normally set itself.
+7. **Residual crash window.** If the app dies between Globus accepting a transfer and the task id being saved, a restart starts a second sync of the same tree. The label `smon-<move uuid>` identifies the orphan in `globus task list`, and the sync is idempotent, but the window is not closed in code. Only the `sbatch` side has an in-code probe, as the spec requires.
+8. **Sequential moves.** `reconcile` advances moves one after another instead of concurrently. This satisfies the spec's "may be concurrent" optionally and makes the same-destination rule trivial.
+9. **A side that vanished** (`.gone`) ends the race without a cancel, because there is nothing left to cancel on that side; the other copy simply continues.
+10. **Transient errors do not fail a move.** A `ClusterError`, an unreachable destination, or a cut-off probe leaves the move at its step and retries next reconcile; only definitive answers fail it.
+11. **Quota units.** `diskusage_report` byte units are read as powers of 1024 and file counts as powers of 1000; the 1 GiB / 1,000-file margins make a 2–7% unit ambiguity harmless in practice but this should be re-checked against the captured sample.
+12. **Jobs-tab Cancel move** is shown during `.racing` only on rows whose own job is still pending; the coordinator re-checks remotely that the copy is still pending before cancelling it.
+
+---
+
+## Execution Handoff
+
+Plan complete and saved to `docs/superpowers/plans/2026-12-05-cross-cluster-resubmission.md`. Two execution options:
+
+**1. Subagent-Driven (recommended)** - dispatch a fresh subagent per task, review between tasks, fast iteration.
+
+**2. Inline Execution** - execute tasks in this session using executing-plans, batch execution with checkpoints.
+
+Task 1 needs Yu Chu at a terminal (cluster login and Globus sign-in), so either way, pause there; Tasks 4–6 should not start until the fixtures are committed.
+
+Which approach?
