@@ -273,12 +273,16 @@ to make a test pass. If a cluster's real output changes, re-capture and update t
 | `globus-version.txt`, `globus-whoami.txt`, `globus-transfer-help.txt` | `globus version` (this CLI has no `--version`), `globus whoami`, `globus transfer --help` | reference for flags |
 | `globus-transfer-submit.json` | `globus transfer ... --format json` | `GlobusOutputParser.parseSubmit` |
 | `globus-task-show-active.json`, `globus-task-show-succeeded.json` | `globus task show --format json` | `GlobusOutputParser.parseTask` |
+| `storage-roots-tamia.txt`, `storage-roots-nibi.txt` | `ResubmitRemote.storageRootsScript` over `ssh <cluster> bash -l -s` | `parseStorageRoots`, `ResubmitPaths.mapping` |
+| `candidate-probe.txt` | `ResubmitRemote.candidateProbeScript` on tamia (`sbatch --test-only` is a dry run) | `parseCandidateProbe` |
 
 Redaction: Globus identity, collection, endpoint and task IDs are replaced by placeholder UUIDs (`00000000-0000-4000-8000-...`), the Globus username by `u_testuser`, the Unix uid by `1000000`; the capture scripts already replace the cluster username (`tester`), the allocation (`aip-pi`) and email addresses.
 
 `side-state-unknown.txt` uses job id 67108000: the first capture used id 1, which exists in the cluster's accounting history and parsed as a started job.
 
-`side-state-finished.txt` is absent: no job had finished in the 7-day accounting window when the cluster samples were captured. The tests that read it need a finished-job capture (run any tiny job, wait for it to finish, rerun `capture-cluster-fixtures.sh` with `PENDING_JOB_ID` set) before they can pass.
+The `storage-roots-*` and `candidate-probe.txt` samples are redacted with the same rules (`leihan`→`tester`, allocations→`<prefix>-pi`, physical project numbers→`6000000`).
+
+`side-state-finished.txt` is a completed one-minute probe job (`smon-probe`, job 910957) captured after no finished job was in the 7-day window of the original capture.
 
 Optional: capture a second cluster into `Fixtures/<cluster-name>/` (same file names). Tests only read the
 top-level files; the second set is for comparing formats between clusters.
@@ -1811,6 +1815,7 @@ cd "$WT" && git add Sources/SlurmMonitorCore/Resubmit/GlobusTransfer.swift Tests
 - Create: `Sources/SlurmMonitorCore/Resubmit/ResubmitRemote.swift`
 - Create: `Tests/SlurmMonitorCoreTests/ResubmitRemoteTests.swift`
 - Modify: `Sources/SlurmMonitorCore/Resubmit/ResubmitModels.swift` (Task 3's file: `ResubmitMove` gains `pathMapping`)
+- Create (captured read-only over ssh, redacted): `Tests/SlurmMonitorCoreTests/Fixtures/{storage-roots-tamia.txt, storage-roots-nibi.txt, candidate-probe.txt}`; the README table lists them
 
 **Interfaces:**
 - Consumes: `ShellQuoting` and `SbatchCommandBuilder.buildResubmitPlan(for:)` / `FailedTaskSpec` (existing `SbatchCommandBuilder.swift`), `ActiveJob`, `JobState(slurm:)`, `SlurmTime.date(_:)`, `ResubmitMove` (Task 3), `DiskUsageRow`/`SbatchTestOnlyParser`/`TestOnlyResult` (Task 4), `GlobusError` (Task 5), fixtures `side-state-*.txt`.
@@ -1825,7 +1830,7 @@ cd "$WT" && git add Sources/SlurmMonitorCore/Resubmit/GlobusTransfer.swift Tests
 Design notes that the tests lock in:
 - **Estimates:** the candidate probe prints the cluster's own `date` so Task 7 can compute *wait = start − that cluster's now* (no time-zone skew). The dry run uses `--wrap=true` and omits `--partition` so it never depends on the script existing and each cluster picks its own partition.
 - **Logical vs physical root:** `repoProbeScript` walks up from `WorkDir` and returns the first ancestor whose `readlink -f` equals the inspected (physical) `editRoot`. That ancestor is the path the user sees (for example `/project/def-pi/repo`); it is classified against the cluster's storage roots (next bullet) to find its place on the destination.
-- **Storage roots and path mapping (replaces "mirror the same absolute path"):** clusters keep the same storage under different paths (home is `/home/leihan` on one and `/home/l/leihan` on another), so a path is never copied verbatim. `storageRootsScript` runs once per cluster (cached in `StorageRootsCache`) and prints `key|path|physical` for `$HOME`, scratch (`$SCRATCH`, `~/scratch`, `/scratch/$USER`) and every named `/project/<group>` or `~/projects/<group>` directory; numeric directories are physical project ids, not groups. Keys (`home`, `scratch`, `project/<group>`) match across clusters; the physical `readlink -f` path and the `~/projects/<group>` symlink are aliases of the same root. `ResubmitPaths.mapping` picks the root with the longest matching prefix, so `~/projects/def-pi/x` is project storage, not home, and returns `PathMapping(sourcePrefixes:destinationRoot:)`; a path outside every root is `outsideKnownRoots` (not resubmitted) and a key the destination lacks, such as an allocation the user is not in, is `missingOnDestination` (that cluster is skipped). `submitCommand` re-roots the work directory, the script and the `--chdir`/`-D`, `--output`/`-o` and `--error`/`-e` options that sit before the script; script contents and arguments after the script are never rewritten. Known limit: Slurm does not create a missing `--output` directory, so a log directory outside the copied repository must already exist on the destination.
+- **Storage roots and path mapping (replaces "mirror the same absolute path"):** clusters keep the same storage under different paths (home is `/home/leihan` on one and `/home/l/leihan` on another), so a path is never copied verbatim. `storageRootsScript` runs once per cluster (cached in `StorageRootsCache`) and prints `key|path|physical` for `$HOME`, scratch (`$SCRATCH`, `~/scratch`, `/scratch/$USER`) and the user's own project groups: `/project/<g>` for each group in `id -Gn` that exists, plus `~/projects/*` (numeric names are physical project ids, not groups). It never lists `/project/*`: that holds every group on the cluster (17,935 directories and about a minute on nibi, 902 on tamia) and the first version of this script did exactly that. Real output is 3–6 lines and the ssh round trip takes about 5 s. Keys (`home`, `scratch`, `project/<group>`) match across clusters; the physical `readlink -f` path and the `~/projects/<group>` symlink are aliases of the same root. `ResubmitPaths.mapping` picks the root with the longest matching prefix, so `~/projects/def-pi/x` is project storage, not home, and returns `PathMapping(sourcePrefixes:destinationRoot:)`; a path outside every root is `outsideKnownRoots` (not resubmitted) and a key the destination lacks, such as an allocation the user is not in, is `missingOnDestination` (that cluster is skipped). Group names are the key, so Yu's `def-wangcs` on nibi has no counterpart on tamia (`aip-wangcs`): project repositories on nibi are skipped for tamia, while home and scratch repositories map. `submitCommand` re-roots the work directory, the script and the `--chdir`/`-D`, `--output`/`-o` and `--error`/`-e` options that sit before the script; script contents and arguments after the script are never rewritten. Known limit: Slurm does not create a missing `--output` directory, so a log directory outside the copied repository must already exist on the destination.
 - **Idempotent submit:** `submitScript` first looks in `squeue` for a job whose comment is `smon-move:<uuid>` and reuses it; otherwise it runs `sbatch --parsable`. The tag is inserted *after* the user's own flags so a user `--comment` cannot override it.
 - **Unknown is not gone:** `parseSideState` returns `nil` when `squeue`/`sacct` printed an error other than "Invalid job id", so a flaky controller never ends a race with both copies queued.
 
@@ -1836,6 +1841,13 @@ Design notes that the tests lock in:
 import Foundation
 import Testing
 @testable import SlurmMonitorCore
+
+/// `readlink -f` for the test side. `resolvingSymlinksInPath` strips macOS's `/private` prefix, which the scripts' `readlink -f` keeps.
+private func realPath(_ url: URL) -> String {
+    guard let resolved = realpath(url.path, nil) else { return url.path }
+    defer { free(resolved) }
+    return String(cString: resolved)
+}
 
 private func runBash(_ script: String, stubs: [String: String] = [:]) throws -> String {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -1980,7 +1992,7 @@ private func pendingMove() -> ResubmitMove {
     try Data("#!/bin/bash\n".utf8).write(to: physical.appendingPathComponent("train.slurm"))
     defer { try? FileManager.default.removeItem(at: base) }
 
-    let physicalRoot = physical.resolvingSymlinksInPath().path
+    let physicalRoot = realPath(physical)
     let logicalWork = base.appendingPathComponent("logical/repo/run").path
     let output = try runBash(
         ResubmitRemote.repoProbeScript(editRoot: physicalRoot, workDir: logicalWork, scriptPath: physicalRoot + "/train.slurm")
@@ -2164,7 +2176,7 @@ private func mapped(_ path: String, from source: StorageRoots = nibiRoots, to de
 }
 
 @Test func storageRootsScriptListsHomeScratchAndNamedProjectDirectories() throws {
-    let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).resolvingSymlinksInPath()
+    let base = URL(fileURLWithPath: realPath(FileManager.default.temporaryDirectory)).appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: base) }
     let home = base.appendingPathComponent("home/tester").path
     let physical = base.appendingPathComponent("lustre/project/6012345").path
@@ -2278,14 +2290,80 @@ private func mapped(_ path: String, from source: StorageRoots = nibiRoots, to de
 
 // MARK: Real samples (Task 1 fixtures)
 
+@Test func aStoredMoveKeepsItsPathMapping() throws {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathComponent("moves.json")
+    defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+    var move = pendingMove()
+    move.pathMapping = try #require(try? ResubmitPaths.mapping(for: "/home/leihan/repo", from: nibiRoots, to: tamiaRoots).get())
+
+    let store = ResubmitStore(fileURL: url)
+    try store.save(PersistedResubmitState(moves: [move]), now: move.createdAt)
+
+    let loaded = try #require(try store.load().moves.first)
+    #expect(loaded.pathMapping == move.pathMapping)
+    #expect(loaded.pathMapping?.rewrite("/home/leihan/repo/run") == "/home/l/leihan/repo/run")
+}
+
+@Test func aMoveStoredWithoutAPathMappingStillLoads() throws {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathComponent("moves.json")
+    defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+    var move = pendingMove()
+    move.pathMapping = nil
+    let store = ResubmitStore(fileURL: url)
+    try store.save(PersistedResubmitState(moves: [move]), now: move.createdAt)
+
+    // A file written before `pathMapping` existed has no such key at all.
+    #expect(!(try String(contentsOf: url, encoding: .utf8)).contains("pathMapping"))
+    let loaded = try #require(try store.load().moves.first)
+    #expect(loaded.pathMapping == nil)
+    #expect(loaded == move)
+    #expect(ResubmitPaths.submitCommand(for: loaded) == nil)
+}
+
 @Test func fixtureSideStateOutputsParseToTheExpectedStates() throws {
     #expect(ResubmitRemote.parseSideState(try ResubmitFixture.text("side-state-pending.txt")) == .pending)
     #expect(ResubmitRemote.parseSideState(try ResubmitFixture.text("side-state-unknown.txt")) == .gone)
+    #expect(
+        ResubmitRemote.parseSideState(try ResubmitFixture.text("side-state-finished.txt"))
+            == .started(SlurmTime.date("2026-12-06T13:13:17"))
+    )
+}
 
-    guard case .started = ResubmitRemote.parseSideState(try ResubmitFixture.text("side-state-finished.txt")) else {
-        Issue.record("side-state-finished.txt did not parse to .started")
-        return
-    }
+@Test func fixtureCandidateProbeParsesTheRealCombinedOutput() throws {
+    let probe = try #require(ResubmitRemote.parseCandidateProbe(try ResubmitFixture.text("candidate-probe.txt")))
+
+    #expect(probe.clusterNow == SlurmTime.date("2026-12-06T17:22:54"))
+    #expect(probe.path == .creatable)
+    #expect(probe.disk.map(\.mount) == ["/home", "/scratch", "/project"])
+    #expect(probe.testOnly == .start(SlurmTime.date("2026-12-06T19:03:54")!))
+}
+
+@Test func fixtureStorageRootsMapHomeAndScratchBetweenTheRealClusters() throws {
+    let nibi = try #require(ResubmitRemote.parseStorageRoots(try ResubmitFixture.text("storage-roots-nibi.txt")))
+    let tamia = try #require(ResubmitRemote.parseStorageRoots(try ResubmitFixture.text("storage-roots-tamia.txt")))
+
+    #expect(mapped("/home/tester/work/repo", from: nibi, to: tamia) == "/home/l/tester/work/repo")
+    #expect(mapped("/home/l/tester/work/repo", from: tamia, to: nibi) == "/home/tester/work/repo")
+    #expect(mapped("/scratch/tester/run1", from: nibi, to: tamia) == "/scratch/l/tester/run1")
+    // The `~/projects/<group>` symlink and the physical path are project storage, not home.
+    #expect(nibi.root(containing: "/home/tester/projects/def-pi/repo")?.key == "project/def-pi")
+    #expect(nibi.root(containing: "/project/6000000/repo")?.key == "project/def-pi")
+}
+
+@Test func fixtureStorageRootsRejectAProjectGroupTheDestinationLacks() throws {
+    let nibi = try #require(ResubmitRemote.parseStorageRoots(try ResubmitFixture.text("storage-roots-nibi.txt")))
+    let tamia = try #require(ResubmitRemote.parseStorageRoots(try ResubmitFixture.text("storage-roots-tamia.txt")))
+
+    #expect(
+        ResubmitPaths.mapping(for: "/project/def-pi/repo", from: nibi, to: tamia) == .failure(.missingOnDestination("project/def-pi"))
+    )
+}
+
+@Test func storageRootsScriptNeverScansTheClusterWideProjectDirectory() {
+    let script = ResubmitRemote.storageRootsScript()
+
+    #expect(!script.contains("/project/*"))
+    #expect(script.contains("id -Gn"))
 }
 ```
 
@@ -2577,7 +2655,8 @@ public enum ResubmitRemote {
 
     // MARK: Storage roots
 
-    /// Lists `key|path|readlink -f path` for home, scratch and every project directory (`/project/<group>`, `~/projects/<group>`).
+    /// Lists `key|path|readlink -f path` for home, scratch and the user's own project groups.
+    /// Never lists `/project/*`: that holds every group on the cluster (17,935 directories, about a minute, on nibi).
     public static func storageRootsScript() -> String {
         #"""
         echo '@@ROOTS'
@@ -2586,7 +2665,8 @@ public enum ResubmitRemote {
         emit scratch "$SCRATCH"
         emit scratch "$HOME/scratch"
         emit scratch "/scratch/$USER"
-        for d in /project/* "$HOME"/projects/*; do
+        for g in $(id -Gn); do emit "project/$g" "/project/$g"; done
+        for d in "$HOME"/projects/*; do
           case "${d##*/}" in *[!0-9]*) emit "project/${d##*/}" "$d" ;; esac
         done
         echo '@@END'
@@ -2953,7 +3033,7 @@ public enum ResubmitPaths {
 ```bash
 swt --filter ResubmitRemoteTests
 ```
-Expected: `Test run with 33 tests in 0 suites passed` (32 synthetic + 1 fixture test).
+Expected: `Test run with 39 tests in 0 suites passed` (35 synthetic + 4 fixture tests).
 
 - [ ] **Step 5: Commit.**
 
@@ -5905,7 +5985,7 @@ Only the job's repository (or script folder) is copied, to the matching folder o
 ```bash
 swt
 ```
-Expected: every test passes, including all existing suites; the new files add 133 Swift Testing tests (5 + 6 + 13 + 20 + 33 + 6 + 11 + 24 + 12 + 2 added to `ResubmitModelsTests` + 1 added to `ClusterStoreTests`), and the run ends with `✔ Test run with N tests in M suites passed`.
+Expected: every test passes, including all existing suites; the new files add 139 Swift Testing tests (5 + 6 + 13 + 20 + 39 + 6 + 11 + 24 + 12 + 2 added to `ResubmitModelsTests` + 1 added to `ClusterStoreTests`), and the run ends with `✔ Test run with N tests in M suites passed`.
 
 - [ ] **Step 3: Build the app target and check for new warnings.**
 

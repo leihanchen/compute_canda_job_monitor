@@ -57,12 +57,14 @@ public struct ResubmitMove: Codable, Identifiable, Equatable, Sendable {
     /// Value of `--array` from the original submit line (for example `0-99%10`), when present.
     public var arrayRange: String?
     public var submitLine: String?
-    /// Script path under the mirrored (logical) repository root.
+    /// Script path under the logical repository root on the source cluster.
     public var scriptPath: String?
     public var scriptArgs: [String]
-    /// Mirrored (logical) repository root used on both clusters.
+    /// Logical repository root on the source cluster.
     public var editRoot: String?
     public var workDir: String?
+    /// Re-roots source paths onto the destination cluster's matching storage root; set once a destination is chosen.
+    public var pathMapping: PathMapping?
     public var globusTaskID: String?
     public var copyJobID: String?
     public var loser: ResubmitSide?
@@ -103,6 +105,7 @@ public struct ResubmitMove: Codable, Identifiable, Equatable, Sendable {
         self.scriptArgs = []
         self.editRoot = nil
         self.workDir = nil
+        self.pathMapping = nil
         self.globusTaskID = nil
         self.copyJobID = nil
         self.loser = nil

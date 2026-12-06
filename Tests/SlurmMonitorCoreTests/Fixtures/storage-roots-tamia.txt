@@ -1,0 +1,5 @@
+@@ROOTS
+home|/home/l/tester|/home/l/tester
+scratch|/scratch/l/tester|/scratch/l/tester
+project/aip-pi|/project/aip-pi|/project/6000000
+@@END
