@@ -21,7 +21,7 @@ Redaction: Globus identity, collection, endpoint and task IDs are replaced by pl
 
 `side-state-unknown.txt` uses job id 67108000: the first capture used id 1, which exists in the cluster's accounting history and parsed as a started job.
 
-`side-state-finished.txt` is absent: no job had finished in the 7-day accounting window when the cluster samples were captured. The tests that read it need a finished-job capture (run any tiny job, wait for it to finish, rerun `capture-cluster-fixtures.sh` with `PENDING_JOB_ID` set) before they can pass.
+`side-state-finished.txt` is a completed one-minute probe job (`smon-probe`, job 910957) captured after no finished job was in the 7-day window of the original capture.
 
 Optional: capture a second cluster into `Fixtures/<cluster-name>/` (same file names). Tests only read the
 top-level files; the second set is for comparing formats between clusters.

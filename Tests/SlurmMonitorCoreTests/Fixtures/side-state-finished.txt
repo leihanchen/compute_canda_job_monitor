@@ -1,0 +1,5 @@
+@@SQUEUE
+slurm_load_jobs error: Invalid job id specified
+@@SACCT
+910957|COMPLETED|2026-12-06T13:13:17
+@@END
