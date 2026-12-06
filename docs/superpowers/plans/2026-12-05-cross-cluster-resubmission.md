@@ -1249,13 +1249,15 @@ cd "$WT" && git add Sources/SlurmMonitorCore/Resubmit/ResubmitParsers.swift Test
 **Interfaces:**
 - Consumes: `CommandRunner` / `CommandResult` (existing), `FakeRunner` (existing `Fakes.swift`), Task 1 fixtures `globus-transfer-submit.json`, `globus-task-show-active.json`, `globus-task-show-succeeded.json`.
 - Produces:
-  - `enum GlobusError: Error, Equatable` (`cliMissing, notSignedIn, noCollection(String), commandFailed(String), malformedOutput(String)`, `message`)
+  - `enum GlobusError: Error, Equatable` (`cliMissing, notSignedIn, consentRequired(String), sessionRequired(String), noCollection(String), commandFailed(String), malformedOutput(String)`, `message`; the two `…Required` payloads are the `globus session …` command to run)
   - `enum GlobusSessionStatus` (`signedIn, signedOut, cliMissing`), `enum GlobusTaskStatus` (`active, inactive, succeeded, failed`), `struct GlobusEndpointPath`
   - `struct GlobusCollections` (`collectionID(forCluster:)`, `load(from:)`)
-  - `enum GlobusOutputParser` (`parseSubmit`, `parseTask`)
-  - `protocol GlobusTransferring: Sendable` and `struct GlobusTransfer: GlobusTransferring`
+  - `enum GlobusOutputParser` (`parseSubmit`, `parseTask`, `parseVersion`, internal `authFailure`)
+  - `protocol GlobusTransferring: Sendable` and `struct GlobusTransfer: GlobusTransferring` (plus `version()`, not on the protocol)
 
-**Fixture gate:** the argument list in `startTransfer` (`transfer --recursive --sync-level checksum --label … --format json SRC DST`) is what the spec calls "verify before coding in". Compare it with `globus-transfer-help.txt` and the working capture command from Task 1. If a flag differs, change `args` and the `globusStartTransferRunsARecursiveChecksumSyncAndParsesTheTask` expectation together. Never add a flag that deletes destination files. Capture the CLI version with `globus version`: this CLI has no `--version` flag (Task 1's script already uses the subcommand), and nothing in `GlobusTransfer` reads the version output.
+**Fixture gate:** the argument list in `startTransfer` (`transfer --recursive --sync-level checksum --label … --format json SRC DST`) is what the spec calls "verify before coding in". Compare it with `globus-transfer-help.txt` and the working capture command from Task 1. If a flag differs, change `args` and the `globusStartTransferRunsARecursiveChecksumSyncAndParsesTheTask` expectation together. Never add a flag that deletes destination files. Capture the CLI version with `globus version`: this CLI has no `--version` flag (Task 1's script already uses the subcommand), `GlobusTransfer.version()` runs it for diagnostics only; no other code reads it.
+
+**Consent and session errors:** when `globus transfer` (or `task show`) needs consent for a collection or a fresh login session, the CLI exits 4 and prints the explanation on **stdout**, not stderr, so reading only stderr would report a bare `exit 4`. `authFailure` reads both streams and returns `.consentRequired` ("…requires you to grant consent for the Globus CLI…" or "…consent to additional access…"), `.sessionRequired` ("…requires you to re-authenticate") or `.notSignedIn` (`MissingLoginError`, "No Authentication provided"), each carrying the `globus session consent|update …` command the user must run once in Terminal. The app never runs those interactive commands itself. The message wording in the synthetic tests comes from the globus-cli 3.44.0 source (`exception_handling/hooks/auth_requirements.py`), with placeholder UUIDs.
 
 - [ ] **Step 1: Write the failing tests.** Create `Tests/SlurmMonitorCoreTests/GlobusTransferTests.swift`:
 
@@ -1313,6 +1315,84 @@ private let dst = GlobusEndpointPath(collectionID: "bbbb", path: "/project/def-p
 
 @Test func globusTaskParserRejectsUnknownStatuses() {
     #expect(GlobusOutputParser.parseTask(#"{"status": "WAT"}"#).failureValue != nil)
+}
+
+// MARK: Authentication failures (message text from globus-cli 3.44.0; the CLI prints it on stdout, exit 4)
+
+private let consentOutput = """
+The collection you are trying to access data on requires you to grant consent for the Globus CLI to access it.
+
+Please run:
+
+  globus session consent 'urn:globus:auth:scope:transfer.api.globus.org:all[*https://auth.globus.org/scopes/00000000-0000-4000-8000-0000000000b1/data_access]'
+
+to login with the required scopes.
+
+"""
+
+private let sessionOutput = """
+The resource you are trying to access requires you to re-authenticate.
+
+Please run:
+
+    globus session update 00000000-0000-4000-8000-000000000001
+
+to re-authenticate with the required identities.
+"""
+
+private func exit4(stdout: String = "", stderr: String = "") -> CommandResult {
+    CommandResult(exitCode: 4, stdout: stdout, stderr: stderr, timedOut: false)
+}
+
+@Test func globusConsentRequiredIsReadFromStdoutAndCarriesTheCommandToRun() async {
+    let runner = FakeRunner(default: exit4(stdout: consentOutput))
+
+    let result = await globus(runner: runner).startTransfer(source: src, destination: dst, label: "smon-1")
+
+    let command = "globus session consent 'urn:globus:auth:scope:transfer.api.globus.org:all[*https://auth.globus.org/scopes/00000000-0000-4000-8000-0000000000b1/data_access]'"
+    #expect(result == .failure(.consentRequired(command)))
+    #expect(GlobusError.consentRequired(command).message.contains(command))
+}
+
+@Test func globusGenericConsentWordingIsAlsoConsentRequired() async {
+    let output = """
+    The resource you are trying to access requires you to consent to additional access for the Globus CLI.
+    Message: Missing required transfer consent
+
+    Please run:
+
+      globus session consent 'urn:globus:auth:scope:transfer.api.globus.org:all'
+
+    to login with the required scopes.
+    """
+
+    let result = await globus(runner: FakeRunner(default: exit4(stdout: output))).taskStatus("t-9")
+
+    #expect(result == .failure(.consentRequired("globus session consent 'urn:globus:auth:scope:transfer.api.globus.org:all'")))
+}
+
+@Test func globusSessionRequiredIsDistinctFromConsent() async {
+    let result = await globus(runner: FakeRunner(default: exit4(stdout: sessionOutput)))
+        .startTransfer(source: src, destination: dst, label: "smon-1")
+
+    #expect(result == .failure(.sessionRequired("globus session update 00000000-0000-4000-8000-000000000001")))
+    #expect(GlobusError.sessionRequired("globus session update x").message != GlobusError.consentRequired("globus session update x").message)
+}
+
+@Test func globusMissingLoginIsNotSignedIn() async {
+    let stderr = "MissingLoginError: No Authentication provided.\nPlease run:\n\n    globus login\n\nto ensure that you are logged in."
+
+    let result = await globus(runner: FakeRunner(default: exit4(stderr: stderr)))
+        .startTransfer(source: src, destination: dst, label: "smon-1")
+
+    #expect(result == .failure(.notSignedIn))
+}
+
+@Test func globusFailureWithoutAuthTextKeepsTheStderrMessage() async {
+    let result = await globus(runner: FakeRunner(default: exit4(stdout: "ignored", stderr: "Error: boom\n")))
+        .cancel("t-9")
+
+    #expect(result.failureValue == .commandFailed("Error: boom"))
 }
 
 // MARK: Collections file
@@ -1388,14 +1468,24 @@ private let dst = GlobusEndpointPath(collectionID: "bbbb", path: "/project/def-p
 @Test func fixtureGlobusSubmitOutputYieldsATaskID() throws {
     let result = GlobusOutputParser.parseSubmit(try ResubmitFixture.text("globus-transfer-submit.json"))
 
-    #expect(result.failureValue == nil)
+    #expect(result == .success("00000000-0000-4000-8000-0000000000c1"))
 }
 
 @Test func fixtureGlobusTaskShowOutputsAreUnderstood() throws {
-    for name in ["globus-task-show-active.json", "globus-task-show-succeeded.json"] {
-        let result = GlobusOutputParser.parseTask(try ResubmitFixture.text(name))
-        #expect(result.failureValue == nil, "\(name) was not understood: \(result)")
-    }
+    #expect(GlobusOutputParser.parseTask(try ResubmitFixture.text("globus-task-show-active.json")) == .success(.active(progress: 0)))
+    #expect(GlobusOutputParser.parseTask(try ResubmitFixture.text("globus-task-show-succeeded.json")) == .success(.succeeded))
+}
+
+@Test func fixtureGlobusVersionOutputYieldsTheInstalledVersion() throws {
+    #expect(GlobusOutputParser.parseVersion(try ResubmitFixture.text("globus-version.txt")) == "3.44.0")
+    #expect(GlobusOutputParser.parseVersion("globus: error: unrecognized arguments: --version") == nil)
+}
+
+@Test func globusVersionRunsTheVersionSubcommandNotTheFlag() async {
+    let runner = FakeRunner(default: ok("Installed version:  3.44.0\nLatest version:     3.45.0\n"))
+
+    #expect(await globus(runner: runner).version() == "3.44.0")
+    #expect(runner.calls.first?.args == ["version"])
 }
 ```
 
@@ -1416,6 +1506,10 @@ import Foundation
 public enum GlobusError: Error, Equatable, Sendable {
     case cliMissing
     case notSignedIn
+    /// The CLI needs consent for a collection; the payload is the `globus session consent ...` command it printed.
+    case consentRequired(String)
+    /// The CLI needs a fresh login session; the payload is the `globus session update ...` command it printed.
+    case sessionRequired(String)
     case noCollection(String)
     case commandFailed(String)
     case malformedOutput(String)
@@ -1426,6 +1520,10 @@ public enum GlobusError: Error, Equatable, Sendable {
             return "The globus CLI was not found. Install globus-cli and run globus login."
         case .notSignedIn:
             return "Not signed in to Globus. Use Sign in to Globus in Settings."
+        case .consentRequired(let command):
+            return "Globus needs your consent for a collection. Run this in Terminal, then try again: \(command)"
+        case .sessionRequired(let command):
+            return "Globus needs you to sign in again. Run this in Terminal, then try again: \(command)"
         case .noCollection(let cluster):
             return "No Globus collection is configured for \(cluster)."
         case .commandFailed(let text):
@@ -1530,6 +1628,34 @@ public enum GlobusOutputParser {
         }
     }
 
+    /// `Installed version:  3.44.0` from `globus version` (this CLI has no `--version` flag).
+    public static func parseVersion(_ text: String) -> String? {
+        for line in text.split(whereSeparator: \.isNewline) where line.hasPrefix("Installed version:") {
+            let version = line.dropFirst("Installed version:".count).trimmingCharacters(in: .whitespaces)
+            return version.isEmpty ? nil : version
+        }
+        return nil
+    }
+
+    /// Recognises the CLI's login, session and consent messages. The CLI prints them on stdout (exit 4), so both streams are read.
+    static func authFailure(_ result: CommandResult) -> GlobusError? {
+        let text = result.stdout + "\n" + result.stderr
+        let command = text.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .first { $0.hasPrefix("globus session ") } ?? ""
+
+        if text.contains("requires you to re-authenticate") {
+            return .sessionRequired(command.isEmpty ? "globus session update" : command)
+        }
+        if text.contains("grant consent for the Globus CLI") || text.contains("consent to additional access for the Globus CLI") {
+            return .consentRequired(command.isEmpty ? "globus session consent" : command)
+        }
+        if text.contains("MissingLoginError") || text.contains("Missing login") || text.contains("No Authentication provided") {
+            return .notSignedIn
+        }
+        return nil
+    }
+
     private static func jsonObject(_ text: String) -> [String: Any]? {
         guard let data = text.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
@@ -1581,13 +1707,20 @@ public struct GlobusTransfer: GlobusTransferring {
         return (!result.timedOut && result.exitCode == 0) ? .signedIn : .signedOut
     }
 
+    /// The installed CLI version (`globus version`), for diagnostics.
+    public func version() async -> String? {
+        guard let executablePath else { return nil }
+        let result = await runner.run(executablePath, ["version"], stdin: nil, timeout: Self.commandTimeout)
+        return result.exitCode == 0 ? GlobusOutputParser.parseVersion(result.stdout) : nil
+    }
+
     public func login() async -> Result<Void, GlobusError> {
         guard let executablePath else { return .failure(.cliMissing) }
         let result = await runner.run(executablePath, ["login"], stdin: nil, timeout: Self.loginTimeout)
         if !result.timedOut && result.exitCode == 0 {
             return .success(())
         }
-        return .failure(.commandFailed(Self.failureText(result)))
+        return .failure(Self.failure(result))
     }
 
     public func startTransfer(
@@ -1607,7 +1740,7 @@ public struct GlobusTransfer: GlobusTransferring {
         ]
         let result = await runner.run(executablePath, args, stdin: nil, timeout: Self.commandTimeout)
         guard !result.timedOut, result.exitCode == 0 else {
-            return .failure(.commandFailed(Self.failureText(result)))
+            return .failure(Self.failure(result))
         }
         return GlobusOutputParser.parseSubmit(result.stdout)
     }
@@ -1621,7 +1754,7 @@ public struct GlobusTransfer: GlobusTransferring {
             timeout: Self.commandTimeout
         )
         guard !result.timedOut, result.exitCode == 0 else {
-            return .failure(.commandFailed(Self.failureText(result)))
+            return .failure(Self.failure(result))
         }
         return GlobusOutputParser.parseTask(result.stdout)
     }
@@ -1637,7 +1770,11 @@ public struct GlobusTransfer: GlobusTransferring {
         if !result.timedOut && result.exitCode == 0 {
             return .success(())
         }
-        return .failure(.commandFailed(Self.failureText(result)))
+        return .failure(Self.failure(result))
+    }
+
+    private static func failure(_ result: CommandResult) -> GlobusError {
+        GlobusOutputParser.authFailure(result) ?? .commandFailed(failureText(result))
     }
 
     private static func failureText(_ result: CommandResult) -> String {
@@ -1656,7 +1793,7 @@ Key choices: the wrapper only ever talks to the Mac `globus` CLI through `Comman
 ```bash
 swt --filter GlobusTransferTests
 ```
-Expected: `Test run with 13 tests in 0 suites passed` (11 synthetic + 2 fixture tests).
+Expected: `Test run with 20 tests in 0 suites passed` (16 synthetic + 4 fixture tests).
 
 - [ ] **Step 5: Commit.**
 
@@ -5768,7 +5905,7 @@ Only the job's repository (or script folder) is copied, to the matching folder o
 ```bash
 swt
 ```
-Expected: every test passes, including all existing suites; the new files add 126 Swift Testing tests (5 + 6 + 13 + 13 + 33 + 6 + 11 + 24 + 12 + 2 added to `ResubmitModelsTests` + 1 added to `ClusterStoreTests`), and the run ends with `✔ Test run with N tests in M suites passed`.
+Expected: every test passes, including all existing suites; the new files add 133 Swift Testing tests (5 + 6 + 13 + 20 + 33 + 6 + 11 + 24 + 12 + 2 added to `ResubmitModelsTests` + 1 added to `ClusterStoreTests`), and the run ends with `✔ Test run with N tests in M suites passed`.
 
 - [ ] **Step 3: Build the app target and check for new warnings.**
 
