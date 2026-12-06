@@ -52,6 +52,25 @@ public enum SMTPSecurity: String, Codable, CaseIterable, Identifiable, Sendable 
     }
 }
 
+/// How long a job may sit pending on one cluster before automatic cross-cluster resubmission starts.
+public enum ResubmitWaitInterval: Int, Codable, CaseIterable, Identifiable, Sendable {
+    case hours12 = 12
+    case hours18 = 18
+    case hours24 = 24
+    case hours36 = 36
+    case hours48 = 48
+
+    public var id: Int { rawValue }
+
+    public var seconds: TimeInterval {
+        TimeInterval(rawValue) * 3_600
+    }
+
+    public var displayName: String {
+        "\(rawValue) hours"
+    }
+}
+
 /// Global application preferences persisted in `UserDefaults`.
 public struct AppSettings: Codable, Equatable, Sendable {
     private static let storageKey = "appSettings"
@@ -74,6 +93,15 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var smtpSecurity: SMTPSecurity
     public var smtpUsername: String
     public var smtpFromAddress: String
+    public var autoResubmitEnabled: Bool
+    public var autoResubmitWaitInterval: ResubmitWaitInterval
+    public var emailResubmitFailuresEnabled: Bool
+
+    /// `true` when a failed resubmission step should also send email (checkbox on and a recipient is saved).
+    public var shouldEmailResubmitFailures: Bool {
+        emailResubmitFailuresEnabled
+            && !notificationEmail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     public init(
         refreshIntervalMinutes: Int = 5,
@@ -92,7 +120,10 @@ public struct AppSettings: Codable, Equatable, Sendable {
         smtpPort: Int = 587,
         smtpSecurity: SMTPSecurity = .startTLS,
         smtpUsername: String = "",
-        smtpFromAddress: String = ""
+        smtpFromAddress: String = "",
+        autoResubmitEnabled: Bool = false,
+        autoResubmitWaitInterval: ResubmitWaitInterval = .hours24,
+        emailResubmitFailuresEnabled: Bool = false
     ) {
         self.refreshIntervalMinutes = refreshIntervalMinutes
         self.stayAwakeWhilePluggedIn = stayAwakeWhilePluggedIn
@@ -112,6 +143,9 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.smtpSecurity = smtpSecurity
         self.smtpUsername = smtpUsername
         self.smtpFromAddress = smtpFromAddress
+        self.autoResubmitEnabled = autoResubmitEnabled
+        self.autoResubmitWaitInterval = autoResubmitWaitInterval
+        self.emailResubmitFailuresEnabled = emailResubmitFailuresEnabled
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -132,6 +166,9 @@ public struct AppSettings: Codable, Equatable, Sendable {
         case smtpSecurity
         case smtpUsername
         case smtpFromAddress
+        case autoResubmitEnabled
+        case autoResubmitWaitInterval
+        case emailResubmitFailuresEnabled
     }
 
     /// Missing keys fall back to defaults so settings saved by older versions still load.
@@ -166,6 +203,12 @@ public struct AppSettings: Codable, Equatable, Sendable {
         smtpSecurity = try c.decodeIfPresent(SMTPSecurity.self, forKey: .smtpSecurity) ?? defaults.smtpSecurity
         smtpUsername = try c.decodeIfPresent(String.self, forKey: .smtpUsername) ?? defaults.smtpUsername
         smtpFromAddress = try c.decodeIfPresent(String.self, forKey: .smtpFromAddress) ?? defaults.smtpFromAddress
+        autoResubmitEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoResubmitEnabled)
+            ?? defaults.autoResubmitEnabled
+        autoResubmitWaitInterval = try c.decodeIfPresent(ResubmitWaitInterval.self, forKey: .autoResubmitWaitInterval)
+            ?? defaults.autoResubmitWaitInterval
+        emailResubmitFailuresEnabled = try c.decodeIfPresent(Bool.self, forKey: .emailResubmitFailuresEnabled)
+            ?? defaults.emailResubmitFailuresEnabled
     }
 
     /// Loads saved settings from `defaults`, returning defaults when absent or unreadable.
