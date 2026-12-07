@@ -175,12 +175,12 @@ extension Desktop {
         }
       }
       let cluster = env.model.clusters.first(where: { $0.config.id == s.key.clusterID })?.config
-      func checkConfirmation() throws {
-        guard self.env.autoDebug.sessions.first(where: { $0.id == s.id }) == s,
-          !s.isArchived, !self.env.isAutoDebugSessionBusy(s.id),
-          cluster?.enabled == true, self.env.model.clusters.first(where: { $0.config.id == s.key.clusterID })?.config == cluster,
-          self.env.isClusterLive(s.key.clusterID)
-        else { throw DesktopError("The session or cluster changed. Review the current round before continuing.") }
+      func performConfirmed(_ action: AppEnvironment.ConfirmedDebugAction) async throws {
+        guard let cluster,
+          await self.env.performConfirmedDebugAction(action, session: s, cluster: cluster)
+        else {
+          throw DesktopError("The session or cluster changed. Review the current round before continuing.")
+        }
       }
       let script = "Round \(s.currentRound) · \(s.key.canonicalScriptPath)"
       switch s.phase {
@@ -219,8 +219,7 @@ extension Desktop {
         if live {
           add("Approve resubmission", "approve") {
             self.confirm("Approve resubmission", "\(script)\nSubmit the repaired batch jobs?") {
-              try checkConfirmation()
-              self.env.approveAutoDebugBatchResubmit(s.id)
+              try await performConfirmed(.approveBatch)
             }
           }
         }
@@ -228,18 +227,22 @@ extension Desktop {
         add("Dismiss", "dismiss") { self.env.dismissAutoDebug(s.id) }
       case .watchingResubmitted: break
       }
-      let backup: String?
+      let backup: (round: Int, path: String)?
       switch s.phase {
-      case .awaitingBatchApproval(_, _, let dir, _): backup = dir
+      case .awaitingBatchApproval(_, let round, let dir, _):
+        backup = (round, dir)
       case .watchingResubmitted, .needsHumanAttention, .completed:
-        backup = s.rounds.last(where: { $0.remoteRoundDir?.isEmpty == false })?.remoteRoundDir
+        let saved = s.rounds.last(where: { $0.remoteRoundDir?.isEmpty == false })
+        backup = saved.flatMap { summary in summary.remoteRoundDir.map { (summary.round, $0) } }
       default: backup = nil
       }
-      if let backup, !backup.isEmpty, live {
+      if let backup, !backup.path.isEmpty, live {
         add("Revert fix", "revert") {
-          self.confirm("Revert fix", "\(script)\nRestore the saved script from \(backup)?") {
-            try checkConfirmation()
-            self.env.revertAutoDebugFix(s.id)
+          self.confirm(
+            "Revert fix",
+            "Round \(backup.round) · \(s.key.canonicalScriptPath)\nRestore the saved script from \(backup.path)?"
+          ) {
+            try await performConfirmed(.revert)
           }
         }
       }

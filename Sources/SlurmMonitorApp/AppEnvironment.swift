@@ -641,6 +641,42 @@ final class AppEnvironment: ObservableObject {
         }
     }
 
+    #if os(Linux)
+    enum ConfirmedDebugAction {
+        case approveBatch
+        case revert
+    }
+
+    /// Runs a confirmed Linux action against the session and cluster displayed in the dialog.
+    func performConfirmedDebugAction(
+        _ action: ConfirmedDebugAction,
+        session: DebugSession,
+        cluster: ClusterConfig
+    ) async -> Bool {
+        let sessionID = session.id
+        let clusters = model.clusters
+        guard !isShuttingDown, !session.isArchived, !busyAutoDebugSessionIDs.contains(sessionID),
+              cluster.id == session.key.clusterID, cluster.enabled,
+              clusters.contains(where: { $0.config == cluster && $0.status == .live }),
+              autoDebug.sessions.first(where: { $0.id == sessionID }) == session
+        else { return false }
+
+        busyAutoDebugSessionIDs.insert(sessionID)
+        defer {
+            busyAutoDebugSessionIDs.remove(sessionID)
+            countdownNow = Date()
+            updateAutoDebugLoop()
+        }
+        switch action {
+        case .approveBatch:
+            await autoDebug.approveBatchResubmit(sessionID, clusters: clusters, settings: settings)
+        case .revert:
+            await autoDebug.revertFix(sessionID, clusters: clusters)
+        }
+        return true
+    }
+    #endif
+
     func resendAutoDebugEmail(_ sessionID: UUID) {
         runBusyAutoDebugAction(sessionID) { [weak self] in
             guard let self else { return }
