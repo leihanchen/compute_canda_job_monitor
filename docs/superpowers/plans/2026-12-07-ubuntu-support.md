@@ -6,7 +6,7 @@
 
 **Architecture:** Share SlurmMonitorCore and AppEnvironment across desktop frontends. Keep SwiftUI on macOS and provide a native GTK4/libadwaita application and platform adapters on Linux.
 
-**Tech stack:** SwiftPM, Swift Testing, OpenCombine, swift-crypto, GTK4, libadwaita, Ayatana AppIndicator, GApplication, logind and GitHub Actions.
+**Tech stack:** SwiftPM, Swift Testing, OpenCombine, swift-crypto, GTK4, libadwaita, StatusNotifierItem/GIO D-Bus, GApplication, logind and GitHub Actions.
 
 **Spec:** docs/superpowers/specs/2026-12-07-ubuntu-support-design.md
 
@@ -55,7 +55,7 @@
 
 **Interfaces:** Build product SlurmMonitorLinux. Desktop app ID org.slurmmonitor.SlurmMonitor. Provide a bounded `--smoke-test` launch mode that uses isolated state, avoids cluster actions, opens a window and returns success after GTK realizes it. Also support `--background` for autostart.
 
-- [ ] Start with a headless GTK launch that demonstrates the missing window or smoke entry. Add native GTK4/libadwaita and Ayatana AppIndicator interop using pkg-config and explicit ownership. Keep GTK calls on its application thread and serialize async model actions. Hold one application while the dashboard is hidden. Wire tray launch and Quit, running/pending/stale status, and GApplication notifications.
+- [ ] Start with a headless GTK launch that demonstrates the missing window or smoke entry. Add native GTK4/libadwaita interop and StatusNotifierItem via GIO D-Bus using pkg-config and explicit ownership. Keep GTK calls on its application thread and serialize async model actions. Hold one application while the dashboard is hidden. Wire tray launch and Quit, running/pending/stale status, and GApplication notifications.
 - [ ] Add Overview, Clusters, Jobs, Debug and Settings screens. Render live versus cached state, active and ended jobs, debug sessions, and move progress. Bind cluster add/edit/import/removal, refresh, SSH/MFA prompts, agent/debug actions, settings (including SMTP and Globus), manual job cancellation and manual resubmission to the shared session. Preserve live checks, opt-in automation and confirmations. Keep open forms and prompts intact during refresh.
 - [ ] Verify under Xvfb with an isolated home. Exercise view construction and a simulated local cluster/login state as feasible without connecting externally. Verify an absent tray/session bus does not stop the dashboard. Check Swift main actor tasks execute while GTK is running. Run the Linux full suite and compile macOS.
 - [ ] Commit `feat: add native Ubuntu desktop dashboard`.
@@ -66,7 +66,7 @@
 
 **Interfaces:** A versioned `SlurmMonitor-<version>-ubuntu26.04-amd64.deb` contains executable, Swift runtime dependencies as needed, desktop entry and icons. A Linux build and test job pins Ubuntu 26.04, and tag publishing publishes a single release from both platform outputs.
 
-- [ ] Build the release executable on Ubuntu 26.04 with GTK and AppIndicator dev packages installed. Package it with explicit Debian runtime dependencies, bundle non-system Swift runtime libraries when needed, and verify the installed executable resolves dependencies without a build-time Swift toolchain.
+- [ ] Build the release executable on Ubuntu 26.04 with GTK4 and libadwaita dev packages installed. Package it with explicit Debian runtime dependencies, bundle non-system Swift runtime libraries when needed, and verify the installed executable resolves dependencies without a build-time Swift toolchain.
 - [ ] Put platform builds in independent CI jobs, consolidate checksums and publish in one release job after both succeed. Preserve tag semantics, prereleases, macOS app packaging and manual DMG path. Document install/remove, required desktop components and optional Globus setup.
 - [ ] Install the .deb in a clean 26.04 container and run Xvfb smoke against the installed binary. Run the full macOS suite (use the repository's CLT flags if plain swift test cannot locate Testing), scripts/build-app.sh, and the complete Linux suite and release build. Capture exact summary lines and known coverage limits. Run the final branch review.
 - [ ] Commit `build: package and test the Ubuntu desktop release`.
