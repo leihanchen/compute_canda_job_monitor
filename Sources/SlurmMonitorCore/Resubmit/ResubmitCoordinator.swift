@@ -119,7 +119,7 @@ public final class ResubmitCoordinator: ObservableObject {
         case .submitting:
             await runSubmit(id, clusters: clusters)
         case .racing, .cancellingLoser:
-            break
+            await runRace(id, clusters: clusters)
         case .succeeded, .failed, .cancelled:
             break
         }
@@ -391,6 +391,99 @@ public final class ResubmitCoordinator: ObservableObject {
         }
     }
 
+    // MARK: - Race
+
+    private func runRace(_ id: UUID, clusters: [ClusterView]) async {
+        guard let move = move(id), let copyJobID = move.copyJobID else { return }
+        guard let source = clusters.first(where: { $0.config.id == move.sourceClusterID }),
+              let destination = clusters.first(where: { $0.config.id == move.destinationClusterID })
+        else {
+            return
+        }
+
+        let action: RaceAction
+        var states: (original: SideState, copy: SideState)?
+        if move.step == .cancellingLoser, let loser = move.loser {
+            action = .cancel(loser: loser)
+        } else {
+            guard let originalState = await sideState(of: source.config, jobID: move.originalJobID),
+                  let copyState = await sideState(of: destination.config, jobID: copyJobID)
+            else {
+                return
+            }
+            states = (originalState, copyState)
+            action = RaceDecision.decide(original: originalState, copy: copyState)
+        }
+
+        switch action {
+        case .wait:
+            return
+        case .finish:
+            update(id) { $0.step = .succeeded; $0.lastError = nil }
+            // A side that disappeared without starting (often a manual scancel) leaves the other one queued: say so.
+            let original = "original \(move.originalJobID) on \(source.config.name)"
+            let copy = "copy \(copyJobID) on \(destination.config.name)"
+            switch states {
+            case (.gone, .pending)?:
+                noteVanished(id, "The \(original) disappeared before it started; the \(copy) is still queued. Cancel it yourself if you no longer want it.")
+            case (.pending, .gone)?:
+                noteVanished(id, "The \(copy) disappeared before it started; the \(original) is still queued.")
+            default:
+                break
+            }
+        case .cancel(let loser):
+            update(id) { $0.loser = loser; $0.step = .cancellingLoser }
+            let target = loser == .original ? source.config : destination.config
+            let jobID = loser == .original ? move.originalJobID : copyJobID
+            switch await scancel(jobID, on: target) {
+            case .ok:
+                update(id) { $0.step = .succeeded; $0.lastError = nil }
+            case .error(let message):
+                update(id) { $0.lastError = message }
+                if self.move(id)?.lastNotifiedError != message {
+                    update(id) { $0.lastNotifiedError = message }
+                    await report(id, step: "cancel \(loser.rawValue) job", error: message)
+                }
+            }
+        }
+    }
+
+    private func noteVanished(_ id: UUID, _ message: String) {
+        update(id) { $0.warning = message }
+        guard let move = move(id) else { return }
+        notifier(AutoDebugNotification(title: "Resubmission: one side disappeared before starting", body: "\(move.jobName): \(message)"))
+    }
+
+    // MARK: - Manual cancel
+
+    /// Cancels a move that has not produced a started job. Returns `false` when it is too late or a command failed.
+    public func cancelMove(_ id: UUID, clusters: [ClusterView]) async -> Bool {
+        guard let move = move(id) else { return false }
+        switch move.step {
+        case .inspecting, .picking:
+            update(id) { $0.step = .cancelled }
+            return true
+        case .transferring:
+            if let taskID = move.globusTaskID, case .failure = await globus.cancel(taskID) {
+                return false
+            }
+            update(id) { $0.step = .cancelled }
+            return true
+        case .racing:
+            guard let destination = clusters.first(where: { $0.config.id == move.destinationClusterID }),
+                  let copyJobID = move.copyJobID,
+                  await sideState(of: destination.config, jobID: copyJobID) == .pending
+            else {
+                return false
+            }
+            guard case .ok = await scancel(copyJobID, on: destination.config) else { return false }
+            update(id) { $0.step = .cancelled }
+            return true
+        case .submitting, .cancellingLoser, .succeeded, .failed, .cancelled:
+            return false
+        }
+    }
+
     // MARK: - Remote helpers
 
     private func usableTransport(for config: ClusterConfig) async -> ClusterTransport? {
@@ -398,6 +491,30 @@ public final class ResubmitCoordinator: ObservableObject {
             return transport
         }
         return nil
+    }
+
+    private func sideState(of config: ClusterConfig, jobID: String) async -> SideState? {
+        guard let transport = await usableTransport(for: config),
+              let output = try? await transport.run(
+                  ResubmitRemote.sideStateScript(jobID: jobID),
+                  timeout: Self.remoteTimeout
+              )
+        else {
+            return nil
+        }
+        return ResubmitRemote.parseSideState(output)
+    }
+
+    private func scancel(_ jobID: String, on config: ClusterConfig) async -> ScancelResult {
+        guard let transport = await usableTransport(for: config) else {
+            return .error("\(config.name) is not logged in")
+        }
+        do {
+            let output = try await transport.run(ResubmitRemote.scancelScript(jobID: jobID), timeout: Self.remoteTimeout)
+            return ResubmitRemote.parseScancel(output) ?? .error("Incomplete scancel output")
+        } catch {
+            return .error("\(error)")
+        }
     }
 
     // MARK: - Failure reporting

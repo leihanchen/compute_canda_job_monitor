@@ -6111,6 +6111,7 @@ cd "$WT" && git add Sources Tests/SlurmMonitorCoreTests docs/superpowers/plans \
 Behaviour (spec §5.8, §5.9, §5.11):
 - Each reconcile looks both sides up remotely (`squeue` + `sacct`); if either lookup is unknown, nothing happens this round. `RaceDecision` picks the loser; the step becomes `.cancellingLoser` (persisted with the loser) *before* `scancel`, so a restart retries the same job.
 - A failed `scancel` keeps the move in `.cancellingLoser`, retries every reconcile and on the short timer, and notifies/emails only on the first failure and when the error text changes.
+- **A side that disappears without starting is reported (Yu Chu, 2026-12-06).** `RaceDecision` still ends the race with no `scancel`, but when the vanished side never started and the other is still pending (typically the user cancelled the original by hand), the move's `warning` says which job is still queued and a notification "Resubmission: one side disappeared before starting" fires, so the copy is never left behind silently. A side that ends after the other started needs no notice.
 - Manual cancel: during inspect/pick it just marks the move cancelled; during transfer it cancels the Globus task first (and stays open if Globus refuses); while racing it cancels **only the copy**, and only if the copy is still pending. No failure notification for a user cancel.
 
 - [ ] **Step 1: Write the failing tests.** Create `Tests/SlurmMonitorCoreTests/ResubmitRaceTests.swift`:
@@ -6186,6 +6187,36 @@ private func racingRig() async -> (rig: ResubmitRig, coordinator: ResubmitCoordi
 
     #expect(coordinator.moves.first?.step == .succeeded)
     #expect(rig.world.read(\.scancels).isEmpty)
+    // The copy is still queued on nibi; the user is told instead of it being left there silently.
+    #expect(rig.notes.items.map(\.title) == ["Resubmission: one side disappeared before starting"])
+    #expect(rig.notes.items.first?.body.contains("copy 555 on nibi is still queued") == true)
+    #expect(coordinator.moves.first?.warning?.contains("original 100 on rorqual disappeared") == true)
+}
+
+@MainActor
+@Test func aCopyThatVanishedWhileTheOriginalWaitsIsReported() async throws {
+    let (rig, coordinator) = await racingRig()
+    defer { rig.cleanUp() }
+    rig.world.set(\.destinationSide, "")
+
+    await coordinator.reconcile(clusters: rig.views(), settings: resubmitOn)
+
+    #expect(coordinator.moves.first?.step == .succeeded)
+    #expect(rig.world.read(\.scancels).isEmpty)
+    #expect(rig.notes.items.first?.body.contains("original 100 on rorqual is still queued") == true)
+}
+
+@MainActor
+@Test func aSideThatEndsAfterTheOtherStartedNeedsNoNotice() async throws {
+    let (rig, coordinator) = await racingRig()
+    defer { rig.cleanUp() }
+    rig.world.set(\.sourceSide, "")
+    rig.world.set(\.destinationSide, "555_0|RUNNING|2026-12-06T08:00:00")
+
+    await coordinator.reconcile(clusters: rig.views(), settings: resubmitOn)
+
+    #expect(coordinator.moves.first?.step == .succeeded)
+    #expect(rig.notes.items.isEmpty)
 }
 
 @MainActor
@@ -6356,6 +6387,7 @@ with
         }
 
         let action: RaceAction
+        var states: (original: SideState, copy: SideState)?
         if move.step == .cancellingLoser, let loser = move.loser {
             action = .cancel(loser: loser)
         } else {
@@ -6364,6 +6396,7 @@ with
             else {
                 return
             }
+            states = (originalState, copyState)
             action = RaceDecision.decide(original: originalState, copy: copyState)
         }
 
@@ -6372,6 +6405,17 @@ with
             return
         case .finish:
             update(id) { $0.step = .succeeded; $0.lastError = nil }
+            // A side that disappeared without starting (often a manual scancel) leaves the other one queued: say so.
+            let original = "original \(move.originalJobID) on \(source.config.name)"
+            let copy = "copy \(copyJobID) on \(destination.config.name)"
+            switch states {
+            case (.gone, .pending)?:
+                noteVanished(id, "The \(original) disappeared before it started; the \(copy) is still queued. Cancel it yourself if you no longer want it.")
+            case (.pending, .gone)?:
+                noteVanished(id, "The \(copy) disappeared before it started; the \(original) is still queued.")
+            default:
+                break
+            }
         case .cancel(let loser):
             update(id) { $0.loser = loser; $0.step = .cancellingLoser }
             let target = loser == .original ? source.config : destination.config
@@ -6387,6 +6431,12 @@ with
                 }
             }
         }
+    }
+
+    private func noteVanished(_ id: UUID, _ message: String) {
+        update(id) { $0.warning = message }
+        guard let move = move(id) else { return }
+        notifier(AutoDebugNotification(title: "Resubmission: one side disappeared before starting", body: "\(move.jobName): \(message)"))
     }
 
     // MARK: - Manual cancel
@@ -6456,7 +6506,7 @@ with
 swt --filter ResubmitRaceTests
 swt --filter ResubmitCoordinatorTests
 ```
-Expected: `Test run with 12 tests in 0 suites passed` for `ResubmitRaceTests`, and `Test run with 21 tests in 0 suites passed` for `ResubmitCoordinatorTests` (unchanged).
+Expected: `Test run with 14 tests in 0 suites passed` for `ResubmitRaceTests`, and `Test run with 25 tests in 0 suites passed` for `ResubmitCoordinatorTests` (unchanged).
 
 - [ ] **Step 5: Commit.**
 
