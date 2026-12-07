@@ -11,6 +11,8 @@ struct SettingsView: View {
     @State private var smtpPassword: String = ""
     @State private var isSendingTestEmail = false
     @State private var isEditingEmailConfig = false
+    @State private var isSigningInToGlobus = false
+    @State private var pairingDrafts: [String] = []
 
     var body: some View {
         ScrollView {
@@ -71,6 +73,10 @@ struct SettingsView: View {
                 Divider()
 
                 autoDebugSection
+
+                Divider()
+
+                resubmitSection
             }
             .padding(14)
         }
@@ -79,6 +85,8 @@ struct SettingsView: View {
             syncLaunchAtLoginIfBundled()
             smtpPassword = env.loadSMTPPassword()
             isEditingEmailConfig = !isEmailConfigComplete
+            pairingDrafts = env.settings.projectGroupPairings.map(\.text)
+            Task { await env.refreshGlobusStatus() }
         }
     }
 
@@ -187,6 +195,160 @@ struct SettingsView: View {
                 }
             }
         }
+    }
+
+    private var resubmitSection: some View {
+        let hasEmailAddress = !env.settings.notificationEmail
+            .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+        return VStack(alignment: .leading, spacing: 10) {
+            Text("Cross-cluster resubmission")
+                .font(.subheadline.weight(.semibold))
+
+            VStack(alignment: .leading, spacing: 4) {
+                Toggle("Automatic job resubmission", isOn: $env.settings.autoResubmitEnabled)
+                Text(
+                    "Off by default. When a job stays pending longer than the wait time, its repository is copied to another logged-in cluster with Globus and the same job is submitted there. Both stay queued; the one still waiting is cancelled when the other starts."
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack {
+                Text("Wait before moving")
+                Spacer()
+                Picker("Wait before moving", selection: $env.settings.autoResubmitWaitInterval) {
+                    ForEach(ResubmitWaitInterval.allCases) { interval in
+                        Text(interval.displayName).tag(interval)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 110)
+            }
+            .disabled(!env.settings.autoResubmitEnabled)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Project group pairing")
+                ForEach(Array(pairingDrafts.indices), id: \.self) { index in
+                    pairingRow(index)
+                }
+                Button("Add pairing") {
+                    pairingDrafts.append("")
+                }
+                .controlSize(.small)
+                Text(
+                    "Needed when the same allocation has a different project group name on each cluster, otherwise project repositories are skipped for the other cluster."
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Toggle("Email me when a resubmission fails", isOn: $env.settings.emailResubmitFailuresEnabled)
+                    .disabled(!hasEmailAddress)
+                Text(
+                    hasEmailAddress
+                        ? "Uses the address and SMTP settings from Auto-Debug above."
+                        : "Save an email address under Auto-Debug first (turn on Send summary email)."
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+
+            globusRow
+        }
+    }
+
+    private var globusRow: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Text("Globus")
+                Spacer()
+                Text(globusStatusText)
+                    .font(.caption)
+                    .foregroundStyle(globusStatusColor)
+                Button(isSigningInToGlobus ? "Signing in…" : "Sign in") {
+                    signInToGlobus()
+                }
+                .controlSize(.small)
+                .disabled(isSigningInToGlobus || env.resubmit.globusStatus == .cliMissing)
+            }
+            Text("Collection IDs: ~/.slurm-monitor/globus-collections.json")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var globusStatusText: String {
+        switch env.resubmit.globusStatus {
+        case .some(.signedIn):
+            return "Signed in"
+        case .some(.signedOut):
+            return "Not signed in"
+        case .some(.cliMissing):
+            return "globus CLI not found"
+        case .none:
+            return "Checking…"
+        }
+    }
+
+    private var globusStatusColor: Color {
+        switch env.resubmit.globusStatus {
+        case .some(.signedIn):
+            return .green
+        case .some(.signedOut), .some(.cliMissing):
+            return .orange
+        case .none:
+            return .secondary
+        }
+    }
+
+    private func signInToGlobus() {
+        isSigningInToGlobus = true
+        Task {
+            await env.signInToGlobus()
+            isSigningInToGlobus = false
+        }
+    }
+
+    private func pairingRow(_ index: Int) -> some View {
+        let draft = Binding(
+            get: { index < pairingDrafts.count ? pairingDrafts[index] : "" },
+            set: { newValue in
+                guard index < pairingDrafts.count else { return }
+                pairingDrafts[index] = newValue
+                commitPairings()
+            }
+        )
+        let text = draft.wrappedValue.trimmingCharacters(in: .whitespaces)
+        return VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                TextField("nibi=def-wangcs, tamia=aip-wangcs", text: draft)
+                    .textFieldStyle(.roundedBorder)
+                Button {
+                    guard index < pairingDrafts.count else { return }
+                    pairingDrafts.remove(at: index)
+                    commitPairings()
+                } label: {
+                    Image(systemName: "minus.circle")
+                }
+                .buttonStyle(.borderless)
+                .help("Remove this pairing")
+            }
+            if !text.isEmpty, ProjectGroupPairing(parsing: text) == nil {
+                Text("Use nibi=def-wangcs, tamia=aip-wangcs")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+        }
+    }
+
+    /// Saves every draft that parses; an empty or unfinished field is simply not saved yet.
+    private func commitPairings() {
+        env.settings.projectGroupPairings = pairingDrafts.compactMap { ProjectGroupPairing(parsing: $0) }
     }
 
     private func savedEmailConfigCard(trimmedEmail: String, trimmedHost: String) -> some View {

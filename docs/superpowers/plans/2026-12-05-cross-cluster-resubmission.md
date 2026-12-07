@@ -6786,10 +6786,62 @@ This is SwiftUI with no unit-test seam in this repo, so verification is a build 
 - In `SettingsView`'s resubmit section, below the wait picker, show one text field per pairing in the `cluster=group, cluster=group` format with a delete button, plus an **Add pairing** button. A field commits to `env.settings.projectGroupPairings` only when it parses; an unparsable field shows a red caption "Use nibi=def-wangcs, tamia=aip-wangcs". Caption under the section: "Needed when the same allocation has a different project group name on each cluster, otherwise project repositories are skipped for the other cluster."
 - Task 14 Step 5 item 8 is the manual check for this editor.
 
+- [ ] **Step 0: Pairing text (TDD).** Append to `Tests/SlurmMonitorCoreTests/ResubmitSettingsTests.swift`:
+
+```swift
+// MARK: Pairing text in Settings
+
+@Test func aPairingParsesFromAndFormatsToTheSettingsText() throws {
+    let pairing = try #require(ProjectGroupPairing(parsing: " tamia = aip-wangcs ,nibi=def-wangcs "))
+
+    #expect(pairing.groupsByCluster == ["nibi": "def-wangcs", "tamia": "aip-wangcs"])
+    #expect(pairing.text == "nibi=def-wangcs, tamia=aip-wangcs")
+    #expect(ProjectGroupPairing(parsing: pairing.text) == pairing)
+}
+
+@Test func pairingTextNeedsTwoDistinctClustersWithGroups() {
+    #expect(ProjectGroupPairing(parsing: "nibi=def-wangcs") == nil)
+    #expect(ProjectGroupPairing(parsing: "nibi=, tamia=aip-wangcs") == nil)
+    #expect(ProjectGroupPairing(parsing: "=def-wangcs, tamia=aip-wangcs") == nil)
+    #expect(ProjectGroupPairing(parsing: "nibi=def-wangcs, Nibi=aip-wangcs") == nil)
+    #expect(ProjectGroupPairing(parsing: "nibi def-wangcs, tamia aip-wangcs") == nil)
+    #expect(ProjectGroupPairing(parsing: "") == nil)
+}
+```
+
+Run `swift test --filter ResubmitSettingsTests` and expect a compile failure (`init(parsing:)` and `text` do not exist). Then add to the end of `ProjectGroupPairing` in `Sources/SlurmMonitorCore/Model/AppSettings.swift`:
+
+```swift
+    /// Parses the Settings text `nibi=def-wangcs, tamia=aip-wangcs`: at least two entries, distinct clusters, no empty side.
+    public init?(parsing text: String) {
+        var groups: [String: String] = [:]
+        for entry in text.split(separator: ",") {
+            let sides = entry.split(separator: "=", omittingEmptySubsequences: false)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+            guard sides.count == 2, !sides[0].isEmpty, !sides[1].isEmpty,
+                  !groups.keys.contains(where: { $0.caseInsensitiveCompare(sides[0]) == .orderedSame })
+            else {
+                return nil
+            }
+            groups[sides[0]] = sides[1]
+        }
+        guard groups.count >= 2 else { return nil }
+        self.init(groups)
+    }
+
+    /// The Settings text, entries sorted by cluster name.
+    public var text: String {
+        groupsByCluster.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: ", ")
+    }
+```
+
+Expected: the 15 `ResubmitSettingsTests` pass.
+
 - [ ] **Step 1: Add state.** In `SettingsView`, after `@State private var isEditingEmailConfig = false` add:
 
 ```swift
     @State private var isSigningInToGlobus = false
+    @State private var pairingDrafts: [String] = []
 ```
 
 - [ ] **Step 2: Show the section.** In `body`, replace
@@ -6809,6 +6861,7 @@ with
 ```
 and in the existing `.onAppear { ... }` block add as its last line:
 ```swift
+            pairingDrafts = env.settings.projectGroupPairings.map(\.text)
             Task { await env.refreshGlobusStatus() }
 ```
 
@@ -6845,6 +6898,23 @@ and in the existing `.onAppear { ... }` block add as its last line:
                 .frame(width: 110)
             }
             .disabled(!env.settings.autoResubmitEnabled)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Project group pairing")
+                ForEach(Array(pairingDrafts.indices), id: \.self) { index in
+                    pairingRow(index)
+                }
+                Button("Add pairing") {
+                    pairingDrafts.append("")
+                }
+                .controlSize(.small)
+                Text(
+                    "Needed when the same allocation has a different project group name on each cluster, otherwise project repositories are skipped for the other cluster."
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
 
             VStack(alignment: .leading, spacing: 4) {
                 Toggle("Email me when a resubmission fails", isOn: $env.settings.emailResubmitFailuresEnabled)
@@ -6914,6 +6984,43 @@ and in the existing `.onAppear { ... }` block add as its last line:
             isSigningInToGlobus = false
         }
     }
+
+    private func pairingRow(_ index: Int) -> some View {
+        let draft = Binding(
+            get: { index < pairingDrafts.count ? pairingDrafts[index] : "" },
+            set: { newValue in
+                guard index < pairingDrafts.count else { return }
+                pairingDrafts[index] = newValue
+                commitPairings()
+            }
+        )
+        let text = draft.wrappedValue.trimmingCharacters(in: .whitespaces)
+        return VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                TextField("nibi=def-wangcs, tamia=aip-wangcs", text: draft)
+                    .textFieldStyle(.roundedBorder)
+                Button {
+                    guard index < pairingDrafts.count else { return }
+                    pairingDrafts.remove(at: index)
+                    commitPairings()
+                } label: {
+                    Image(systemName: "minus.circle")
+                }
+                .buttonStyle(.borderless)
+                .help("Remove this pairing")
+            }
+            if !text.isEmpty, ProjectGroupPairing(parsing: text) == nil {
+                Text("Use nibi=def-wangcs, tamia=aip-wangcs")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+        }
+    }
+
+    /// Saves every draft that parses; an empty or unfinished field is simply not saved yet.
+    private func commitPairings() {
+        env.settings.projectGroupPairings = pairingDrafts.compactMap { ProjectGroupPairing(parsing: $0) }
+    }
 ```
 
 - [ ] **Step 4: Build.**
@@ -6928,7 +7035,7 @@ Expected: `Build complete!`.
 
 
 ```bash
-cd "$WT" && git add Sources/SlurmMonitorApp/Views/SettingsView.swift \
+cd "$WT" && git add Sources Tests/SlurmMonitorCoreTests docs/superpowers/plans \
   && git commit -m "feat(resubmit): add the cross-cluster resubmission Settings section with Globus sign-in"
 ```
 

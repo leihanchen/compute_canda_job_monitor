@@ -90,6 +90,28 @@ public struct ProjectGroupPairing: Codable, Equatable, Sendable {
         guard entry(source) == group else { return nil }
         return entry(destination)
     }
+
+    /// Parses the Settings text `nibi=def-wangcs, tamia=aip-wangcs`: at least two entries, distinct clusters, no empty side.
+    public init?(parsing text: String) {
+        var groups: [String: String] = [:]
+        for entry in text.split(separator: ",") {
+            let sides = entry.split(separator: "=", omittingEmptySubsequences: false)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+            guard sides.count == 2, !sides[0].isEmpty, !sides[1].isEmpty,
+                  !groups.keys.contains(where: { $0.caseInsensitiveCompare(sides[0]) == .orderedSame })
+            else {
+                return nil
+            }
+            groups[sides[0]] = sides[1]
+        }
+        guard groups.count >= 2 else { return nil }
+        self.init(groups)
+    }
+
+    /// The Settings text, entries sorted by cluster name.
+    public var text: String {
+        groupsByCluster.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: ", ")
+    }
 }
 
 /// Slurm account names on Alliance clusters: a plain project group (`aip-wangcs`) or the group with a

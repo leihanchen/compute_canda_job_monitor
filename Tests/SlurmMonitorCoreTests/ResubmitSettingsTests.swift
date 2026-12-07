@@ -120,3 +120,22 @@ private let tamiaAccounts = ["aip-wangcs"]
     #expect(SlurmAccount.translate("def-wangcs_cpu", from: "nibi", to: "tamia", pairings: wangcs, destinationAccounts: [], usesGPUs: true) == "aip-wangcs_gpu")
     #expect(SlurmAccount.translate("aip-wangcs", from: "tamia", to: "nibi", pairings: wangcs, destinationAccounts: [], usesGPUs: true) == "def-wangcs")
 }
+
+// MARK: Pairing text in Settings
+
+@Test func aPairingParsesFromAndFormatsToTheSettingsText() throws {
+    let pairing = try #require(ProjectGroupPairing(parsing: " tamia = aip-wangcs ,nibi=def-wangcs "))
+
+    #expect(pairing.groupsByCluster == ["nibi": "def-wangcs", "tamia": "aip-wangcs"])
+    #expect(pairing.text == "nibi=def-wangcs, tamia=aip-wangcs")
+    #expect(ProjectGroupPairing(parsing: pairing.text) == pairing)
+}
+
+@Test func pairingTextNeedsTwoDistinctClustersWithGroups() {
+    #expect(ProjectGroupPairing(parsing: "nibi=def-wangcs") == nil)
+    #expect(ProjectGroupPairing(parsing: "nibi=, tamia=aip-wangcs") == nil)
+    #expect(ProjectGroupPairing(parsing: "=def-wangcs, tamia=aip-wangcs") == nil)
+    #expect(ProjectGroupPairing(parsing: "nibi=def-wangcs, Nibi=aip-wangcs") == nil)
+    #expect(ProjectGroupPairing(parsing: "nibi def-wangcs, tamia aip-wangcs") == nil)
+    #expect(ProjectGroupPairing(parsing: "") == nil)
+}
