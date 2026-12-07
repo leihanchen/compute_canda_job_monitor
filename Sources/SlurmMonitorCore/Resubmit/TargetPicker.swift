@@ -37,6 +37,8 @@ public struct TargetSelection: Equatable, Sendable {
     /// Slurm's estimated wait: `--test-only` start minus the cluster's own clock.
     public var estimatedWait: TimeInterval
     public var freeBytes: Double
+    /// The account the dry run charged on this cluster (`SlurmAccount.translate`), reused for the real submission.
+    public var account: String?
 }
 
 /// Why no cluster qualified, one readable line per candidate.
@@ -161,10 +163,17 @@ public struct TargetPicker: Sendable {
         }
         let destinationPath = mapping.rewrite(request.sourcePath)
 
-        // A job charged to a paired project group on the source is charged to its counterpart here.
+        // The job's account, in this cluster's naming: paired group, plain or `_gpu`/`_cpu` as its associations say.
         var test = request.test
-        if let account = test.account {
-            test.account = pairedGroup(account, from: source.name, to: name, pairings: request.pairings) ?? account
+        test.account = test.account.map {
+            SlurmAccount.translate(
+                $0,
+                from: source.name,
+                to: name,
+                pairings: request.pairings,
+                destinationAccounts: roots.accounts,
+                usesGPUs: (test.gpus ?? 0) > 0
+            )
         }
         let script = ResubmitRemote.candidateProbeScript(destinationPath: destinationPath, request: test)
         let output: String
@@ -202,7 +211,8 @@ public struct TargetPicker: Sendable {
                     destinationPath: destinationPath,
                     mapping: mapping,
                     estimatedWait: wait,
-                    freeBytes: row.freeBytes
+                    freeBytes: row.freeBytes,
+                    account: test.account
                 )
             )
         }

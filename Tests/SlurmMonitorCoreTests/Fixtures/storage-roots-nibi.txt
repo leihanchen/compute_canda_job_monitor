@@ -5,4 +5,7 @@ scratch|/home/tester/scratch|/scratch/tester
 scratch|/scratch/tester|/scratch/tester
 project/def-pi|/project/def-pi|/project/6000000
 project/def-pi|/home/tester/projects/def-pi|/project/6000000
+@@ACCOUNTS
+def-pi_cpu
+def-pi_gpu
 @@END

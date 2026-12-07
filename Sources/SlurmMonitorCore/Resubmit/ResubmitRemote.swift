@@ -127,12 +127,15 @@ public struct StorageRoot: Equatable, Sendable {
     var prefixes: [String] { [path] + aliases }
 }
 
-/// Where a cluster keeps the user's files, found once per cluster over ssh.
+/// Where a cluster keeps the user's files, and which Slurm accounts the user may charge there, found once per cluster over ssh.
 public struct StorageRoots: Equatable, Sendable {
     public var roots: [StorageRoot]
+    /// The user's Slurm associations (`sacctmgr show assoc`), for example `def-pi_cpu` and `def-pi_gpu`; empty when unknown.
+    public var accounts: [String]
 
-    public init(_ roots: [StorageRoot] = []) {
+    public init(_ roots: [StorageRoot] = [], accounts: [String] = []) {
         self.roots = roots
+        self.accounts = accounts
     }
 
     public func root(forKey key: String) -> StorageRoot? {
@@ -274,7 +277,7 @@ public enum ResubmitRemote {
 
     // MARK: Storage roots
 
-    /// Lists `key|path|readlink -f path` for home, scratch and the user's own project groups.
+    /// Lists `key|path|readlink -f path` for home, scratch and the user's own project groups, then the user's Slurm accounts.
     /// Never lists `/project/*`: that holds every group on the cluster (17,935 directories, about a minute, on nibi).
     public static func storageRootsScript() -> String {
         #"""
@@ -288,6 +291,8 @@ public enum ResubmitRemote {
         for d in "$HOME"/projects/*; do
           case "${d##*/}" in *[!0-9]*) emit "project/${d##*/}" "$d" ;; esac
         done
+        echo '@@ACCOUNTS'
+        sacctmgr -n -P show assoc user="$USER" format=account 2>/dev/null
         echo '@@END'
         """#
     }
@@ -296,13 +301,20 @@ public enum ResubmitRemote {
     public static func parseStorageRoots(_ output: String) -> StorageRoots? {
         var order: [String] = []
         var byKey: [String: StorageRoot] = [:]
+        var accounts: [String] = []
         var inRoots = false
+        var inAccounts = false
         var sawEnd = false
 
         for raw in output.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
             let line = raw.trimmingCharacters(in: .whitespaces)
             if line == "@@ROOTS" { inRoots = true; continue }
-            if line == "@@END" { sawEnd = true; continue }
+            if line == "@@ACCOUNTS" { inRoots = false; inAccounts = true; continue }
+            if line == "@@END" { sawEnd = true; inAccounts = false; continue }
+            if inAccounts {
+                if !line.isEmpty, !line.contains(where: \.isWhitespace), !accounts.contains(line) { accounts.append(line) }
+                continue
+            }
             let fields = line.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
             guard inRoots, fields.count == 3, fields[1].hasPrefix("/") else { continue }
             let key = fields[0]
@@ -316,7 +328,7 @@ public enum ResubmitRemote {
         }
 
         guard sawEnd, byKey["home"] != nil else { return nil }
-        return StorageRoots(order.compactMap { byKey[$0] })
+        return StorageRoots(order.compactMap { byKey[$0] }, accounts: accounts)
     }
 
     // MARK: Candidate probe
@@ -623,14 +635,15 @@ public enum ResubmitPaths {
         guard let command = SbatchCommandBuilder.buildResubmitPlan(for: [task]).commands.first?.command else {
             return nil
         }
-        // Insert the tag just before the script so it overrides any `--comment` already in the submit line.
+        // Insert the tag (and the destination account) just before the script so they override the submit line's own.
         let scriptToken = " " + ShellQuoting.singleQuote(scriptPath)
         guard command.hasPrefix("'sbatch' '--parsable'"),
               let scriptRange = command.range(of: scriptToken)
         else {
             return nil
         }
+        let account = move.destinationAccount.map { " " + ShellQuoting.singleQuote("--account=\($0)") } ?? ""
         let comment = " " + ShellQuoting.singleQuote("--comment=\(move.commentTag)")
-        return String(command[..<scriptRange.lowerBound]) + comment + String(command[scriptRange.lowerBound...])
+        return String(command[..<scriptRange.lowerBound]) + account + comment + String(command[scriptRange.lowerBound...])
     }
 }

@@ -4124,13 +4124,14 @@ cd "$WT" && git add Sources/SlurmMonitorCore/Resubmit/ResubmitEligibility.swift 
 - Create: `Sources/SlurmMonitorCore/Resubmit/ResubmitCoordinator.swift`
 - Create: `Tests/SlurmMonitorCoreTests/ResubmitRig.swift`
 - Create: `Tests/SlurmMonitorCoreTests/ResubmitCoordinatorTests.swift`
+- Modify (Step 0, accounts and copy tags): `Model/AppSettings.swift` (`SlurmAccount`), `Resubmit/ResubmitModels.swift` (`destinationAccount`, `commentTagPrefix`), `Resubmit/ResubmitRemote.swift` (`StorageRoots.accounts`, `@@ACCOUNTS` in the storage probe, `--account` in `submitCommand`), `Resubmit/TargetPicker.swift` (`TargetSelection.account`), `Resubmit/ResubmitEligibility.swift` (tagged copies), `Slurm/SlurmModels.swift` and `Slurm/SlurmQuery.swift` (`ActiveJob.comment` from a `@@COMMENT` section), their tests, and the two `storage-roots-*` fixtures (re-captured read-only with the new script)
 
 **Interfaces:**
 - Consumes (all existing in the repo): `SlurmJobInspector.inspect(jobs:username:transport:timeout:)` and `InspectedJobResult` (the pending master job id is wrapped in an `EndedJob` so the inspector reads its `scontrol` metadata and resolves `editRoot`, exactly as for failed jobs), `FailedTaskSpec`, `SummaryMailer.send(to:settings:subject:body:)`, `AutoDebugNotification`, `ClusterError`, `ConnectionChain`, `FakeTransport`.
   From earlier tasks: `ResubmitStore`/`ResubmitMove` (3), `TargetPicker` (7), `ResubmitRemote`/`ResubmitPaths` (6), `GlobusTransferring` (5), `ResubmitEligibility` (8), `AppSettings.autoResubmit*` (2).
 - Produces:
   - `@MainActor public final class ResubmitCoordinator: ObservableObject`
-    - `init(store:globus:collections:mailer:transports:notifier:now:waitOverride:stallWindow:)`
+    - `init(store:globus:collections:mailer:transports:notifier:now:waitOverride:stallWindow:)` (unchanged)
     - `@Published moves: [ResubmitMove]`, `@Published globusStatus: GlobusSessionStatus?`, `hasActiveWork: Bool`
     - `reconcile(clusters:settings:) async`
     - `move(forClusterID:jobID:) -> (move: ResubmitMove, side: ResubmitSide)?`
@@ -4140,8 +4141,615 @@ Pipeline and failure rules implemented here (spec §5.3–§5.7, §5.9, §5.10):
 - `reconcile` first advances every non-terminal move, then (feature on) checks the Globus session and starts a move for each newly eligible job. A re-entrancy guard makes a double refresh harmless.
 - `runStart`: inspect (pending id wrapped in an `EndedJob`) → repository probe (size, logical root, script text) → classify the logical root against the source cluster's storage roots (outside every root: the move fails and nothing is resubmitted) → `TargetPicker` (maps the path onto each candidate) → warn about script-body paths the mapping would not carry (notification only, move continues) → `mkdir -p` on the mapped destination path → **one** `globus transfer` from the source path to the mapped path. The task id is saved immediately after Globus accepts it. A move that finds another `.transferring` move targeting the same destination tree waits (spec §5.3 serialization).
 - **Project group pairing (from Tasks 2, 6 and 7).** `reconcile(clusters:settings:)` hands `settings.projectGroupPairings` down to the pick step as `PickRequest(pairings:)`, and the submit step must use the same pairings for the destination `--account` (the picker already tests the paired account). The submit line's `--account=` is not rewritten by `ResubmitPaths.rewriteSubmitLine`, which only re-roots paths, so this is part of the Task 9 work and needs its own test.
+- **Accounts (decided by Yu Chu after the read-only check on 2026-12-06).** nibi charges `def-wangcs_cpu` / `def-wangcs_gpu` (two associations), tamia a plain `aip-wangcs`; rorqual was not checked (MFA session expired). `SlurmAccount.translate` (in `AppSettings.swift`, next to `ProjectGroupPairing`) is the one translation used by both the picker's `--test-only` and the real submission: drop a `_cpu`/`_gpu` suffix to get the group, map the group through the pairings, then pick the destination's own association: `<group>_gpu` for a job with GPUs, else `<group>_cpu`, else the plain `<group>`; with no known association the source's naming style is kept. The destination's associations come from `sacctmgr -n -P show assoc user="$USER" format=account`, added as an `@@ACCOUNTS` section to the once-per-cluster storage probe (cached with the roots) rather than to the candidate probe, because the dry run inside the candidate probe already needs the translated account. No cluster names are hard-coded. The picker returns the account it tested (`TargetSelection.account`); the move stores it (`destinationAccount`) and `submitCommand` adds `--account=<it>` just before the script, after the user's own flags, so it beats both a submit-line `--account` and an `#SBATCH --account` line.
+- **Copies are recognised by their tag.** The app's `squeue` query gains a `@@COMMENT` section listing pending jobs whose comment contains `smon-move:` (`ActiveJob.comment`); `ResubmitEligibility` never starts a move for such a job, so a copy cannot move again even after its move record is pruned from history.
+- **The move is on disk before any slow step.** `reconcile` appends and persists the move before inspecting, so a second tick (guarded by `isReconciling`) or a restarted app sees the job as taken. Picking runs in the nonisolated `TargetPicker` (off the main actor) while the move shows `.picking`; a long pick only delays the next reconcile.
 - Transient transport trouble (`ClusterError`, an unreachable cluster, a probe that was cut off) leaves the move where it is and retries on the next reconcile. Real answers (ineligible job, no qualifying cluster, Globus failure, rejected `sbatch`) fail the move: macOS notification always, email only when `settings.shouldEmailResubmitFailures`.
 - `runTransfer`: succeeded → submit; failed → fail; no progress for `stallWindow` → cancel the task and fail; an expired session or missing CLI mid-transfer fails with the Globus message. `runSubmit` runs the idempotent submit script from the mapped `WorkDir` (the move's saved `pathMapping`), records the copy job id, and enters `.racing`. Racing and cancelling are Task 10, so `.racing`/`.cancellingLoser` moves are left alone for now.
+
+- [ ] **Step 0: Accounts and copy tags in the earlier files.** Write the tests first (the test half of the patch), run them to see them fail, then apply the source half. Re-capture the two `storage-roots-*` fixtures read-only with the new script over the existing ssh sessions and redact them as before.
+
+Tests and fixtures:
+
+```diff
+diff --git a/Tests/SlurmMonitorCoreTests/Fixtures/storage-roots-nibi.txt b/Tests/SlurmMonitorCoreTests/Fixtures/storage-roots-nibi.txt
+index 8cbb94e..11acfa4 100644
+--- a/Tests/SlurmMonitorCoreTests/Fixtures/storage-roots-nibi.txt
++++ b/Tests/SlurmMonitorCoreTests/Fixtures/storage-roots-nibi.txt
+@@ -5,4 +5,7 @@ scratch|/home/tester/scratch|/scratch/tester
+ scratch|/scratch/tester|/scratch/tester
+ project/def-pi|/project/def-pi|/project/6000000
+ project/def-pi|/home/tester/projects/def-pi|/project/6000000
++@@ACCOUNTS
++def-pi_cpu
++def-pi_gpu
+ @@END
+diff --git a/Tests/SlurmMonitorCoreTests/Fixtures/storage-roots-tamia.txt b/Tests/SlurmMonitorCoreTests/Fixtures/storage-roots-tamia.txt
+index dc41b3a..42ab719 100644
+--- a/Tests/SlurmMonitorCoreTests/Fixtures/storage-roots-tamia.txt
++++ b/Tests/SlurmMonitorCoreTests/Fixtures/storage-roots-tamia.txt
+@@ -2,4 +2,6 @@
+ home|/home/l/tester|/home/l/tester
+ scratch|/scratch/l/tester|/scratch/l/tester
+ project/aip-pi|/project/aip-pi|/project/6000000
++@@ACCOUNTS
++aip-pi
+ @@END
+diff --git a/Tests/SlurmMonitorCoreTests/ResubmitEligibilityTests.swift b/Tests/SlurmMonitorCoreTests/ResubmitEligibilityTests.swift
+index 78e4320..4f5b440 100644
+--- a/Tests/SlurmMonitorCoreTests/ResubmitEligibilityTests.swift
++++ b/Tests/SlurmMonitorCoreTests/ResubmitEligibilityTests.swift
+@@ -92,6 +92,13 @@ private func eligible(_ views: [ClusterView], moves: [ResubmitMove] = [], hours:
+     #expect(eligible([source, destination]).map(\.masterJobID).sorted() == ["100", "555"])
+ }
+ 
++@Test func aCopyTaggedByAnEarlierMoveIsNeverMovedAgainEvenWithoutItsRecord() {
++    var copy = job("555_[0-99%10]")
++    copy.comment = "smon-move:3f0c2b1e-0000-4000-8000-000000000000"
++
++    #expect(eligible([view(jobs: [copy, job("556")])]).map(\.masterJobID) == ["556"])
++}
++
+ @Test func tasksOfReturnsEveryRowOfTheMasterJob() {
+     let cluster = view(jobs: [job("7_1"), job("7_2"), job("8")])
+ 
+diff --git a/Tests/SlurmMonitorCoreTests/ResubmitRemoteTests.swift b/Tests/SlurmMonitorCoreTests/ResubmitRemoteTests.swift
+index ca0030e..4bfa618 100644
+--- a/Tests/SlurmMonitorCoreTests/ResubmitRemoteTests.swift
++++ b/Tests/SlurmMonitorCoreTests/ResubmitRemoteTests.swift
+@@ -296,6 +296,26 @@ private func pendingMove() -> ResubmitMove {
+     #expect(userComment.lowerBound < ourComment.lowerBound)
+ }
+ 
++@Test func submitCommandChargesTheDestinationAccountAfterTheUserFlags() throws {
++    var move = pendingMove()
++    move.submitLine = "sbatch -J train --account=def-wangcs_gpu --array=0-99%10 /project/def-pi/repo/train.slurm --lr 1e-4"
++    move.destinationAccount = "aip-wangcs"
++
++    let command = try #require(ResubmitPaths.submitCommand(for: move))
++
++    // sbatch keeps the last `--account`, and a command-line flag beats `#SBATCH --account` in the script.
++    #expect(command.contains("'--account=aip-wangcs' '--comment=smon-move:\(move.id.uuidString.lowercased())' '/project/def-pi/repo/train.slurm'"))
++    let userAccount = try #require(command.range(of: "'--account=def-wangcs_gpu'"))
++    let ourAccount = try #require(command.range(of: "'--account=aip-wangcs'"))
++    #expect(userAccount.lowerBound < ourAccount.lowerBound)
++}
++
++@Test func submitCommandLeavesTheAccountAloneWhenNoneWasChosen() throws {
++    let command = try #require(ResubmitPaths.submitCommand(for: pendingMove()))
++
++    #expect(!command.contains("--account"))
++}
++
+ @Test func submitCommandOmitsArrayForAPlainJob() throws {
+     var move = pendingMove()
+     move.arrayRange = nil
+@@ -629,6 +649,27 @@ private func pairedMapping(
+     )
+ }
+ 
++@Test func fixtureStorageRootsListTheUsersSlurmAccounts() throws {
++    let nibi = try #require(ResubmitRemote.parseStorageRoots(try ResubmitFixture.text("storage-roots-nibi.txt")))
++    let tamia = try #require(ResubmitRemote.parseStorageRoots(try ResubmitFixture.text("storage-roots-tamia.txt")))
++
++    #expect(nibi.accounts == ["def-pi_cpu", "def-pi_gpu"])
++    #expect(tamia.accounts == ["aip-pi"])
++}
++
++@Test func storageRootsAccountsSkipBlankAndErrorLines() throws {
++    let output = "@@ROOTS\nhome|/home/tester|\n@@ACCOUNTS\n\ndef-pi_cpu\nsacctmgr: error: Problem talking to the database\ndef-pi_cpu\n@@END\n"
++
++    let roots = try #require(ResubmitRemote.parseStorageRoots(output))
++
++    #expect(roots.accounts == ["def-pi_cpu"])
++    #expect(roots.roots.map(\.key) == ["home"])
++}
++
++@Test func storageRootsScriptAsksSlurmForTheUsersAssociations() {
++    #expect(ResubmitRemote.storageRootsScript().contains(#"sacctmgr -n -P show assoc user="$USER" format=account"#))
++}
++
+ @Test func storageRootsScriptNeverScansTheClusterWideProjectDirectory() {
+     let script = ResubmitRemote.storageRootsScript()
+ 
+diff --git a/Tests/SlurmMonitorCoreTests/ResubmitSettingsTests.swift b/Tests/SlurmMonitorCoreTests/ResubmitSettingsTests.swift
+index 1fb3d4c..89a3ac5 100644
+--- a/Tests/SlurmMonitorCoreTests/ResubmitSettingsTests.swift
++++ b/Tests/SlurmMonitorCoreTests/ResubmitSettingsTests.swift
+@@ -71,3 +71,52 @@ import Testing
+     #expect(pairing.pairedGroup(for: "def-other", from: "nibi", to: "tamia") == nil)
+     #expect(pairing.pairedGroup(for: "def-wangcs", from: "nibi", to: "rorqual") == nil)
+ }
++
++// MARK: Slurm account translation
++
++private let wangcs = [ProjectGroupPairing(["nibi": "def-wangcs", "tamia": "aip-wangcs"])]
++private let nibiAccounts = ["def-wangcs_cpu", "def-wangcs_gpu"]
++private let tamiaAccounts = ["aip-wangcs"]
++
++@Test func slurmAccountGroupDropsTheCPUOrGPUSuffix() {
++    #expect(SlurmAccount.group(of: "def-wangcs_gpu") == "def-wangcs")
++    #expect(SlurmAccount.group(of: "def-wangcs_cpu") == "def-wangcs")
++    #expect(SlurmAccount.group(of: "aip-wangcs") == "aip-wangcs")
++    #expect(SlurmAccount.group(of: "rrg-x_gpux") == "rrg-x_gpux")
++}
++
++@Test func aSuffixedAccountMapsToThePairedPlainAccount() {
++    for account in nibiAccounts {
++        #expect(
++            SlurmAccount.translate(account, from: "nibi", to: "tamia", pairings: wangcs, destinationAccounts: tamiaAccounts, usesGPUs: true)
++                == "aip-wangcs"
++        )
++    }
++}
++
++@Test func aPlainAccountPicksTheGPUOrCPUAccountTheDestinationHas() {
++    #expect(
++        SlurmAccount.translate("aip-wangcs", from: "tamia", to: "nibi", pairings: wangcs, destinationAccounts: nibiAccounts, usesGPUs: true)
++            == "def-wangcs_gpu"
++    )
++    #expect(
++        SlurmAccount.translate("aip-wangcs", from: "tamia", to: "nibi", pairings: wangcs, destinationAccounts: nibiAccounts, usesGPUs: false)
++            == "def-wangcs_cpu"
++    )
++}
++
++@Test func withoutAPairingTheGroupStaysAndOnlyTheSuffixFollowsTheDestination() {
++    #expect(
++        SlurmAccount.translate("def-wangcs_cpu", from: "nibi", to: "rorqual", pairings: [], destinationAccounts: nibiAccounts, usesGPUs: true)
++            == "def-wangcs_gpu"
++    )
++    #expect(
++        SlurmAccount.translate("def-wangcs_gpu", from: "nibi", to: "other", pairings: [], destinationAccounts: ["def-wangcs"], usesGPUs: true)
++            == "def-wangcs"
++    )
++}
++
++@Test func unknownDestinationAccountsKeepTheSourcesNamingStyle() {
++    #expect(SlurmAccount.translate("def-wangcs_cpu", from: "nibi", to: "tamia", pairings: wangcs, destinationAccounts: [], usesGPUs: true) == "aip-wangcs_gpu")
++    #expect(SlurmAccount.translate("aip-wangcs", from: "tamia", to: "nibi", pairings: wangcs, destinationAccounts: [], usesGPUs: true) == "def-wangcs")
++}
+diff --git a/Tests/SlurmMonitorCoreTests/SlurmQueryTests.swift b/Tests/SlurmMonitorCoreTests/SlurmQueryTests.swift
+index 1822cc1..b1645d9 100644
+--- a/Tests/SlurmMonitorCoreTests/SlurmQueryTests.swift
++++ b/Tests/SlurmMonitorCoreTests/SlurmQueryTests.swift
+@@ -153,6 +153,8 @@ private let fullSampleOutput = """
+     squeue -u "$USER" -h -o '%i|%j|%T|%P|%a|%M|%l|%D|%C|%m|%b|%R|%V|%S|%Z' || echo "@@ERR squeue $?"
+     echo '@@START'
+     squeue -u "$USER" -h -t PD --start -o '%i|%S' 2>/dev/null || true
++    echo '@@COMMENT'
++    squeue -u "$USER" -h -t PD -o '%i|%k' 2>/dev/null | grep -F 'smon-move:' || true
+     echo '@@ENDED'
+     sacct -u "$USER" -X -n -P -S now-7days -o JobID,JobName,State,ExitCode,End,Elapsed 2>/dev/null || true
+     echo '@@DONE'
+@@ -194,3 +196,21 @@ private let fullSampleOutput = """
+     #expect(s.active.count == 1)
+     #expect(s.active[0].id == "101" && s.active[0].workDir == "/tmp")
+ }
++
++@Test func pendingJobsTaggedByAResubmissionCarryTheirComment() throws {
++    let out = """
++    @@ACTIVE
++    555_[0-9]|train|PENDING|p|def-pi_gpu|0:00|1:00:00|1|4|4G|N/A|(Priority)|2026-12-05T10:00:00|N/A|/project/def-pi/repo
++    556|other|PENDING|p|def-pi_gpu|0:00|1:00:00|1|4|4G|N/A|(Priority)|2026-12-05T10:00:00|N/A|/project/def-pi/repo
++    @@START
++    @@COMMENT
++    555_[0-9]|smon-move:3f0c|with a pipe
++    @@ENDED
++    @@DONE
++    """
++
++    let snapshot = try SlurmQuery.parse(out, clusterID: UUID(), fetchedAt: Date())
++
++    #expect(snapshot.active.map(\.comment) == ["smon-move:3f0c|with a pipe", nil])
++}
++
+diff --git a/Tests/SlurmMonitorCoreTests/TargetPickerTests.swift b/Tests/SlurmMonitorCoreTests/TargetPickerTests.swift
+index 5992039..ee4ef85 100644
+--- a/Tests/SlurmMonitorCoreTests/TargetPickerTests.swift
++++ b/Tests/SlurmMonitorCoreTests/TargetPickerTests.swift
+@@ -13,6 +13,7 @@ private struct Candidate {
+     var disk = "/project (group def-pi)   100GB/1TB   10/1000k"
+     var testOnly = "sbatch: Job 1 to start at 2026-12-05T12:00:00 using 1 processors on nodes n1 in partition p"
+     var roots = "home|/home/t/tester|\nproject/def-pi|/project/def-pi|"
++    var accounts = ""
+ }
+ 
+ private func probeOutput(_ candidate: Candidate) -> String {
+@@ -50,7 +51,7 @@ private func rig(_ candidates: [Candidate], collections: [String: String]? = nil
+         )
+         views.append(ClusterView(config: config, status: candidate.status))
+         let output = probeOutput(candidate)
+-        let roots = "@@ROOTS\n\(candidate.roots)\n@@END\n"
++        let roots = "@@ROOTS\n\(candidate.roots)\n@@ACCOUNTS\n\(candidate.accounts)\n@@END\n"
+         let transport = FakeTransport(runHandler: { script, _ in script.contains("@@ROOTS") ? roots : output })
+         transports[config.id] = transport
+         byName[candidate.name] = transport
+@@ -253,7 +254,11 @@ private func pickRequest(account: String? = nil, pairings: [ProjectGroupPairing]
+ 
+ // MARK: Captured samples (nibi source, tamia candidate)
+ 
+-private func tamiaRig(pairings: [ProjectGroupPairing], repoBytes: Int64) throws -> (rig: Rig, request: PickRequest) {
++private func tamiaRig(
++    pairings: [ProjectGroupPairing],
++    repoBytes: Int64,
++    test: TestOnlyRequest = TestOnlyRequest()
++) throws -> (rig: Rig, request: PickRequest) {
+     let nibiRoots = try #require(ResubmitRemote.parseStorageRoots(try ResubmitFixture.text("storage-roots-nibi.txt")))
+     let roots = try ResubmitFixture.text("storage-roots-tamia.txt")
+     let probe = try ResubmitFixture.text("candidate-probe.txt")
+@@ -266,7 +271,7 @@ private func tamiaRig(pairings: [ProjectGroupPairing], repoBytes: Int64) throws
+     )
+     let request = PickRequest(
+         sourcePath: "/project/def-pi/repo", sourceRoots: nibiRoots, repoBytes: repoBytes, repoFiles: 100,
+-        test: TestOnlyRequest(), pairings: pairings
++        test: test, pairings: pairings
+     )
+     let views = [ClusterView(config: nibi, status: .live), ClusterView(config: tamia, status: .live)]
+     return (Rig(views: views, picker: picker, source: nibi, transports: ["tamia": transport]), request)
+@@ -303,3 +308,39 @@ private func tamiaRig(pairings: [ProjectGroupPairing], repoBytes: Int64) throws
+ 
+     #expect(result.failureValue?.reasons == ["tamia: not enough free space"])
+ }
++
++@Test func fixtureNibiGPUAccountIsChargedToThePairedTamiaAccount() async throws {
++    let (rig, request) = try tamiaRig(
++        pairings: [ProjectGroupPairing(["nibi": "def-pi", "tamia": "aip-pi"])],
++        repoBytes: 1_000_000,
++        test: TestOnlyRequest(account: "def-pi_gpu", gpus: 4)
++    )
++    let transport = try #require(rig.transports["tamia"])
++
++    let selection = try await rig.picker.pick(request: request, source: rig.source, clusters: rig.views).get()
++
++    #expect(selection.account == "aip-pi")
++    #expect(try #require(transport.scripts.first { !$0.contains("@@ROOTS") }).contains("'--account=aip-pi'"))
++}
++
++// MARK: Account naming per cluster
++
++private let suffixedRoots = "home|/home/t/tester|\nproject/def-wangcs|/project/def-wangcs|"
++private let toSuffixed = [ProjectGroupPairing(["source": "aip-wangcs", "alpha": "def-wangcs"])]
++
++private func plainAccountRequest(gpus: Int?) -> PickRequest {
++    PickRequest(
++        sourcePath: "/home/tester/repo", sourceRoots: sourceRoots, repoBytes: 1_000_000, repoFiles: 100,
++        test: TestOnlyRequest(account: "aip-wangcs", gpus: gpus), pairings: toSuffixed
++    )
++}
++
++@Test func pickerChargesTheGPUAccountWhenTheDestinationSplitsAccountsByResource() async throws {
++    let rig = rig([Candidate(name: "alpha", disk: "/home (user tester)   1GB/50GB   10/500k", roots: suffixedRoots, accounts: "def-wangcs_cpu\ndef-wangcs_gpu")])
++
++    let gpu = try await rig.picker.pick(request: plainAccountRequest(gpus: 2), source: rig.source, clusters: rig.views).get()
++    let cpu = try await rig.picker.pick(request: plainAccountRequest(gpus: nil), source: rig.source, clusters: rig.views).get()
++
++    #expect(gpu.account == "def-wangcs_gpu")
++    #expect(cpu.account == "def-wangcs_cpu")
++}
+```
+
+Source:
+
+```diff
+diff --git a/Sources/SlurmMonitorCore/Model/AppSettings.swift b/Sources/SlurmMonitorCore/Model/AppSettings.swift
+index abcee36..668cae0 100644
+--- a/Sources/SlurmMonitorCore/Model/AppSettings.swift
++++ b/Sources/SlurmMonitorCore/Model/AppSettings.swift
+@@ -92,6 +92,39 @@ public struct ProjectGroupPairing: Codable, Equatable, Sendable {
+     }
+ }
+ 
++/// Slurm account names on Alliance clusters: a plain project group (`aip-wangcs`) or the group with a
++/// `_cpu`/`_gpu` suffix (`def-wangcs_gpu`), depending on the cluster.
++public enum SlurmAccount {
++    private static let suffixes = ["_cpu", "_gpu"]
++
++    /// `def-wangcs_gpu` → `def-wangcs`; a plain account is its own group.
++    public static func group(of account: String) -> String {
++        for suffix in suffixes where account.hasSuffix(suffix) {
++            return String(account.dropLast(suffix.count))
++        }
++        return account
++    }
++
++    /// The account to charge on `destination` for a job charged to `account` on `source`.
++    /// The group goes through `pairings`; the destination's associations decide plain or `_gpu`/`_cpu`
++    /// (`_gpu` when the job requests GPUs). When neither is known there, the source's naming style is kept.
++    public static func translate(
++        _ account: String,
++        from source: String,
++        to destination: String,
++        pairings: [ProjectGroupPairing],
++        destinationAccounts: [String],
++        usesGPUs: Bool
++    ) -> String {
++        let group = group(of: account)
++        let target = pairings.lazy.compactMap { $0.pairedGroup(for: group, from: source, to: destination) }.first ?? group
++        let suffixed = target + (usesGPUs ? "_gpu" : "_cpu")
++        if destinationAccounts.contains(suffixed) { return suffixed }
++        if destinationAccounts.contains(target) { return target }
++        return account == group ? target : suffixed
++    }
++}
++
+ /// Global application preferences persisted in `UserDefaults`.
+ public struct AppSettings: Codable, Equatable, Sendable {
+     private static let storageKey = "appSettings"
+diff --git a/Sources/SlurmMonitorCore/Resubmit/ResubmitEligibility.swift b/Sources/SlurmMonitorCore/Resubmit/ResubmitEligibility.swift
+index 380ea30..02b5923 100644
+--- a/Sources/SlurmMonitorCore/Resubmit/ResubmitEligibility.swift
++++ b/Sources/SlurmMonitorCore/Resubmit/ResubmitEligibility.swift
+@@ -47,6 +47,8 @@ public enum ResubmitEligibility {
+             for master in order {
+                 guard let tasks = groups[master], tasks.allSatisfy({ $0.state == .pending }) else { continue }
+                 guard !moves.contains(where: { $0.involves(clusterID: view.config.id, masterJobID: master) }) else { continue }
++                // A copy this app submitted keeps its tag after the move record is pruned, so it never moves twice.
++                guard !tasks.contains(where: { $0.comment?.contains(ResubmitMove.commentTagPrefix) == true }) else { continue }
+                 guard let submitted = tasks.compactMap(\.submitTime).min() else { continue }
+                 guard now.timeIntervalSince(submitted) >= waitInterval else { continue }
+                 result.append(
+diff --git a/Sources/SlurmMonitorCore/Resubmit/ResubmitModels.swift b/Sources/SlurmMonitorCore/Resubmit/ResubmitModels.swift
+index 406fc31..dc91e47 100644
+--- a/Sources/SlurmMonitorCore/Resubmit/ResubmitModels.swift
++++ b/Sources/SlurmMonitorCore/Resubmit/ResubmitModels.swift
+@@ -65,6 +65,8 @@ public struct ResubmitMove: Codable, Identifiable, Equatable, Sendable {
+     public var workDir: String?
+     /// Re-roots source paths onto the destination cluster's matching storage root; set once a destination is chosen.
+     public var pathMapping: PathMapping?
++    /// Slurm account for the copy on the destination (`SlurmAccount.translate`); `nil` keeps the submit line's own.
++    public var destinationAccount: String?
+     public var globusTaskID: String?
+     public var copyJobID: String?
+     public var loser: ResubmitSide?
+@@ -106,6 +108,7 @@ public struct ResubmitMove: Codable, Identifiable, Equatable, Sendable {
+         self.editRoot = nil
+         self.workDir = nil
+         self.pathMapping = nil
++        self.destinationAccount = nil
+         self.globusTaskID = nil
+         self.copyJobID = nil
+         self.loser = nil
+@@ -120,9 +123,12 @@ public struct ResubmitMove: Codable, Identifiable, Equatable, Sendable {
+         self.updatedAt = updatedAt ?? createdAt
+     }
+ 
++    /// Start of every `commentTag`; a pending job whose comment carries it is a copy and never moves again.
++    public static let commentTagPrefix = "smon-move:"
++
+     /// `sbatch --comment` value that tags the copy so a restart can find an already-accepted submission.
+     public var commentTag: String {
+-        "smon-move:\(id.uuidString.lowercased())"
++        "\(Self.commentTagPrefix)\(id.uuidString.lowercased())"
+     }
+ 
+     /// `true` when `jobID` on `clusterID` is this move's original or its copy (one-move rule).
+diff --git a/Sources/SlurmMonitorCore/Resubmit/ResubmitRemote.swift b/Sources/SlurmMonitorCore/Resubmit/ResubmitRemote.swift
+index 460be28..2bc90c7 100644
+--- a/Sources/SlurmMonitorCore/Resubmit/ResubmitRemote.swift
++++ b/Sources/SlurmMonitorCore/Resubmit/ResubmitRemote.swift
+@@ -127,12 +127,15 @@ public struct StorageRoot: Equatable, Sendable {
+     var prefixes: [String] { [path] + aliases }
+ }
+ 
+-/// Where a cluster keeps the user's files, found once per cluster over ssh.
++/// Where a cluster keeps the user's files, and which Slurm accounts the user may charge there, found once per cluster over ssh.
+ public struct StorageRoots: Equatable, Sendable {
+     public var roots: [StorageRoot]
++    /// The user's Slurm associations (`sacctmgr show assoc`), for example `def-pi_cpu` and `def-pi_gpu`; empty when unknown.
++    public var accounts: [String]
+ 
+-    public init(_ roots: [StorageRoot] = []) {
++    public init(_ roots: [StorageRoot] = [], accounts: [String] = []) {
+         self.roots = roots
++        self.accounts = accounts
+     }
+ 
+     public func root(forKey key: String) -> StorageRoot? {
+@@ -274,7 +277,7 @@ public enum ResubmitRemote {
+ 
+     // MARK: Storage roots
+ 
+-    /// Lists `key|path|readlink -f path` for home, scratch and the user's own project groups.
++    /// Lists `key|path|readlink -f path` for home, scratch and the user's own project groups, then the user's Slurm accounts.
+     /// Never lists `/project/*`: that holds every group on the cluster (17,935 directories, about a minute, on nibi).
+     public static func storageRootsScript() -> String {
+         #"""
+@@ -288,6 +291,8 @@ public enum ResubmitRemote {
+         for d in "$HOME"/projects/*; do
+           case "${d##*/}" in *[!0-9]*) emit "project/${d##*/}" "$d" ;; esac
+         done
++        echo '@@ACCOUNTS'
++        sacctmgr -n -P show assoc user="$USER" format=account 2>/dev/null
+         echo '@@END'
+         """#
+     }
+@@ -296,13 +301,20 @@ public enum ResubmitRemote {
+     public static func parseStorageRoots(_ output: String) -> StorageRoots? {
+         var order: [String] = []
+         var byKey: [String: StorageRoot] = [:]
++        var accounts: [String] = []
+         var inRoots = false
++        var inAccounts = false
+         var sawEnd = false
+ 
+         for raw in output.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
+             let line = raw.trimmingCharacters(in: .whitespaces)
+             if line == "@@ROOTS" { inRoots = true; continue }
+-            if line == "@@END" { sawEnd = true; continue }
++            if line == "@@ACCOUNTS" { inRoots = false; inAccounts = true; continue }
++            if line == "@@END" { sawEnd = true; inAccounts = false; continue }
++            if inAccounts {
++                if !line.isEmpty, !line.contains(where: \.isWhitespace), !accounts.contains(line) { accounts.append(line) }
++                continue
++            }
+             let fields = line.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+             guard inRoots, fields.count == 3, fields[1].hasPrefix("/") else { continue }
+             let key = fields[0]
+@@ -316,7 +328,7 @@ public enum ResubmitRemote {
+         }
+ 
+         guard sawEnd, byKey["home"] != nil else { return nil }
+-        return StorageRoots(order.compactMap { byKey[$0] })
++        return StorageRoots(order.compactMap { byKey[$0] }, accounts: accounts)
+     }
+ 
+     // MARK: Candidate probe
+@@ -623,14 +635,15 @@ public enum ResubmitPaths {
+         guard let command = SbatchCommandBuilder.buildResubmitPlan(for: [task]).commands.first?.command else {
+             return nil
+         }
+-        // Insert the tag just before the script so it overrides any `--comment` already in the submit line.
++        // Insert the tag (and the destination account) just before the script so they override the submit line's own.
+         let scriptToken = " " + ShellQuoting.singleQuote(scriptPath)
+         guard command.hasPrefix("'sbatch' '--parsable'"),
+               let scriptRange = command.range(of: scriptToken)
+         else {
+             return nil
+         }
++        let account = move.destinationAccount.map { " " + ShellQuoting.singleQuote("--account=\($0)") } ?? ""
+         let comment = " " + ShellQuoting.singleQuote("--comment=\(move.commentTag)")
+-        return String(command[..<scriptRange.lowerBound]) + comment + String(command[scriptRange.lowerBound...])
++        return String(command[..<scriptRange.lowerBound]) + account + comment + String(command[scriptRange.lowerBound...])
+     }
+ }
+diff --git a/Sources/SlurmMonitorCore/Resubmit/TargetPicker.swift b/Sources/SlurmMonitorCore/Resubmit/TargetPicker.swift
+index ac2e7bc..0f4e98f 100644
+--- a/Sources/SlurmMonitorCore/Resubmit/TargetPicker.swift
++++ b/Sources/SlurmMonitorCore/Resubmit/TargetPicker.swift
+@@ -37,6 +37,8 @@ public struct TargetSelection: Equatable, Sendable {
+     /// Slurm's estimated wait: `--test-only` start minus the cluster's own clock.
+     public var estimatedWait: TimeInterval
+     public var freeBytes: Double
++    /// The account the dry run charged on this cluster (`SlurmAccount.translate`), reused for the real submission.
++    public var account: String?
+ }
+ 
+ /// Why no cluster qualified, one readable line per candidate.
+@@ -161,10 +163,17 @@ public struct TargetPicker: Sendable {
+         }
+         let destinationPath = mapping.rewrite(request.sourcePath)
+ 
+-        // A job charged to a paired project group on the source is charged to its counterpart here.
++        // The job's account, in this cluster's naming: paired group, plain or `_gpu`/`_cpu` as its associations say.
+         var test = request.test
+-        if let account = test.account {
+-            test.account = pairedGroup(account, from: source.name, to: name, pairings: request.pairings) ?? account
++        test.account = test.account.map {
++            SlurmAccount.translate(
++                $0,
++                from: source.name,
++                to: name,
++                pairings: request.pairings,
++                destinationAccounts: roots.accounts,
++                usesGPUs: (test.gpus ?? 0) > 0
++            )
+         }
+         let script = ResubmitRemote.candidateProbeScript(destinationPath: destinationPath, request: test)
+         let output: String
+@@ -202,7 +211,8 @@ public struct TargetPicker: Sendable {
+                     destinationPath: destinationPath,
+                     mapping: mapping,
+                     estimatedWait: wait,
+-                    freeBytes: row.freeBytes
++                    freeBytes: row.freeBytes,
++                    account: test.account
+                 )
+             )
+         }
+diff --git a/Sources/SlurmMonitorCore/Slurm/SlurmModels.swift b/Sources/SlurmMonitorCore/Slurm/SlurmModels.swift
+index 4dd25d1..60bf5d3 100644
+--- a/Sources/SlurmMonitorCore/Slurm/SlurmModels.swift
++++ b/Sources/SlurmMonitorCore/Slurm/SlurmModels.swift
+@@ -70,6 +70,8 @@ public struct ActiveJob: Codable, Identifiable, Hashable, Sendable {
+     public var startTime: Date?
+     public var workDir: String?
+     public var estimatedStart: Date?
++    /// Slurm comment, read only when it carries a cross-cluster resubmission tag (`smon-move:<uuid>`).
++    public var comment: String?
+ 
+     public init(
+         id: String,
+@@ -87,7 +89,8 @@ public struct ActiveJob: Codable, Identifiable, Hashable, Sendable {
+         submitTime: Date? = nil,
+         startTime: Date? = nil,
+         workDir: String? = nil,
+-        estimatedStart: Date? = nil
++        estimatedStart: Date? = nil,
++        comment: String? = nil
+     ) {
+         self.id = id
+         self.name = name
+@@ -105,6 +108,7 @@ public struct ActiveJob: Codable, Identifiable, Hashable, Sendable {
+         self.startTime = startTime
+         self.workDir = workDir
+         self.estimatedStart = estimatedStart
++        self.comment = comment
+     }
+ }
+ 
+diff --git a/Sources/SlurmMonitorCore/Slurm/SlurmQuery.swift b/Sources/SlurmMonitorCore/Slurm/SlurmQuery.swift
+index 5b43b9a..63f6d7d 100644
+--- a/Sources/SlurmMonitorCore/Slurm/SlurmQuery.swift
++++ b/Sources/SlurmMonitorCore/Slurm/SlurmQuery.swift
+@@ -12,6 +12,7 @@ public enum SlurmQuery {
+         case preamble
+         case active
+         case start
++        case comment
+         case ended
+         case done
+     }
+@@ -26,6 +27,8 @@ public enum SlurmQuery {
+     squeue -u "$USER" -h -o '%i|%j|%T|%P|%a|%M|%l|%D|%C|%m|%b|%R|%V|%S|%Z' || echo "@@ERR squeue $?"
+     echo '@@START'
+     squeue -u "$USER" -h -t PD --start -o '%i|%S' 2>/dev/null || true
++    echo '@@COMMENT'
++    squeue -u "$USER" -h -t PD -o '%i|%k' 2>/dev/null | grep -F 'smon-move:' || true
+     echo '@@ENDED'
+     sacct -u "$USER" -X -n -P -S now-7days -o JobID,JobName,State,ExitCode,End,Elapsed 2>/dev/null || true
+     echo '@@DONE'
+@@ -37,6 +40,7 @@ public enum SlurmQuery {
+         var sawDone = false
+         var activeJobs: [ActiveJob] = []
+         var estimatedStarts: [String: Date] = [:]
++        var comments: [String: String] = [:]
+         var endedJobs: [EndedJob] = []
+ 
+         for rawLine in output.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
+@@ -55,6 +59,9 @@ public enum SlurmQuery {
+             case "@@START":
+                 section = .start
+                 continue
++            case "@@COMMENT":
++                section = .comment
++                continue
+             case "@@ENDED":
+                 section = .ended
+                 continue
+@@ -77,6 +84,11 @@ public enum SlurmQuery {
+                 if let (jobID, startDate) = parseStartRow(line), estimatedStarts[jobID] == nil {
+                     estimatedStarts[jobID] = startDate
+                 }
++            case .comment:
++                // Only comments carrying a resubmission tag are listed; the comment may itself contain `|`.
++                if let bar = line.firstIndex(of: "|") {
++                    comments[String(line[..<bar])] = String(line[line.index(after: bar)...])
++                }
+             case .ended:
+                 if let job = parseEndedRow(line), job.state.isTerminal {
+                     endedJobs.append(job)
+@@ -92,6 +104,7 @@ public enum SlurmQuery {
+             if let estimatedStart = estimatedStarts[activeJobs[index].id] {
+                 activeJobs[index].estimatedStart = estimatedStart
+             }
++            activeJobs[index].comment = comments[activeJobs[index].id]
+         }
+ 
+         return ClusterSnapshot(
+```
+
+Run `swt --filter 'ResubmitSettingsTests|ResubmitRemoteTests|TargetPickerTests|ResubmitEligibilityTests|SlurmQueryTests'`; expected after the source half: all pass (13, 52, 18, 13 and 10 tests).
 
 - [ ] **Step 1: Write the failing tests.** Create the shared test support `Tests/SlurmMonitorCoreTests/ResubmitRig.swift`:
 
@@ -4313,6 +4921,7 @@ final class ResubmitWorld: @unchecked Sendable {
         var scriptText = "#!/bin/bash\npython /project/def-pi/repo/train.py\n"
         var sourceRoots = "home|/home/tester|/home/tester\nproject/def-pi|/project/def-pi|/lustre/project/123"
         var destinationRoots = "home|/home/t/tester|/home/t/tester\nproject/def-pi|/project/def-pi|/lustre/project/456"
+        var destinationDisk = "/project (group def-pi)   100GB/1TB   10/1000k"
         var scancels: [String] = []
         var submitScripts: [String] = []
     }
@@ -4414,7 +5023,7 @@ final class ResubmitRig {
         destinationTransport = FakeTransport(runHandler: { script, _ in
             if script.contains("@@ROOTS") { return "@@ROOTS\n\(world.read(\.destinationRoots))\n@@END\n" }
             if script.contains("@@TESTONLY") {
-                return "@@NOW\n2026-12-05T10:00:00\n@@PATH\nCREATABLE\n@@DISK\n/project (group def-pi)   100GB/1TB   10/1000k\n@@TESTONLY\n\(world.read(\.testOnly))\n@@END\n"
+                return "@@NOW\n2026-12-05T10:00:00\n@@PATH\nCREATABLE\n@@DISK\n\(world.read(\.destinationDisk))\n@@TESTONLY\n\(world.read(\.testOnly))\n@@END\n"
             }
             if script.contains("mkdir -p") { return "@@OK\n@@END\n" }
             if script.contains("smon-move:") {
@@ -4630,7 +5239,7 @@ import Testing
 
     let move = try #require(coordinator.moves.first)
     #expect(move.step == .failed)
-    #expect(move.lastError == "nibi: no project/def-pi storage on this cluster")
+    #expect(move.lastError == "project group def-pi not found on nibi (add a pairing in Settings)")
     #expect(rig.globus.starts.isEmpty)
 }
 
@@ -4898,6 +5507,104 @@ import Testing
     #expect(rig.globus.starts.count == 1)
     #expect(coordinator.moves.first { $0.originalJobID == "100" }?.step == .transferring)
 }
+
+// MARK: Pairings, accounts, copies, persistence
+
+@MainActor
+@Test func pairingsFromSettingsReachThePickerAndTheSubmittedAccount() async throws {
+    let rig = ResubmitRig()
+    defer { rig.cleanUp() }
+    rig.world.set(\.destinationRoots, "home|/home/t/tester|\nproject/aip-pi|/project/aip-pi|\n@@ACCOUNTS\naip-pi")
+    rig.world.set(\.destinationDisk, "/project (project aip-pi)   100GB/1TB   10/1000k")
+    var job = rig.pendingArray()
+    job.account = "def-pi_gpu"
+    job.gpus = 4
+    let settings = AppSettings(
+        autoResubmitEnabled: true,
+        projectGroupPairings: [ProjectGroupPairing(["rorqual": "def-pi", "nibi": "aip-pi"])]
+    )
+    let coordinator = rig.makeCoordinator()
+
+    await coordinator.reconcile(clusters: rig.views(jobs: [job]), settings: settings)
+    rig.globus.taskResult = .success(.succeeded)
+    await coordinator.reconcile(clusters: rig.views(jobs: [job]), settings: settings)
+
+    let move = try #require(coordinator.moves.first)
+    #expect(move.step == .racing)
+    #expect(move.destinationAccount == "aip-pi")
+    #expect(rig.globus.starts.first?.destination.path == "/project/aip-pi/repo")
+    let probe = try #require(rig.destinationTransport.scripts.first { $0.contains("@@TESTONLY") })
+    #expect(probe.contains("'--account=aip-pi'"))
+    let submit = try #require(rig.world.read(\.submitScripts).first)
+    #expect(submit.contains("cd '/project/aip-pi/repo/run'"))
+    #expect(submit.contains("'--account=aip-pi' '--comment=smon-move:"))
+}
+
+@MainActor
+@Test func withoutThePairingTheSameJobFailsWithAHintToAddOne() async throws {
+    let rig = ResubmitRig()
+    defer { rig.cleanUp() }
+    rig.world.set(\.destinationRoots, "home|/home/t/tester|\nproject/aip-pi|/project/aip-pi|\n@@ACCOUNTS\naip-pi")
+    let coordinator = rig.makeCoordinator()
+
+    await coordinator.reconcile(clusters: rig.views(), settings: resubmitOn)
+
+    #expect(coordinator.moves.first?.lastError == "project group def-pi not found on nibi (add a pairing in Settings)")
+    #expect(rig.notes.items.map(\.title) == ["Resubmission failed"])
+}
+
+@MainActor
+@Test func aCopyWhoseMoveRecordWasPrunedIsNotMovedAgain() async {
+    let rig = ResubmitRig()
+    defer { rig.cleanUp() }
+    var copy = rig.pendingArray()
+    copy.comment = "smon-move:3f0c2b1e-0000-4000-8000-000000000000"
+    let coordinator = rig.makeCoordinator()
+
+    await coordinator.reconcile(clusters: rig.views(jobs: [copy]), settings: resubmitOn)
+
+    #expect(coordinator.moves.isEmpty)
+    #expect(rig.sourceTransport.scripts.isEmpty)
+}
+
+private final class Seen: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: [[ResubmitMove]] = []
+
+    var snapshots: [[ResubmitMove]] {
+        lock.lock()
+        defer { lock.unlock() }
+        return stored
+    }
+
+    func record(_ moves: [ResubmitMove]) {
+        lock.lock()
+        stored.append(moves)
+        lock.unlock()
+    }
+}
+
+@MainActor
+@Test func theMoveIsOnDiskBeforeTheSlowPickStarts() async throws {
+    let rig = ResubmitRig()
+    defer { rig.cleanUp() }
+    let store = rig.store
+    let seen = Seen()
+    let probe = try #require(rig.destinationTransport.runHandler)
+    rig.destinationTransport.runHandler = { script, timeout in
+        if script.contains("@@TESTONLY") { seen.record((try? store.load().moves) ?? []) }
+        return try await probe(script, timeout)
+    }
+    let views = rig.views()
+    let coordinator = rig.makeCoordinator()
+
+    await coordinator.reconcile(clusters: views, settings: resubmitOn)
+
+    let onDisk = try #require(seen.snapshots.first)
+    #expect(onDisk.map(\.step) == [.picking])
+    // A restarted app (or a second tick) reading that file would not start the same move again.
+    #expect(ResubmitEligibility.eligibleJobs(clusters: views, moves: onDisk, waitInterval: 0, now: rig.clock.now).isEmpty)
+}
 ```
 
 - [ ] **Step 2: Run to verify it fails.**
@@ -5152,7 +5859,8 @@ public final class ResubmitCoordinator: ObservableObject {
                 sourceRoots: sourceRoots,
                 repoBytes: probe.bytes,
                 repoFiles: probe.fileCount,
-                test: TestOnlyRequest(job: representative)
+                test: TestOnlyRequest(job: representative),
+                pairings: settings.projectGroupPairings
             ),
             source: source.config,
             clusters: clusters
@@ -5175,6 +5883,7 @@ public final class ResubmitCoordinator: ObservableObject {
             $0.destinationClusterID = selection.cluster.id
             $0.destinationClusterName = selection.cluster.name
             $0.pathMapping = selection.mapping
+            $0.destinationAccount = selection.account
             if !warnings.isEmpty {
                 $0.warning = "Script paths are not rewritten; these may not exist on \(selection.cluster.name): " + warnings.joined(separator: ", ")
             }
@@ -5375,13 +6084,13 @@ Why this shape: one `update(_:_:)` helper stamps `updatedAt` and persists after 
 ```bash
 swt --filter ResubmitCoordinatorTests
 ```
-Expected: `Test run with 21 tests in 0 suites passed`.
+Expected: `Test run with 25 tests in 0 suites passed` (the plan's 21 plus the pairing, hint, tagged-copy and on-disk-before-pick tests).
 
 - [ ] **Step 5: Commit.**
 
 
 ```bash
-cd "$WT" && git add Sources/SlurmMonitorCore/Resubmit/ResubmitCoordinator.swift Tests/SlurmMonitorCoreTests/ResubmitRig.swift Tests/SlurmMonitorCoreTests/ResubmitCoordinatorTests.swift \
+cd "$WT" && git add Sources Tests/SlurmMonitorCoreTests docs/superpowers/plans \
   && git commit -m "feat(resubmit): coordinator pipeline from inspection to the submitted copy"
 ```
 

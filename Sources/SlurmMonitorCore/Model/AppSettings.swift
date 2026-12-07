@@ -92,6 +92,39 @@ public struct ProjectGroupPairing: Codable, Equatable, Sendable {
     }
 }
 
+/// Slurm account names on Alliance clusters: a plain project group (`aip-wangcs`) or the group with a
+/// `_cpu`/`_gpu` suffix (`def-wangcs_gpu`), depending on the cluster.
+public enum SlurmAccount {
+    private static let suffixes = ["_cpu", "_gpu"]
+
+    /// `def-wangcs_gpu` → `def-wangcs`; a plain account is its own group.
+    public static func group(of account: String) -> String {
+        for suffix in suffixes where account.hasSuffix(suffix) {
+            return String(account.dropLast(suffix.count))
+        }
+        return account
+    }
+
+    /// The account to charge on `destination` for a job charged to `account` on `source`.
+    /// The group goes through `pairings`; the destination's associations decide plain or `_gpu`/`_cpu`
+    /// (`_gpu` when the job requests GPUs). When neither is known there, the source's naming style is kept.
+    public static func translate(
+        _ account: String,
+        from source: String,
+        to destination: String,
+        pairings: [ProjectGroupPairing],
+        destinationAccounts: [String],
+        usesGPUs: Bool
+    ) -> String {
+        let group = group(of: account)
+        let target = pairings.lazy.compactMap { $0.pairedGroup(for: group, from: source, to: destination) }.first ?? group
+        let suffixed = target + (usesGPUs ? "_gpu" : "_cpu")
+        if destinationAccounts.contains(suffixed) { return suffixed }
+        if destinationAccounts.contains(target) { return target }
+        return account == group ? target : suffixed
+    }
+}
+
 /// Global application preferences persisted in `UserDefaults`.
 public struct AppSettings: Codable, Equatable, Sendable {
     private static let storageKey = "appSettings"

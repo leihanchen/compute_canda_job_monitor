@@ -13,6 +13,7 @@ private struct Candidate {
     var disk = "/project (group def-pi)   100GB/1TB   10/1000k"
     var testOnly = "sbatch: Job 1 to start at 2026-12-05T12:00:00 using 1 processors on nodes n1 in partition p"
     var roots = "home|/home/t/tester|\nproject/def-pi|/project/def-pi|"
+    var accounts = ""
 }
 
 private func probeOutput(_ candidate: Candidate) -> String {
@@ -50,7 +51,7 @@ private func rig(_ candidates: [Candidate], collections: [String: String]? = nil
         )
         views.append(ClusterView(config: config, status: candidate.status))
         let output = probeOutput(candidate)
-        let roots = "@@ROOTS\n\(candidate.roots)\n@@END\n"
+        let roots = "@@ROOTS\n\(candidate.roots)\n@@ACCOUNTS\n\(candidate.accounts)\n@@END\n"
         let transport = FakeTransport(runHandler: { script, _ in script.contains("@@ROOTS") ? roots : output })
         transports[config.id] = transport
         byName[candidate.name] = transport
@@ -253,7 +254,11 @@ private func pickRequest(account: String? = nil, pairings: [ProjectGroupPairing]
 
 // MARK: Captured samples (nibi source, tamia candidate)
 
-private func tamiaRig(pairings: [ProjectGroupPairing], repoBytes: Int64) throws -> (rig: Rig, request: PickRequest) {
+private func tamiaRig(
+    pairings: [ProjectGroupPairing],
+    repoBytes: Int64,
+    test: TestOnlyRequest = TestOnlyRequest()
+) throws -> (rig: Rig, request: PickRequest) {
     let nibiRoots = try #require(ResubmitRemote.parseStorageRoots(try ResubmitFixture.text("storage-roots-nibi.txt")))
     let roots = try ResubmitFixture.text("storage-roots-tamia.txt")
     let probe = try ResubmitFixture.text("candidate-probe.txt")
@@ -266,7 +271,7 @@ private func tamiaRig(pairings: [ProjectGroupPairing], repoBytes: Int64) throws 
     )
     let request = PickRequest(
         sourcePath: "/project/def-pi/repo", sourceRoots: nibiRoots, repoBytes: repoBytes, repoFiles: 100,
-        test: TestOnlyRequest(), pairings: pairings
+        test: test, pairings: pairings
     )
     let views = [ClusterView(config: nibi, status: .live), ClusterView(config: tamia, status: .live)]
     return (Rig(views: views, picker: picker, source: nibi, transports: ["tamia": transport]), request)
@@ -302,4 +307,40 @@ private func tamiaRig(pairings: [ProjectGroupPairing], repoBytes: Int64) throws 
     let result = await rig.picker.pick(request: request, source: rig.source, clusters: rig.views)
 
     #expect(result.failureValue?.reasons == ["tamia: not enough free space"])
+}
+
+@Test func fixtureNibiGPUAccountIsChargedToThePairedTamiaAccount() async throws {
+    let (rig, request) = try tamiaRig(
+        pairings: [ProjectGroupPairing(["nibi": "def-pi", "tamia": "aip-pi"])],
+        repoBytes: 1_000_000,
+        test: TestOnlyRequest(account: "def-pi_gpu", gpus: 4)
+    )
+    let transport = try #require(rig.transports["tamia"])
+
+    let selection = try await rig.picker.pick(request: request, source: rig.source, clusters: rig.views).get()
+
+    #expect(selection.account == "aip-pi")
+    #expect(try #require(transport.scripts.first { !$0.contains("@@ROOTS") }).contains("'--account=aip-pi'"))
+}
+
+// MARK: Account naming per cluster
+
+private let suffixedRoots = "home|/home/t/tester|\nproject/def-wangcs|/project/def-wangcs|"
+private let toSuffixed = [ProjectGroupPairing(["source": "aip-wangcs", "alpha": "def-wangcs"])]
+
+private func plainAccountRequest(gpus: Int?) -> PickRequest {
+    PickRequest(
+        sourcePath: "/home/tester/repo", sourceRoots: sourceRoots, repoBytes: 1_000_000, repoFiles: 100,
+        test: TestOnlyRequest(account: "aip-wangcs", gpus: gpus), pairings: toSuffixed
+    )
+}
+
+@Test func pickerChargesTheGPUAccountWhenTheDestinationSplitsAccountsByResource() async throws {
+    let rig = rig([Candidate(name: "alpha", disk: "/home (user tester)   1GB/50GB   10/500k", roots: suffixedRoots, accounts: "def-wangcs_cpu\ndef-wangcs_gpu")])
+
+    let gpu = try await rig.picker.pick(request: plainAccountRequest(gpus: 2), source: rig.source, clusters: rig.views).get()
+    let cpu = try await rig.picker.pick(request: plainAccountRequest(gpus: nil), source: rig.source, clusters: rig.views).get()
+
+    #expect(gpu.account == "def-wangcs_gpu")
+    #expect(cpu.account == "def-wangcs_cpu")
 }

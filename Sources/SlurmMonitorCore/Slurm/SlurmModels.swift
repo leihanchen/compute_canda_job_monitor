@@ -70,6 +70,8 @@ public struct ActiveJob: Codable, Identifiable, Hashable, Sendable {
     public var startTime: Date?
     public var workDir: String?
     public var estimatedStart: Date?
+    /// Slurm comment, read only when it carries a cross-cluster resubmission tag (`smon-move:<uuid>`).
+    public var comment: String?
 
     public init(
         id: String,
@@ -87,7 +89,8 @@ public struct ActiveJob: Codable, Identifiable, Hashable, Sendable {
         submitTime: Date? = nil,
         startTime: Date? = nil,
         workDir: String? = nil,
-        estimatedStart: Date? = nil
+        estimatedStart: Date? = nil,
+        comment: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -105,6 +108,7 @@ public struct ActiveJob: Codable, Identifiable, Hashable, Sendable {
         self.startTime = startTime
         self.workDir = workDir
         self.estimatedStart = estimatedStart
+        self.comment = comment
     }
 }
 

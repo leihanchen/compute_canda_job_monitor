@@ -92,6 +92,13 @@ private func eligible(_ views: [ClusterView], moves: [ResubmitMove] = [], hours:
     #expect(eligible([source, destination]).map(\.masterJobID).sorted() == ["100", "555"])
 }
 
+@Test func aCopyTaggedByAnEarlierMoveIsNeverMovedAgainEvenWithoutItsRecord() {
+    var copy = job("555_[0-99%10]")
+    copy.comment = "smon-move:3f0c2b1e-0000-4000-8000-000000000000"
+
+    #expect(eligible([view(jobs: [copy, job("556")])]).map(\.masterJobID) == ["556"])
+}
+
 @Test func tasksOfReturnsEveryRowOfTheMasterJob() {
     let cluster = view(jobs: [job("7_1"), job("7_2"), job("8")])
 

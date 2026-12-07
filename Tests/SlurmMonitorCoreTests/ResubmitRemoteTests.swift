@@ -296,6 +296,26 @@ private func pendingMove() -> ResubmitMove {
     #expect(userComment.lowerBound < ourComment.lowerBound)
 }
 
+@Test func submitCommandChargesTheDestinationAccountAfterTheUserFlags() throws {
+    var move = pendingMove()
+    move.submitLine = "sbatch -J train --account=def-wangcs_gpu --array=0-99%10 /project/def-pi/repo/train.slurm --lr 1e-4"
+    move.destinationAccount = "aip-wangcs"
+
+    let command = try #require(ResubmitPaths.submitCommand(for: move))
+
+    // sbatch keeps the last `--account`, and a command-line flag beats `#SBATCH --account` in the script.
+    #expect(command.contains("'--account=aip-wangcs' '--comment=smon-move:\(move.id.uuidString.lowercased())' '/project/def-pi/repo/train.slurm'"))
+    let userAccount = try #require(command.range(of: "'--account=def-wangcs_gpu'"))
+    let ourAccount = try #require(command.range(of: "'--account=aip-wangcs'"))
+    #expect(userAccount.lowerBound < ourAccount.lowerBound)
+}
+
+@Test func submitCommandLeavesTheAccountAloneWhenNoneWasChosen() throws {
+    let command = try #require(ResubmitPaths.submitCommand(for: pendingMove()))
+
+    #expect(!command.contains("--account"))
+}
+
 @Test func submitCommandOmitsArrayForAPlainJob() throws {
     var move = pendingMove()
     move.arrayRange = nil
@@ -627,6 +647,27 @@ private func pairedMapping(
     #expect(
         ResubmitPaths.mapping(for: "/project/def-pi/repo", from: nibi, to: tamia) == .failure(.missingOnDestination("project/def-pi"))
     )
+}
+
+@Test func fixtureStorageRootsListTheUsersSlurmAccounts() throws {
+    let nibi = try #require(ResubmitRemote.parseStorageRoots(try ResubmitFixture.text("storage-roots-nibi.txt")))
+    let tamia = try #require(ResubmitRemote.parseStorageRoots(try ResubmitFixture.text("storage-roots-tamia.txt")))
+
+    #expect(nibi.accounts == ["def-pi_cpu", "def-pi_gpu"])
+    #expect(tamia.accounts == ["aip-pi"])
+}
+
+@Test func storageRootsAccountsSkipBlankAndErrorLines() throws {
+    let output = "@@ROOTS\nhome|/home/tester|\n@@ACCOUNTS\n\ndef-pi_cpu\nsacctmgr: error: Problem talking to the database\ndef-pi_cpu\n@@END\n"
+
+    let roots = try #require(ResubmitRemote.parseStorageRoots(output))
+
+    #expect(roots.accounts == ["def-pi_cpu"])
+    #expect(roots.roots.map(\.key) == ["home"])
+}
+
+@Test func storageRootsScriptAsksSlurmForTheUsersAssociations() {
+    #expect(ResubmitRemote.storageRootsScript().contains(#"sacctmgr -n -P show assoc user="$USER" format=account"#))
 }
 
 @Test func storageRootsScriptNeverScansTheClusterWideProjectDirectory() {

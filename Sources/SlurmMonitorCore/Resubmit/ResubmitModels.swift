@@ -65,6 +65,8 @@ public struct ResubmitMove: Codable, Identifiable, Equatable, Sendable {
     public var workDir: String?
     /// Re-roots source paths onto the destination cluster's matching storage root; set once a destination is chosen.
     public var pathMapping: PathMapping?
+    /// Slurm account for the copy on the destination (`SlurmAccount.translate`); `nil` keeps the submit line's own.
+    public var destinationAccount: String?
     public var globusTaskID: String?
     public var copyJobID: String?
     public var loser: ResubmitSide?
@@ -106,6 +108,7 @@ public struct ResubmitMove: Codable, Identifiable, Equatable, Sendable {
         self.editRoot = nil
         self.workDir = nil
         self.pathMapping = nil
+        self.destinationAccount = nil
         self.globusTaskID = nil
         self.copyJobID = nil
         self.loser = nil
@@ -120,9 +123,12 @@ public struct ResubmitMove: Codable, Identifiable, Equatable, Sendable {
         self.updatedAt = updatedAt ?? createdAt
     }
 
+    /// Start of every `commentTag`; a pending job whose comment carries it is a copy and never moves again.
+    public static let commentTagPrefix = "smon-move:"
+
     /// `sbatch --comment` value that tags the copy so a restart can find an already-accepted submission.
     public var commentTag: String {
-        "smon-move:\(id.uuidString.lowercased())"
+        "\(Self.commentTagPrefix)\(id.uuidString.lowercased())"
     }
 
     /// `true` when `jobID` on `clusterID` is this move's original or its copy (one-move rule).

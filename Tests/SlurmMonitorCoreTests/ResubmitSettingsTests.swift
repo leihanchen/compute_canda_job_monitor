@@ -71,3 +71,52 @@ import Testing
     #expect(pairing.pairedGroup(for: "def-other", from: "nibi", to: "tamia") == nil)
     #expect(pairing.pairedGroup(for: "def-wangcs", from: "nibi", to: "rorqual") == nil)
 }
+
+// MARK: Slurm account translation
+
+private let wangcs = [ProjectGroupPairing(["nibi": "def-wangcs", "tamia": "aip-wangcs"])]
+private let nibiAccounts = ["def-wangcs_cpu", "def-wangcs_gpu"]
+private let tamiaAccounts = ["aip-wangcs"]
+
+@Test func slurmAccountGroupDropsTheCPUOrGPUSuffix() {
+    #expect(SlurmAccount.group(of: "def-wangcs_gpu") == "def-wangcs")
+    #expect(SlurmAccount.group(of: "def-wangcs_cpu") == "def-wangcs")
+    #expect(SlurmAccount.group(of: "aip-wangcs") == "aip-wangcs")
+    #expect(SlurmAccount.group(of: "rrg-x_gpux") == "rrg-x_gpux")
+}
+
+@Test func aSuffixedAccountMapsToThePairedPlainAccount() {
+    for account in nibiAccounts {
+        #expect(
+            SlurmAccount.translate(account, from: "nibi", to: "tamia", pairings: wangcs, destinationAccounts: tamiaAccounts, usesGPUs: true)
+                == "aip-wangcs"
+        )
+    }
+}
+
+@Test func aPlainAccountPicksTheGPUOrCPUAccountTheDestinationHas() {
+    #expect(
+        SlurmAccount.translate("aip-wangcs", from: "tamia", to: "nibi", pairings: wangcs, destinationAccounts: nibiAccounts, usesGPUs: true)
+            == "def-wangcs_gpu"
+    )
+    #expect(
+        SlurmAccount.translate("aip-wangcs", from: "tamia", to: "nibi", pairings: wangcs, destinationAccounts: nibiAccounts, usesGPUs: false)
+            == "def-wangcs_cpu"
+    )
+}
+
+@Test func withoutAPairingTheGroupStaysAndOnlyTheSuffixFollowsTheDestination() {
+    #expect(
+        SlurmAccount.translate("def-wangcs_cpu", from: "nibi", to: "rorqual", pairings: [], destinationAccounts: nibiAccounts, usesGPUs: true)
+            == "def-wangcs_gpu"
+    )
+    #expect(
+        SlurmAccount.translate("def-wangcs_gpu", from: "nibi", to: "other", pairings: [], destinationAccounts: ["def-wangcs"], usesGPUs: true)
+            == "def-wangcs"
+    )
+}
+
+@Test func unknownDestinationAccountsKeepTheSourcesNamingStyle() {
+    #expect(SlurmAccount.translate("def-wangcs_cpu", from: "nibi", to: "tamia", pairings: wangcs, destinationAccounts: [], usesGPUs: true) == "aip-wangcs_gpu")
+    #expect(SlurmAccount.translate("aip-wangcs", from: "tamia", to: "nibi", pairings: wangcs, destinationAccounts: [], usesGPUs: true) == "def-wangcs")
+}

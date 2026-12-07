@@ -47,6 +47,8 @@ public enum ResubmitEligibility {
             for master in order {
                 guard let tasks = groups[master], tasks.allSatisfy({ $0.state == .pending }) else { continue }
                 guard !moves.contains(where: { $0.involves(clusterID: view.config.id, masterJobID: master) }) else { continue }
+                // A copy this app submitted keeps its tag after the move record is pruned, so it never moves twice.
+                guard !tasks.contains(where: { $0.comment?.contains(ResubmitMove.commentTagPrefix) == true }) else { continue }
                 guard let submitted = tasks.compactMap(\.submitTime).min() else { continue }
                 guard now.timeIntervalSince(submitted) >= waitInterval else { continue }
                 result.append(
