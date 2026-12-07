@@ -22,10 +22,10 @@ Slurm Monitor logs in **once per cluster**, keeps that authenticated SSH connect
 - **Menu-bar summary:** `▶ 5  ⏸ 3` (running / pending across all clusters), with an orange dot when some data is stale.
 - **Floating panel** (Zest-style), resizable from the bottom-right grip:
   - **Overview:** totals and GPUs in use, *Ending soon*, *Waiting* (reason + estimated start), *Recently ended (last 3)* with final state, and a cluster status grid.
-  - **Jobs:** every queued/running job grouped by cluster, with time bars, resources and expandable details.
+  - **Jobs:** every queued/running job grouped by cluster, with time bars, resources and expandable details, plus **Cancel job** and (when automatic resubmission is off) **Move to…**.
   - **Debug:** failed-job debugging sessions (Codex or Grok Build on the cluster), live runner stage progress, root-cause summaries, unified diffs, one-click **Revert Fix**, collapsible **History**, and **Recent ended failures (7d)** with manual **Debug…**.
   - **Clusters:** connection status, error hints, **Log in**, edit/remove, add cluster.
-- **Read-only by default:** monitoring never cancels, holds, or modifies jobs unless you explicitly click **Debug…** or enable **Automatic debugging**.
+- **Read-only by default:** refresh and login never cancel, hold, or submit jobs. Anything that does (**Debug…**, **Cancel job**, **Move to…**, **Cancel move**, **Automatic debugging**, or **Automatic job resubmission**) only runs when you click it or turn the setting on.
 - **One shared connection per cluster:** reuses your existing `ControlMaster` sockets if you have them, so a login in Terminal or in the app saves a login in the other.
 - **Keep-alive:** SSH keep-alives every 30 s, a background refresh every 5 min, and an optional *Stay awake while plugged in* mode.
 - **Built-in Alliance presets:** nibi, fir, narval, rorqual, trillium, trillium-gpu, tamia, killarney. Any other Slurm cluster reachable over SSH works too.
@@ -162,6 +162,16 @@ Panel size: drag the grip in the bottom-right corner; double-click it to reset.
 | Allow unsandboxed Codex on restricted clusters | Off | Runs Codex without its `workspace-write` sandbox if a cluster kernel blocks unprivileged Landlock/namespaces. |
 | Send summary email | Off | Optional. Sends a round summary directly from the cluster login node via SMTP (works even while your Mac sleeps, with a local macOS fallback). Enter recipient email plus SMTP **Host**, **Port** (`587` STARTTLS or `465` SSL/TLS), **Security**, **Username**, **Password** (app password), and optional **From address**, then click **Save** (use **Send Test Email** to verify, or **Edit** on the saved card to update). |
 
+### Cross-cluster resubmission
+
+| Setting | Default | What it does |
+|---|---|---|
+| Automatic job resubmission | Off | When a pending job has waited longer than **Wait before moving**, copies its repository to another logged-in cluster with Globus and submits the same job there. Both stay queued; the first to start wins and the other is cancelled. |
+| Wait before moving | 24 hours | 12, 18, 24, 36 or 48 hours. The picker is editable only while automatic resubmission is on; the saved value still gates **Move to…**. Overridden by `SLURM_MONITOR_RESUBMIT_WAIT_SECONDS` when that is set. |
+| Project group pairing | (empty) | One line per allocation, such as `nibi=def-wangcs, tamia=aip-wangcs` (at least two `cluster=group` entries). Maps `/project/<group>` paths and the copy's `--account`. A `_cpu` or `_gpu` suffix is added or dropped to match the destination's associations. |
+| Email me when a resubmission fails | Off | Optional. Uses the address and SMTP settings from Auto-Debug (save those first). |
+| Globus | — | **Sign in** runs `globus login`. Collection IDs are read from `~/.slurm-monitor/globus-collections.json` (not stored in Settings). |
+
 ## Files
 
 | Path | Contents |
@@ -172,6 +182,8 @@ Panel size: drag the grip in the bottom-right corner; double-click it to reset.
 | `~/.slurm-monitor/cm-*` | App-owned connection sockets (when you don't already have a `ControlPath`) |
 | `~/.slurm-monitor/debug-sessions.json` | Saved debug sessions, history, and shared per-script agent session IDs |
 | `~/.slurm-monitor/smtp-secret` | Optional SMTP password (`0600` permissions on your Mac; copied ephemerally per round and deleted on the cluster after sending) |
+| `~/.slurm-monitor/globus-collections.json` | Cluster name → Globus collection ID for cross-cluster moves (you create this file; it is not in git) |
+| `~/.slurm-monitor/resubmit-moves.json` | In-progress and recent cross-cluster move records |
 | `~/.slurm-monitor-agent/` *(on cluster)* | Remote round state, workspace locks, pre-edit backups, diffs, and detached runner logs |
 
 To reset the app completely: quit it and delete `~/.slurm-monitor`.
@@ -198,19 +210,63 @@ To reset the app completely: quit it and delete `~/.slurm-monitor`.
 
 ## Cross-cluster resubmission (optional, off by default)
 
-When a job stays pending longer than the wait you pick in **Settings → Cross-cluster resubmission** (12–48 hours), Slurm Monitor copies the job's repository to the other logged-in cluster that should start it soonest, submits the same job there, and cancels whichever copy is still waiting once the other starts.
+When a pending job has waited longer than **Wait before moving** in **Settings (⚙) → Cross-cluster resubmission** (12, 18, 24, 36 or 48 hours; default **24 hours**), Slurm Monitor can copy the job's repository to another cluster with Globus, submit the same job there, and keep both queued until one starts. The first to start wins; the still-waiting side is cancelled. Automatic mode is off until you turn on **Automatic job resubmission**. You can also start a move by hand with **Move to…**.
 
-Requirements: the [Globus CLI](https://docs.globus.org/cli/) on your Mac, `globus login` once (Settings has a **Sign in** button), and a file `~/.slurm-monitor/globus-collections.json` that maps cluster names to Globus collection IDs:
+Moves only run while the app is open and your Mac is awake. Only the job's repository (or script folder) is copied, to the matching home, project, or scratch folder on the destination (re-rooted for that cluster, so `/home/leihan/x` becomes `/home/l/leihan/x` where home differs). A repository outside those locations is not resubmitted. Existing destination files are never deleted. Array jobs are moved as a whole.
 
-    {"collections": {"rorqual": "<collection-uuid>", "nibi": "<collection-uuid>"}}
+### Prerequisites
 
-Only the job's repository (or script folder) is copied, to the matching folder on the destination (the same home, project or scratch location, re-rooted for that cluster, so `/home/leihan/x` becomes `/home/l/leihan/x` where home differs; a repository outside those locations is not resubmitted), and existing destination files are never deleted. Moves only run while the app is open and your Mac is awake. To test with a short wait, launch the app with `SLURM_MONITOR_RESUBMIT_WAIT_SECONDS=60`.
+- The [Globus CLI](https://docs.globus.org/cli/) on your Mac, and **Sign in** once under **Settings (⚙) → Cross-cluster resubmission** (`globus login`).
+- A file `~/.slurm-monitor/globus-collections.json` that maps cluster names to Globus collection IDs:
 
-Each job card in the Jobs tab has **Cancel job**, enabled only while that cluster is live (greyed with "— not logged in" otherwise). It asks for confirmation, then runs `scancel` on exactly the id shown on the card (so an array subset such as `27766987_[3-5]` cancels only those tasks). If the job belongs to an active move, the move is cleaned up first so a copy on another cluster is not left behind.
+      {"collections": {"rorqual": "<collection-uuid>", "nibi": "<collection-uuid>"}}
 
-With **Automatic job resubmission** off, each pending job in the Jobs tab has a **Move to…** menu that lists the other clusters (greyed out with a reason when one is not logged in or has no Globus collection ID). The menu stays greyed, with a caption such as `Move available after 12h pending (≈3h left)`, until the job has been pending for the same wait as automatic resubmission (the Settings interval, or `SLURM_MONITOR_RESUBMIT_WAIT_SECONDS` when that is set). A job with a `--dependency` (or an squeue reason of Dependency) cannot be moved, automatically or by hand, because job ids are cluster-local; the menu shows "has a dependency". Picking a cluster then asks for confirmation and runs the same pipeline to that cluster only: free space and file count are still checked and the move fails with a message if there is not enough room. The source `--partition` is dropped so the destination can pick its own. The menu is hidden while automatic resubmission is on, and for jobs that already have a move; a failed or cancelled move can be retried, and a failed move's red badge has a **Dismiss** that only removes the local record, except when a copy was submitted and the original is still queued or running (Dismiss is hidden and the badge says the copy is still queued, so the one-move lock stays). **Clear finished moves** at the top of the Jobs tab drops every other failed, cancelled, or completed move badge at once (local store only; in-flight moves, and those locked records, are kept).
+- Both the source cluster and the destination logged in (**●** live) in the app.
+- If the same allocation uses a different project group on each cluster, a **Project group pairing** such as `nibi=def-wangcs, tamia=aip-wangcs`. Without it, a project repository is skipped on a cluster that does not have that group.
 
-If the same allocation has a different project group on each cluster (for example `def-pi` on nibi and `aip-pi` on tamia), add a pairing such as `nibi=def-pi, tamia=aip-pi` under **Project group pairing** in Settings. The pairing maps `/project/<group>` paths and the copy's `--account` (a `_cpu`/`_gpu` suffix is added or dropped to match the destination's accounts). Copies are tagged with the job comment `smon-move:<id>` and are never moved again; in-progress moves are saved to `~/.slurm-monitor/resubmit-moves.json`.
+### Automatic resubmission
+
+With **Automatic job resubmission** on and Globus signed in, each refresh considers pending jobs that have waited long enough (from the earliest task `submitTime`). A destination must be enabled and live, have a collection ID, have enough `diskusage_report` headroom for the repository (about 1 GiB and 1,000 files of margin), and accept an `sbatch --test-only` dry run. Among those, the app picks the earliest estimated start (then more free space, then cluster name). The copy is tagged `--comment=smon-move:<uuid>` and is never moved again, even after the local record is gone.
+
+Turning the toggle off stops *new* automatic moves. In-flight moves already in the store still advance (transfer, submit, race, cancel the loser) until they finish or you **Cancel move**.
+
+Any move record for a job blocks another automatic move of that job (the one-move lock). In-progress and recent records are saved in `~/.slurm-monitor/resubmit-moves.json`.
+
+### Move to…
+
+Shown on a pending job in the **Jobs** tab only while **Automatic job resubmission** is off, and hidden if the job already has an active or finished move (a failed or cancelled move with no copy can be retried). The menu lists your other enabled clusters; a cluster that is not live is greyed with "not logged in", and one with no collection ID with "no Globus collection configured".
+
+The menu stays greyed until the same wait as automatic mode has elapsed, with a caption such as `Move available after 24h pending (≈3h left)`. (`SLURM_MONITOR_RESUBMIT_WAIT_SECONDS` overrides that wait when set; see below. The **Wait before moving** picker itself is only editable while automatic resubmission is on, but the saved value still applies.) If the job has a dependency, the caption is "has a dependency" instead.
+
+Picking a cluster asks for confirmation: the repository is copied to that cluster with Globus and a real job is submitted there; the original stays queued, and whichever starts first wins (the other is cancelled). The same path mapping, account translation, dry run, and headroom checks still apply.
+
+### Eligibility and limitations
+
+- Only pending jobs on a live, enabled cluster, after the wait, with no existing move record (except a retrievable failed or cancelled one with no copy).
+- Jobs with `--dependency` or `-d`, or an squeue/scontrol reason of Dependency, cannot be moved automatically or by hand (job ids are cluster-local). The menu shows "has a dependency".
+- The source `--partition` / `-p` is dropped on the destination so that cluster can choose its own.
+- GPU type strings such as `--gpus-per-node=h100:4` are passed through untranslated on the real submit (the dry run only sends `--gpus=<count>`), so the destination may reject the job or place it on the wrong GPU type.
+- rorqual has not been verified live.
+
+### Cancel job
+
+Every unfinished job card (pending, running, or completing) in the **Jobs** tab has **Cancel job**, in the same compact caption style as the move line. It is enabled only while that cluster is live; otherwise it is greyed with "— not logged in". Clicking asks `Cancel <jobid> on <cluster>?`, with destructive **Cancel job** and **Keep**. Confirming runs `scancel` on exactly the id shown on the card (an array subset such as `27766987_[3-5]` cancels only those tasks). If the card belongs to an in-flight move, the move is cleaned up first (including a pending copy on the other cluster), then this job is cancelled. Errors show as red text on the row; success triggers a refresh.
+
+### Dismiss and Clear finished moves
+
+A failed-move badge has **Dismiss**, which only removes that local record (no `scancel` or Globus call). If the record has a copy job id and the original is still pending or running, Dismiss is hidden and the badge says "Can't dismiss: the copy is still queued", so the one-move lock stays.
+
+When at least one finished record is safe to drop, **Clear finished moves** appears at the top of the **Jobs** tab and removes every failed, cancelled, or completed record that is not still locking a living original. In-flight moves are left alone. Local store only.
+
+### Testing with a short wait
+
+`SLURM_MONITOR_RESUBMIT_WAIT_SECONDS` replaces **Wait before moving** for both automatic mode and **Move to…**. It applies to *every* pending job, not only the one you mean to test. Keep **Automatic job resubmission** off unless you intend every eligible job to move once the short wait elapses:
+
+```bash
+open -n --env SLURM_MONITOR_RESUBMIT_WAIT_SECONDS=60 "/Applications/Slurm Monitor.app"
+```
+
+Quit other copies of the app first so you can tell which instance picked up the variable.
 
 ## Development
 
