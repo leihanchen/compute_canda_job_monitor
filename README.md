@@ -110,9 +110,25 @@ sudo apt install ./build/linux/SlurmMonitor-0.0.0-ubuntu26.04-amd64.deb
 
 ## First-time setup
 
+### Ubuntu
+
+Open **Clusters** and choose **Alliance presets**, **Import SSH hosts**, or
+**Custom host**. For Alliance presets, enter your Alliance username and select
+your clusters. When importing, select host aliases from `~/.ssh/config` and
+enter a fallback SSH username for entries without a user. For a custom cluster,
+enter its name, host and SSH username.
+
+Saving the new clusters starts login. Follow the host key, password or key
+passphrase, and MFA prompts. Use **Skip cluster** or **Stop login** as needed.
+You can start another session with **Log in** on the cluster's row. Use
+**Manage SSH keys** to check or generate a key and **Copy SSH configuration**
+to get a snippet for sharing the connection with Terminal.
+
+### macOS
+
 The first time you open the panel you'll see **Add your clusters**.
 
-### 1. Choose how to add clusters
+#### 1. Choose how to add clusters
 
 | Tab | Use when |
 |---|---|
@@ -120,7 +136,7 @@ The first time you open the panel you'll see **Add your clusters**.
 | **Import SSH config** | You already have `Host` entries in `~/.ssh/config`. Alliance/SciNet hosts are pre-selected. Only shown when that file has hosts. |
 | **Custom host** | Any other Slurm cluster: name, host, username, optional SSH alias / identity file. |
 
-### 2. SSH key
+#### 2. SSH key
 
 The same screen checks for an SSH key (`~/.ssh/id_ed25519`, `id_ecdsa`, `id_rsa`, or a key loaded in `ssh-agent`).
 
@@ -128,7 +144,7 @@ The same screen checks for an SSH key (`~/.ssh/id_ed25519`, `id_ecdsa`, `id_rsa`
 - **No key:** click **Create a key for me** (passphrase optional, never stored). Then click **Copy**, then **Open CCDB SSH keys page**, and paste the public key into CCDB. New keys can take a while to reach the clusters.
 - **Skip:** most clusters also accept your CCDB password + MFA. Trillium and Trillium-GPU require a key and will show *needs SSH key* until one works.
 
-### 3. Log in
+#### 3. Log in
 
 Click **Log in to all**. The app goes through the clusters one at a time in a login window:
 
@@ -139,7 +155,7 @@ Click **Log in to all**. The app goes through the clusters one at a time in a lo
 
 Use **Skip this cluster** or **Stop** at any time. Clusters you skip show *needs login* with a **Log in** button in the **Clusters** tab.
 
-### 4. Optional: share connections with Terminal
+#### 4. Optional: share connections with Terminal
 
 - **Imported from `~/.ssh/config` with `ControlPath` set:** the app already uses the same sockets, so `ssh nibi` in Terminal reuses the app's login (and vice versa).
 - **Fresh setup:** open **Clusters → Edit** on a cluster and click **Copy snippet**. Paste it into `~/.ssh/config` yourself so Terminal reuses the app's connection.
@@ -191,10 +207,10 @@ If the chosen CLI is missing, unauthenticated, or blocked by cluster sandbox res
 |---|---|---|
 | Refresh interval | 5 min | Background refresh, which also keeps connections active |
 | Stay awake while plugged in | Off | Prevents idle sleep on AC power while at least one cluster is live. Doesn't prevent lid-close sleep. |
-| Show in Dock | On | Dock icon (click to open the panel). The menu-bar item is always shown. |
+| Show in Dock (macOS) | On | Dock icon (click to open the panel). The menu-bar item is always shown. |
 | Launch at login | Off | Starts monitoring at login. On macOS, install in `/Applications`. |
 
-Panel size: drag the grip in the bottom-right corner; double-click it to reset.
+On macOS, drag the bottom-right grip to resize the panel. Double-click the grip to reset the size.
 
 ### Auto-Debug
 
