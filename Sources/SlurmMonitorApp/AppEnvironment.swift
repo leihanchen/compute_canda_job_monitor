@@ -530,14 +530,28 @@ final class AppEnvironment: ObservableObject {
         await reconcileResubmit()
     }
 
-    /// The **Move to…** menu is only offered while automatic resubmission is off.
-    func canMoveManually(_ job: ActiveJob, on view: ClusterView) -> Bool {
+    /// The **Move to…** menu is only offered while automatic resubmission is off. It may be greyed until the wait elapses.
+    func canOfferManualMove(_ job: ActiveJob, on view: ClusterView) -> Bool {
         guard !settings.autoResubmitEnabled, job.state == .pending,
               let master = ResubmitEligibility.masterID(of: job.id)
         else {
             return false
         }
         return resubmit.canMoveManually(masterJobID: master, in: view)
+    }
+
+    /// Caption under a greyed **Move to…**; `nil` when the wait has elapsed and the menu may be used.
+    func manualMoveWaitHint(_ job: ActiveJob, on view: ClusterView) -> String? {
+        guard let master = ResubmitEligibility.masterID(of: job.id) else { return nil }
+        let interval = resubmit.effectiveWaitInterval(settings: settings)
+        switch resubmit.remainingWait(masterJobID: master, in: view, settings: settings) {
+        case nil:
+            return "Submit time is unknown, so the wait cannot be checked"
+        case let remaining? where remaining > 0:
+            return ResubmitEligibility.manualMoveWaitHint(waitInterval: interval, remaining: remaining)
+        default:
+            return nil
+        }
     }
 
     func manualMoveDestinations(from cluster: ClusterConfig) -> [MoveDestination] {
@@ -547,6 +561,7 @@ final class AppEnvironment: ObservableObject {
     /// Records the move and lets the normal reconcile pass run it; returns an error message when it cannot start.
     func startManualResubmit(job: ActiveJob, source: ClusterConfig, destination: ClusterConfig) async -> String? {
         guard let master = ResubmitEligibility.masterID(of: job.id) else { return "Unsupported job id \(job.id)" }
+        _ = resubmit.effectiveWaitInterval(settings: settings)
         switch await resubmit.startManualMove(
             masterJobID: master,
             sourceClusterID: source.id,

@@ -140,7 +140,7 @@ struct JobsTab: View {
                 resubmitRow(link.move, side: link.side, jobState: job.state)
             }
 
-            if env.canMoveManually(job, on: view) {
+            if env.canOfferManualMove(job, on: view) {
                 manualMoveRow(view: view, job: job, key: key)
             }
 
@@ -150,18 +150,29 @@ struct JobsTab: View {
         }
     }
 
+    /// Shared typography for the move-status line and the **Move to…** control.
+    private func resubmitLine<Trailing: View, Style: ShapeStyle>(
+        _ text: String,
+        color: Style = HierarchicalShapeStyle.secondary,
+        @ViewBuilder trailing: () -> Trailing
+    ) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "arrow.left.arrow.right")
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(.blue)
+            Text(text)
+                .font(.caption2)
+                .foregroundStyle(color)
+                .lineLimit(2)
+            Spacer(minLength: 4)
+            trailing()
+        }
+    }
+
     private func resubmitRow(_ move: ResubmitMove, side: ResubmitSide, jobState: JobState) -> some View {
         let canCancel = move.step.isCancellable && (move.step != .racing || jobState == .pending)
         return VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 6) {
-                Image(systemName: "arrow.left.arrow.right")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(.blue)
-                Text(move.badgeText(side: side))
-                    .font(.caption2)
-                    .foregroundStyle(move.step == .failed ? .red : .secondary)
-                    .lineLimit(2)
-                Spacer(minLength: 4)
+            resubmitLine(move.badgeText(side: side), color: move.step == .failed ? .red : .secondary) {
                 if canCancel {
                     Button("Cancel move") {
                         env.cancelResubmitMove(move.id)
@@ -180,8 +191,10 @@ struct JobsTab: View {
 
     private func manualMoveRow(view: ClusterView, job: ActiveJob, key: String) -> some View {
         let destinations = env.manualMoveDestinations(from: view.config)
-        return VStack(alignment: .leading, spacing: 4) {
-            if let choice = confirmingMove, choice.key == key {
+        let waitHint = env.manualMoveWaitHint(job, on: view)
+        let isWaiting = waitHint != nil
+        return VStack(alignment: .leading, spacing: 2) {
+            if let choice = confirmingMove, choice.key == key, !isWaiting {
                 Text(
                     "Copy this job's repository to \(choice.destination.name) with Globus and submit a real job there? The original stays queued; whichever starts first wins and the other is cancelled."
                 )
@@ -205,6 +218,14 @@ struct JobsTab: View {
                     }
                 }
                 .controlSize(.mini)
+            } else if isWaiting {
+                resubmitLine("Move to…", color: .tertiary) { EmptyView() }
+                if let waitHint {
+                    Text(waitHint)
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(2)
+                }
             } else {
                 Menu {
                     ForEach(destinations, id: \.cluster.id) { destination in
@@ -218,11 +239,16 @@ struct JobsTab: View {
                         Text("No other clusters")
                     }
                 } label: {
-                    Label("Move to…", systemImage: "arrow.left.arrow.right")
-                        .font(.caption2)
+                    resubmitLine("Move to…") {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                    }
                 }
                 .menuStyle(.borderlessButton)
-                .fixedSize()
+                .menuIndicator(.hidden)
+                .buttonStyle(.plain)
+                .controlSize(.mini)
             }
             if let message = moveErrors[key] {
                 Text(message)

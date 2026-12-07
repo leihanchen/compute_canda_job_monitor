@@ -149,6 +149,22 @@ public final class ResubmitCoordinator: ObservableObject {
         ResubmitEligibility.canMoveManually(masterJobID: masterJobID, in: view, moves: moves)
     }
 
+    /// `waitOverride` (from `SLURM_MONITOR_RESUBMIT_WAIT_SECONDS`) if set, otherwise the Settings interval.
+    public func effectiveWaitInterval(settings: AppSettings? = nil) -> TimeInterval {
+        if let settings { self.settings = settings }
+        return waitOverride ?? self.settings.autoResubmitWaitInterval.seconds
+    }
+
+    /// Seconds still needed before a manual move may start; `0` when ready, `nil` when submit time is unknown.
+    public func remainingWait(masterJobID: String, in view: ClusterView, settings: AppSettings? = nil) -> TimeInterval? {
+        ResubmitEligibility.remainingWait(
+            masterJobID: masterJobID,
+            in: view,
+            waitInterval: effectiveWaitInterval(settings: settings),
+            now: now()
+        )
+    }
+
     /// Records a move to `destinationClusterID` for a pending job; the normal reconcile pass then inspects, checks
     /// headroom, transfers, submits and races exactly as for an automatic move. Works with automatic resubmission off.
     public func startManualMove(
@@ -182,6 +198,15 @@ public final class ResubmitCoordinator: ObservableObject {
         // The session check suspended; another tap may have started a move meanwhile.
         guard canMoveManually(masterJobID: masterJobID, in: source) else {
             return .failure(ManualMoveError(message: "\(masterJobID) can no longer be moved (not pending, or already moved)"))
+        }
+        let interval = effectiveWaitInterval()
+        switch ResubmitEligibility.remainingWait(masterJobID: masterJobID, in: source, waitInterval: interval, now: now()) {
+        case nil:
+            return .failure(ManualMoveError(message: "Submit time is unknown, so the wait cannot be checked"))
+        case let remaining? where remaining > 0:
+            return .failure(ManualMoveError(message: ResubmitEligibility.manualMoveWaitHint(waitInterval: interval, remaining: remaining)))
+        default:
+            break
         }
 
         let tasks = ResubmitEligibility.tasks(of: masterJobID, in: source)

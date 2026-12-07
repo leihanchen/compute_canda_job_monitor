@@ -287,7 +287,7 @@ final class ResubmitRig {
     }
 
     /// A fresh coordinator over the same on-disk store (also used to simulate an app restart).
-    func makeCoordinator() -> ResubmitCoordinator {
+    func makeCoordinator(waitOverride: TimeInterval? = nil) -> ResubmitCoordinator {
         let clock = self.clock
         let notes = self.notes
         let source = self.source
@@ -306,6 +306,7 @@ final class ResubmitRig {
             },
             notifier: { notes.record($0) },
             now: { clock.now },
+            waitOverride: waitOverride,
             stallWindow: stallWindow
         )
     }

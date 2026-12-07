@@ -203,10 +203,46 @@ private func manualMove(_ step: ResubmitStep, on source: ClusterView, jobID: Str
     #expect(list.map(\.unavailableReason) == [nil, "not logged in", "no Globus collection configured"])
 }
 
-@Test func aFreshPendingJobCanBeMovedByHandWithoutWaiting() {
+@Test func aFreshPendingJobIsStillOfferedForAManualMove() {
     let source = view(jobs: [job("1", submittedHoursAgo: 0.1)])
 
     #expect(ResubmitEligibility.canMoveManually(masterJobID: "1", in: source, moves: []))
+}
+
+@Test func remainingWaitUsesTheEarliestSubmitTimeAndIsZeroAtTheThreshold() {
+    let day = 24 * 3_600.0
+    let waited = view(jobs: [job("1", submittedHoursAgo: 24)])
+    let almost = view(jobs: [job("2", submittedHoursAgo: 23)])
+    let mixed = view(jobs: [job("3_0", submittedHoursAgo: 30), job("3_1", submittedHoursAgo: 20)])
+    var unknown = job("4")
+    unknown.submitTime = nil
+    let noTime = view(jobs: [unknown])
+
+    #expect(ResubmitEligibility.remainingWait(masterJobID: "1", in: waited, waitInterval: day, now: now) == 0)
+    #expect(ResubmitEligibility.remainingWait(masterJobID: "2", in: almost, waitInterval: day, now: now) == 3_600)
+    #expect(ResubmitEligibility.remainingWait(masterJobID: "3", in: mixed, waitInterval: day, now: now) == 0)
+    #expect(ResubmitEligibility.remainingWait(masterJobID: "4", in: noTime, waitInterval: day, now: now) == nil)
+}
+
+@Test func remainingWaitHonoursAShortOverrideInterval() {
+    let ready = view(jobs: [job("1", submittedHoursAgo: 120.0 / 3_600)])
+    let early = view(jobs: [job("2", submittedHoursAgo: 60.0 / 3_600)])
+
+    #expect(ResubmitEligibility.remainingWait(masterJobID: "1", in: ready, waitInterval: 120, now: now) == 0)
+    #expect(ResubmitEligibility.remainingWait(masterJobID: "2", in: early, waitInterval: 120, now: now) == 60)
+}
+
+@Test func manualMoveWaitHintNamesTheIntervalAndTheTimeLeft() {
+    #expect(
+        ResubmitEligibility.manualMoveWaitHint(waitInterval: 12 * 3_600, remaining: 3 * 3_600)
+            == "Move available after 12h pending (≈3h left)"
+    )
+    #expect(
+        ResubmitEligibility.manualMoveWaitHint(waitInterval: 120, remaining: 90)
+            == "Move available after 2m pending (≈1m 30s left)"
+    )
+    #expect(ResubmitEligibility.compactDuration(3 * 3_600 + 20 * 60) == "3h 20m")
+    #expect(ResubmitEligibility.compactDuration(45) == "45s")
 }
 
 @Test func manualMoveIsRefusedForRunningMixedOrTaggedJobsAndUnusableClusters() {

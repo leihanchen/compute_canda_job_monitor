@@ -65,6 +65,39 @@ public enum ResubmitEligibility {
         }
     }
 
+    /// Seconds still needed after the earliest task `submitTime` (the same clock `eligibleJobs` uses) to reach
+    /// `waitInterval`. `0` when the wait has elapsed; `nil` when no submit time is known.
+    public static func remainingWait(
+        masterJobID: String,
+        in view: ClusterView,
+        waitInterval: TimeInterval,
+        now: Date
+    ) -> TimeInterval? {
+        let tasks = tasks(of: masterJobID, in: view)
+        guard let submitted = tasks.compactMap(\.submitTime).min() else { return nil }
+        return max(0, waitInterval - now.timeIntervalSince(submitted))
+    }
+
+    /// Caption under a greyed **Move to…** menu, for example `Move available after 12h pending (≈3h left)`.
+    public static func manualMoveWaitHint(waitInterval: TimeInterval, remaining: TimeInterval) -> String {
+        "Move available after \(compactDuration(waitInterval)) pending (≈\(compactDuration(remaining)) left)"
+    }
+
+    /// Short duration for the wait hint: `12h`, `3h 20m`, `2m`, `1m 30s`, `45s`.
+    public static func compactDuration(_ interval: TimeInterval) -> String {
+        let seconds = max(0, Int(interval.rounded(.up)))
+        let hours = seconds / 3_600
+        let minutes = (seconds % 3_600) / 60
+        let remainder = seconds % 60
+        if hours > 0 {
+            return minutes == 0 ? "\(hours)h" : "\(hours)h \(minutes)m"
+        }
+        if minutes > 0 {
+            return remainder == 0 ? "\(minutes)m" : "\(minutes)m \(remainder)s"
+        }
+        return "\(max(seconds, 1))s"
+    }
+
     public static func eligibleJobs(
         clusters: [ClusterView],
         moves: [ResubmitMove],

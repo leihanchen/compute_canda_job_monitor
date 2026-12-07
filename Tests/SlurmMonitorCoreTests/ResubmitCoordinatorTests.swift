@@ -590,11 +590,11 @@ private final class Seen: @unchecked Sendable {
 private let autoOff = AppSettings()
 
 @MainActor
-@Test func aManualMoveUsesTheChosenClusterEvenWithAutomaticResubmissionOffAndNoWait() async throws {
+@Test func aManualMoveUsesTheChosenClusterEvenWithAutomaticResubmissionOff() async throws {
     let rig = ResubmitRig()
     defer { rig.cleanUp() }
     let coordinator = rig.makeCoordinator()
-    let views = rig.views(jobs: [rig.pendingArray(submittedHoursAgo: 0.1)])
+    let views = rig.views()
 
     let started = await coordinator.startManualMove(
         masterJobID: "100",
@@ -610,6 +610,42 @@ private let autoOff = AppSettings()
     #expect(move.step == .transferring)
     #expect(move.destinationClusterName == "nibi")
     #expect(rig.globus.starts.count == 1)
+}
+
+@MainActor
+@Test func aManualMoveIsRefusedUntilTheSettingsWaitHasElapsed() async {
+    let rig = ResubmitRig()
+    defer { rig.cleanUp() }
+    let coordinator = rig.makeCoordinator()
+    let views = rig.views(jobs: [rig.pendingArray(submittedHoursAgo: 9)])
+
+    let started = await coordinator.startManualMove(
+        masterJobID: "100", sourceClusterID: rig.source.id, destinationClusterID: rig.destination.id, clusters: views
+    )
+
+    #expect(started.failureValue?.message == "Move available after 24h pending (≈15h left)")
+    #expect(coordinator.moves.isEmpty)
+    #expect(coordinator.remainingWait(masterJobID: "100", in: views[0], settings: autoOff) == 15 * 3_600.0)
+}
+
+@MainActor
+@Test func aManualMoveBecomesAllowedOnceTheWaitOverrideHasElapsed() async throws {
+    let rig = ResubmitRig()
+    defer { rig.cleanUp() }
+    let coordinator = rig.makeCoordinator(waitOverride: 120)
+    let tooSoon = rig.views(jobs: [rig.pendingArray(submittedHoursAgo: 60.0 / 3_600)])
+    let ready = rig.views(jobs: [rig.pendingArray(submittedHoursAgo: 120.0 / 3_600)])
+
+    let early = await coordinator.startManualMove(
+        masterJobID: "100", sourceClusterID: rig.source.id, destinationClusterID: rig.destination.id, clusters: tooSoon
+    )
+    let started = await coordinator.startManualMove(
+        masterJobID: "100", sourceClusterID: rig.source.id, destinationClusterID: rig.destination.id, clusters: ready
+    )
+
+    #expect(early.failureValue?.message == "Move available after 2m pending (≈1m left)")
+    #expect(started.failureValue == nil)
+    #expect(coordinator.moves.count == 1)
 }
 
 @MainActor
