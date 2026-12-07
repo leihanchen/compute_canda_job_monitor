@@ -6610,7 +6610,7 @@ Expected: FAIL to compile (`value of type 'ResubmitCoordinator' has no member 'r
 ```bash
 swt --filter ResubmitCoordinatorTests
 ```
-Expected: `Test run with 24 tests in 0 suites passed`.
+Expected: `Test run with 28 tests in 0 suites passed`.
 
 - [ ] **Step 5: Wire `AppPaths` and `AppEnvironment`.** All edits are in `Sources/SlurmMonitorApp/AppEnvironment.swift`.
 
@@ -6690,14 +6690,14 @@ and after the `self.autoDebug.$sessions ... .store(in: &cancellables)` chain add
         resubmitTask?.cancel()
 ```
 
-(f) Reconcile hooks. In `bootstrap()`'s startup `Task`, after `self.updateAutoDebugLoop()` (the line just before `await self.regenerateSSHConfig()`) add:
+(f) Reconcile hook. In `refreshAll`, after `clearResolvedLoginErrors()` / `await reconcileAutoDebugAndUpdateLoop()` add:
 ```swift
-            await self.reconcileResubmit()
+        // Not awaited: picking a destination can take minutes and must not hold the refresh spinner.
+        Task { @MainActor [weak self] in
+            await self?.reconcileResubmit()
+        }
 ```
-In `refreshAll`, after `clearResolvedLoginErrors()` / `await reconcileAutoDebugAndUpdateLoop()` add:
-```swift
-        await reconcileResubmit()
-```
+There is deliberately no hook in `bootstrap()`: its startup task runs on cached snapshots before the first refresh, and starting a move from a stale "pending" row is worse than waiting a few seconds for `refreshAll(.background)`, which runs right after and resumes persisted moves. The coordinator's `isReconciling` guard drops a tick that arrives while a long pick is still running.
 
 (g) New methods. Directly above `    func dismissAutoDebug(_ sessionID: UUID) {` add:
 ```swift

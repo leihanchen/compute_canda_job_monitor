@@ -492,3 +492,41 @@ private final class Seen: @unchecked Sendable {
     #expect(ResubmitEligibility.eligibleJobs(clusters: views, moves: onDisk, waitInterval: 0, now: rig.clock.now).isEmpty)
 }
 
+@MainActor
+@Test func coordinatorReportsGlobusStatusEvenWhileTheFeatureIsOff() async {
+    let rig = ResubmitRig()
+    defer { rig.cleanUp() }
+    rig.globus.session = .cliMissing
+    let coordinator = rig.makeCoordinator()
+
+    await coordinator.refreshGlobusStatus()
+
+    #expect(coordinator.globusStatus == .cliMissing)
+}
+
+@MainActor
+@Test func signingInToGlobusRefreshesTheStatus() async {
+    let rig = ResubmitRig()
+    defer { rig.cleanUp() }
+    rig.globus.session = .signedOut
+    let coordinator = rig.makeCoordinator()
+
+    let result = await coordinator.signInToGlobus()
+
+    #expect(result.failureValue == nil)
+    #expect(coordinator.globusStatus == .signedIn)
+}
+
+@MainActor
+@Test func aFailedGlobusSignInIsReturnedToTheCaller() async {
+    let rig = ResubmitRig()
+    defer { rig.cleanUp() }
+    rig.globus.session = .signedOut
+    rig.globus.loginResult = .failure(.commandFailed("browser closed"))
+    let coordinator = rig.makeCoordinator()
+
+    let result = await coordinator.signInToGlobus()
+
+    #expect(result.failureValue == .commandFailed("browser closed"))
+    #expect(coordinator.globusStatus == .signedOut)
+}

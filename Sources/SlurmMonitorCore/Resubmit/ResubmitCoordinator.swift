@@ -62,6 +62,18 @@ public final class ResubmitCoordinator: ObservableObject {
         return (move, move.sourceClusterID == clusterID && move.originalJobID == master ? .original : .copy)
     }
 
+    /// Refreshes `globusStatus` for the Settings row; works while the feature is off.
+    public func refreshGlobusStatus() async {
+        globusStatus = await globus.sessionStatus()
+    }
+
+    /// Runs `globus login` (opens the browser), then refreshes `globusStatus`.
+    public func signInToGlobus() async -> Result<Void, GlobusError> {
+        let result = await globus.login()
+        await refreshGlobusStatus()
+        return result
+    }
+
     // MARK: - Reconcile
 
     public func reconcile(clusters: [ClusterView], settings: AppSettings) async {

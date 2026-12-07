@@ -51,6 +51,8 @@ struct AppPaths: Sendable {
     let sshConfig: URL
     let userSSHConfig: URL
     let debugSessions: URL
+    let resubmitMoves: URL
+    let globusCollections: URL
     let smtpSecret: URL
     let socketTemplate: String
 
@@ -72,6 +74,8 @@ struct AppPaths: Sendable {
         self.cache = root.appendingPathComponent("cache", isDirectory: true)
         self.sshConfig = root.appendingPathComponent("ssh_config", isDirectory: false)
         self.debugSessions = root.appendingPathComponent("debug-sessions.json", isDirectory: false)
+        self.resubmitMoves = root.appendingPathComponent("resubmit-moves.json", isDirectory: false)
+        self.globusCollections = root.appendingPathComponent("globus-collections.json", isDirectory: false)
         self.smtpSecret = root.appendingPathComponent("smtp-secret", isDirectory: false)
         self.socketTemplate = socketTemplate
     }
@@ -87,6 +91,7 @@ private enum AutoDebugLoopMode: Equatable {
 final class AppEnvironment: ObservableObject {
     let model: MonitorModel
     let autoDebug: AutoDebugCoordinator
+    let resubmit: ResubmitCoordinator
     let paths: AppPaths
     let runner: CommandRunner
     let smtpSecretStore: SMTPSecretStore
@@ -110,6 +115,12 @@ final class AppEnvironment: ObservableObject {
                     await self.autoDebug.reconcile(clusters: self.model.clusters, settings: self.settings)
                     self.countdownNow = Date()
                     self.updateAutoDebugLoop()
+                }
+            }
+            if settings.autoResubmitEnabled != oldValue.autoResubmitEnabled
+                || settings.autoResubmitWaitInterval != oldValue.autoResubmitWaitInterval {
+                Task { @MainActor [weak self] in
+                    await self?.reconcileResubmit()
                 }
             }
         }
@@ -136,6 +147,7 @@ final class AppEnvironment: ObservableObject {
     private let systemEventsLock = OSAllocatedUnfairLock<SystemEventsMonitor?>(initialState: nil)
     private let timerTaskLock = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
     private let autoDebugTaskLock = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
+    private let resubmitTaskLock = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
     private let terminationObserver: NotificationObserverToken
     private var cancellables: Set<AnyCancellable> = []
     private var loginTask: Task<Void, Never>?
@@ -148,6 +160,7 @@ final class AppEnvironment: ObservableObject {
     private var activeRefreshCount = 0
     private var didBootstrap = false
     private var autoDebugLoopMode: AutoDebugLoopMode?
+    private var isResubmitLoopRunning = false
     private var pendingLoginAfterAddSheet: [UUID] = []
     private var resolvedControlPaths: [UUID: String] = [:]
 
@@ -191,6 +204,18 @@ final class AppEnvironment: ObservableObject {
             transports: transportFactory,
             notifier: notifier
         )
+        let collectionsURL = paths.globusCollections
+        let waitOverride = ProcessInfo.processInfo.environment["SLURM_MONITOR_RESUBMIT_WAIT_SECONDS"]
+            .flatMap { TimeInterval($0) }
+        self.resubmit = ResubmitCoordinator(
+            store: ResubmitStore(fileURL: paths.resubmitMoves),
+            globus: GlobusTransfer(runner: runner),
+            collections: { GlobusCollections.load(from: collectionsURL) },
+            mailer: mailer,
+            transports: transportFactory,
+            notifier: notifier,
+            waitOverride: waitOverride
+        )
 
         let stayAwake = StayAwakeController(observePowerSource: false)
         self.stayAwake = stayAwake
@@ -228,6 +253,20 @@ final class AppEnvironment: ObservableObject {
             }
             .store(in: &cancellables)
 
+        self.resubmit.objectWillChange
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+            .store(in: &cancellables)
+
+        self.resubmit.$moves
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.updateResubmitLoop()
+                }
+            }
+            .store(in: &cancellables)
+
         if autoStart {
             bootstrap()
         }
@@ -247,6 +286,13 @@ final class AppEnvironment: ObservableObject {
             return existing
         }
         autoDebugTask?.cancel()
+
+        let resubmitTask = resubmitTaskLock.withLock { current -> Task<Void, Never>? in
+            let existing = current
+            current = nil
+            return existing
+        }
+        resubmitTask?.cancel()
 
         let monitor = systemEventsLock.withLock { current -> SystemEventsMonitor? in
             let existing = current
@@ -357,6 +403,10 @@ final class AppEnvironment: ObservableObject {
         await model.refreshAll(reason)
         clearResolvedLoginErrors()
         await reconcileAutoDebugAndUpdateLoop()
+        // Not awaited: picking a destination can take minutes and must not hold the refresh spinner.
+        Task { @MainActor [weak self] in
+            await self?.reconcileResubmit()
+        }
     }
 
     /// Persists updated cluster definitions, regenerates the app SSH config, and refreshes non-interactively.
@@ -469,6 +519,23 @@ final class AppEnvironment: ObservableObject {
 
     func sendAutoDebugTestEmail() async {
         await autoDebug.sendTestEmail(clusters: model.clusters, settings: settings)
+    }
+
+    func refreshGlobusStatus() async {
+        await resubmit.refreshGlobusStatus()
+    }
+
+    func signInToGlobus() async {
+        _ = await resubmit.signInToGlobus()
+        await reconcileResubmit()
+    }
+
+    func cancelResubmitMove(_ id: UUID) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = await self.resubmit.cancelMove(id, clusters: self.model.clusters)
+            self.updateResubmitLoop()
+        }
     }
 
     func dismissAutoDebug(_ sessionID: UUID) {
@@ -888,6 +955,35 @@ final class AppEnvironment: ObservableObject {
         await autoDebug.reconcile(clusters: model.clusters, settings: settings)
         countdownNow = Date()
         updateAutoDebugLoop()
+    }
+
+    private func reconcileResubmit() async {
+        await resubmit.reconcile(clusters: model.clusters, settings: settings)
+        updateResubmitLoop()
+    }
+
+    /// Runs a 30 s loop only while a Globus transfer is polling or a losing-side `scancel` is being retried.
+    private func updateResubmitLoop() {
+        guard didBootstrap else { return }
+        let shouldRun = resubmit.hasActiveWork
+        guard shouldRun != isResubmitLoopRunning else { return }
+        isResubmitLoopRunning = shouldRun
+
+        let nextTask: Task<Void, Never>? = shouldRun
+            ? Task { [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(30))
+                    guard !Task.isCancelled, let self else { break }
+                    await self.reconcileResubmit()
+                }
+            }
+            : nil
+        let previous = resubmitTaskLock.withLock { current -> Task<Void, Never>? in
+            let old = current
+            current = nextTask
+            return old
+        }
+        previous?.cancel()
     }
 
     private func updateAutoDebugLoop() {
