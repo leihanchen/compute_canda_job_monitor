@@ -196,6 +196,18 @@ To reset the app completely: quit it and delete `~/.slurm-monitor`.
 | App won't open after download | Remove the quarantine flag (see Install, step 3). |
 | Crash | Send `~/Library/Logs/DiagnosticReports/SlurmMonitorApp-*.ips` with your bug report. |
 
+## Cross-cluster resubmission (optional, off by default)
+
+When a job stays pending longer than the wait you pick in **Settings → Cross-cluster resubmission** (12–48 hours), Slurm Monitor copies the job's repository to the other logged-in cluster that should start it soonest, submits the same job there, and cancels whichever copy is still waiting once the other starts.
+
+Requirements: the [Globus CLI](https://docs.globus.org/cli/) on your Mac, `globus login` once (Settings has a **Sign in** button), and a file `~/.slurm-monitor/globus-collections.json` that maps cluster names to Globus collection IDs:
+
+    {"collections": {"rorqual": "<collection-uuid>", "nibi": "<collection-uuid>"}}
+
+Only the job's repository (or script folder) is copied, to the matching folder on the destination (the same home, project or scratch location, re-rooted for that cluster, so `/home/leihan/x` becomes `/home/l/leihan/x` where home differs; a repository outside those locations is not resubmitted), and existing destination files are never deleted. Moves only run while the app is open and your Mac is awake. To test with a short wait, launch the app with `SLURM_MONITOR_RESUBMIT_WAIT_SECONDS=60`.
+
+If the same allocation has a different project group on each cluster (for example `def-pi` on nibi and `aip-pi` on tamia), add a pairing such as `nibi=def-pi, tamia=aip-pi` under **Project group pairing** in Settings. The pairing maps `/project/<group>` paths and the copy's `--account` (a `_cpu`/`_gpu` suffix is added or dropped to match the destination's accounts). Copies are tagged with the job comment `smon-move:<id>` and are never moved again; in-progress moves are saved to `~/.slurm-monitor/resubmit-moves.json`.
+
 ## Development
 
 ```bash

@@ -7227,6 +7227,8 @@ Requirements: the [Globus CLI](https://docs.globus.org/cli/) on your Mac, `globu
     {"collections": {"rorqual": "<collection-uuid>", "nibi": "<collection-uuid>"}}
 
 Only the job's repository (or script folder) is copied, to the matching folder on the destination (the same home, project or scratch location, re-rooted for that cluster, so `/home/leihan/x` becomes `/home/l/leihan/x` where home differs; a repository outside those locations is not resubmitted), and existing destination files are never deleted. Moves only run while the app is open and your Mac is awake. To test with a short wait, launch the app with `SLURM_MONITOR_RESUBMIT_WAIT_SECONDS=60`.
+
+If the same allocation has a different project group on each cluster (for example `def-pi` on nibi and `aip-pi` on tamia), add a pairing such as `nibi=def-pi, tamia=aip-pi` under **Project group pairing** in Settings. The pairing maps `/project/<group>` paths and the copy's `--account` (a `_cpu`/`_gpu` suffix is added or dropped to match the destination's accounts). Copies are tagged with the job comment `smon-move:<id>` and are never moved again; in-progress moves are saved to `~/.slurm-monitor/resubmit-moves.json`.
 ```
 
 - [ ] **Step 2: Run the whole suite.**
@@ -7235,7 +7237,7 @@ Only the job's repository (or script folder) is copied, to the matching folder o
 ```bash
 swt
 ```
-Expected: every test passes, including all existing suites; the new files add 161 Swift Testing tests (8 + 6 + 13 + 20 + 47 + 16 + 12 + 24 + 12 + 2 added to `ResubmitModelsTests` + 1 added to `ClusterStoreTests`), and the run ends with `✔ Test run with N tests in M suites passed`.
+Expected: every test passes, including all existing suites; the branch adds 183 Swift Testing tests (Settings 15, Models 6, Parsers 13, Globus 20, Remote 52, Picker 18, Eligibility 13, Coordinator 28, Race 14, + 2 added to `ResubmitModelsTests` in Task 13, + 1 added to `ClusterStoreTests`, + 1 added to `SlurmQueryTests`); at the end of Task 14 the whole run was 362 tests, and the run ends with `✔ Test run with N tests in M suites passed`.
 
 - [ ] **Step 3: Build the app target and check for new warnings.**
 
@@ -7249,18 +7251,21 @@ Expected: `Build complete!` and no warnings from files under `Resubmit/`, `AppEn
 
 
 ```bash
-cd "$WT" && git add README.md && git commit -m "docs: document cross-cluster resubmission"
+cd "$WT" && git add README.md docs/superpowers/plans && git commit -m "docs: document cross-cluster resubmission"
 ```
 
-- [ ] **Step 5 (MANUAL, Yu Chu): end-to-end check on real clusters** (spec §6). Use a small test repo and a cheap job.
-  1. In Settings, click **Sign in** under Cross-cluster resubmission and confirm the status reads "Signed in". Confirm `~/.slurm-monitor/globus-collections.json` has entries for two clusters that are both `Live` in the app.
-  2. Quit the app and relaunch it from Terminal with a short wait: `SLURM_MONITOR_RESUBMIT_WAIT_SECONDS=120 open -n "build/Slurm Monitor.app"` (or `SLURM_MONITOR_RESUBMIT_WAIT_SECONDS=120 swift run SlurmMonitorApp`). Turn **Automatic job resubmission** on.
-  3. On the source cluster submit a cheap job from a small git repo that will pend (for example `sbatch --hold --time=0-00:05:00 --wrap='sleep 60'` from inside the repo, then release it with `scontrol release <id>` only if you want it to run). Within about two minutes after refresh the Jobs tab should show "Moving to <cluster> · transferring". Confirm the repo appears at the mapped path on the destination (same remainder under the destination's home, project or scratch root), then that the copy is queued there (`squeue -u $USER`, comment starts with `smon-move:`), and that the Jobs tab shows "queued on both".
-  4. Release or let one side start and confirm the other is cancelled (`scancel` fires; the badge reads "Move finished").
-  5. Repeat with a 2-task array (`--array=0-1`) and once with a script that reads an absolute path outside the repo (expect the orange "Script paths are not rewritten" warning and a notification, no failure). Also try a repository under `/tmp` (expect "Resubmission failed": outside the home, project and scratch storage) and, if one cluster has a different home path, a repository under your home.
-  6. Force a failure: click **Sign out** equivalent by running `globus logout`, wait for the next refresh, and confirm the "Automatic resubmission is paused" notification and that the original job is still pending. Also try a destination whose collection ID is missing and confirm the "Resubmission failed" notification (and the email if you enabled it).
-  7. Click **Cancel move** on a move that is transferring and on one that is queued on both sides; confirm the original stays queued and only the copy is cancelled.
-  8. Project group pairing: with a repository under nibi `/project/def-wangcs` and no pairing, expect 'project group def-wangcs not found on tamia (add a pairing in Settings)' and no move; add the pairing `nibi=def-wangcs, tamia=aip-wangcs` in Settings and expect the destination path to read `/project/aip-wangcs/...` and the disk check to use the `aip-wangcs` row.
+- [ ] **Step 5 (MANUAL, Yu Chu): end-to-end check on real clusters** (spec §6). Use a small git repo under your home or project space with a cheap script `job.sh` (for example `#SBATCH --time=0-00:05:00`, `#SBATCH --mem=1G`, body `hostname; sleep 60`). Nothing below runs until you do it; the automated work stopped before any real submit, transfer or `scancel`.
+  1. Build and launch: `./scripts/build-app.sh`, quit any running copy, then `open -n --env SLURM_MONITOR_RESUBMIT_WAIT_SECONDS=120 "build/Slurm Monitor.app"` (`open` does not pass shell variables without `--env`; `SLURM_MONITOR_RESUBMIT_WAIT_SECONDS=120 swift run SlurmMonitorApp` also works). Log in to at least two clusters so both read `Live`.
+  2. In Settings → Cross-cluster resubmission, click **Sign in** and confirm the status reads "Signed in". Confirm `~/.slurm-monitor/globus-collections.json` has entries for both live clusters. Turn **Automatic job resubmission** on.
+  3. Project group pairing: type `nibi=def-wangcs` and confirm the red "Use nibi=def-wangcs, tamia=aip-wangcs" caption; finish it as `nibi=def-wangcs, tamia=aip-wangcs`, close and reopen Settings, and confirm it is still there.
+  4. On the source cluster, from inside the repo, run `sbatch --hold job.sh` (the hold keeps it pending; the copy inherits `--hold` from the submit line, so neither side starts until you release one). Within about two minutes after the wait the Jobs tab shows "Moving to another cluster · choosing cluster", then "Moving to <cluster> · transferring". Confirm the repo appears at the mapped path on the destination (the same remainder under the destination's home, project or scratch root; for a nibi `/project/def-wangcs/...` repo going to tamia, `/project/aip-wangcs/...`).
+  5. Confirm the copy is queued: on the destination run `squeue -u $USER -o '%i %a %k'` and check the account (on tamia `aip-wangcs`, on nibi `def-wangcs_cpu` or `def-wangcs_gpu` depending on whether the job asks for GPUs) and that the comment starts with `smon-move:`. The Jobs tab shows "queued on both" on both rows and the copy is not picked up as a new move.
+  6. Run `scontrol release <copy id>` on the destination. Once it starts, confirm the app cancels the original (it disappears from `squeue` on the source) and the badge reads "Move finished".
+  7. Repeat step 4 and click **Cancel move** while it is transferring, then again on a move that is queued on both sides; confirm the original stays queued and only the copy is cancelled. Then `scancel` the held original yourself.
+  8. Repeat with a 2-task array (`sbatch --hold --array=0-1 job.sh`), and once with a script that reads an absolute path outside the repo (expect the orange "Script paths are not rewritten" warning and a notification, no failure). Also try a repository under `/tmp` (expect "Resubmission failed": outside the home, project and scratch storage).
+  9. Remove the pairing, repeat step 4 with the nibi `/project/def-wangcs` repo, with only nibi and tamia having collection IDs, and expect a "Resubmission failed" notification whose text includes "project group def-wangcs not found on tamia (add a pairing in Settings)", with the original still pending.
+  10. Force failures: run `globus logout`, wait for the next refresh, and confirm the "Automatic resubmission is paused" notification and that the original job is still pending. Then remove one destination's collection ID from `globus-collections.json` and confirm the "Resubmission failed" notification (and the email if you enabled it). Cancel your held test jobs afterwards.
+  11. Vanished side: with a move queued on both sides, `scancel` the copy yourself and confirm the "Resubmission: one side disappeared before starting" notification and the orange warning on the original's row.
 
 - [ ] **Step 6: Stop.** Do not push. Report the branch name, `git log --oneline` for the 14 task commits, the `swt` output, and the manual-check results to Yu Chu and wait for an explicit yes before any push or PR.
 
