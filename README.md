@@ -5,22 +5,23 @@
 <h1 align="center">Slurm Monitor</h1>
 
 <p align="center">
-  A macOS menu-bar app that shows your Slurm jobs across all your
-  Compute Canada / Digital Research Alliance clusters in one floating panel.
+  Monitor Slurm jobs across your Compute Canada / Digital Research Alliance
+  clusters from macOS or Ubuntu Desktop.
 </p>
 
 ---
 
 ## Why
 
-Checking jobs normally means SSH-ing into each cluster and running `sq`. On Alliance clusters every SSH login requires **MFA (Duo/YubiKey)**, and connections drop when your Mac sleeps or changes network, so you approve Duo over and over.
+Checking jobs normally means SSH-ing into each cluster and running `sq`. On Alliance clusters every SSH login requires **MFA (Duo/YubiKey)**, and connections drop when your computer sleeps or changes network, so you approve Duo over and over.
 
 Slurm Monitor logs in **once per cluster**, keeps that authenticated SSH connection alive as long as possible, and reuses it for every refresh. When a connection does drop, the panel keeps showing your last known jobs (marked stale) and waits for you to click **Log in**. It never fires a Duo push on its own.
 
 ## Features
 
-- **Menu-bar summary:** `▶ 5  ⏸ 3` (running / pending across all clusters), with an orange dot when some data is stale.
-- **Floating panel** (Zest-style), resizable from the bottom-right grip:
+- **Ubuntu desktop:** a GTK dashboard with Overview, Jobs, Debug, Clusters and Settings, plus a GNOME tray indicator.
+- **macOS menu-bar summary:** `▶ 5  ⏸ 3` (running / pending across all clusters), with an orange dot when some data is stale.
+- **Dashboard:**
   - **Overview:** totals and GPUs in use, *Ending soon*, *Waiting* (reason + estimated start), *Recently ended (last 3)* with final state, and a cluster status grid.
   - **Jobs:** every queued/running job grouped by cluster, with time bars, resources and expandable details, plus **Cancel job** and (when automatic resubmission is off) **Move to…**.
   - **Debug:** failed-job debugging sessions (Codex or Grok Build on the cluster), live runner stage progress, root-cause summaries, unified diffs, one-click **Revert Fix**, collapsible **History**, and **Recent ended failures (7d)** with manual **Debug…**.
@@ -33,13 +34,15 @@ Slurm Monitor logs in **once per cluster**, keeps that authenticated SSH connect
 
 ## Requirements
 
-- macOS 14 (Sonoma) or later, Apple Silicon or Intel
+- macOS 14 (Sonoma) or later on Apple Silicon or Intel, or Ubuntu 26.04 LTS Desktop (GNOME) on amd64
 - An Alliance (CCDB) account with MFA set up
 - For Trillium / Trillium-GPU: an SSH key uploaded to CCDB (password login is disabled there) and Trillium access requested in CCDB
 
 ## Install
 
-### Option A: download a release
+### macOS
+
+#### Option A: download a release
 
 1. Open the repository's **Releases** page and download `SlurmMonitor-<version>-macOS.dmg`.
 2. Open the disk image and drag **Slurm Monitor.app** onto the **Applications** shortcut.
@@ -51,7 +54,7 @@ Slurm Monitor logs in **once per cluster**, keeps that authenticated SSH connect
 
 4. Open it. Look for `▶ 0  ⏸ 0` in the menu bar (top right). The icon also appears in the Dock; clicking it opens the panel.
 
-### Option B: build from source
+#### Option B: build from source
 
 Requires the Xcode Command Line Tools (`xcode-select --install`) or Xcode.
 
@@ -63,6 +66,48 @@ cp -R "build/Slurm Monitor.app" /Applications/
 open "/Applications/Slurm Monitor.app"
 ```
 
+### Ubuntu 26.04 LTS Desktop (amd64)
+
+Download `SlurmMonitor-<version>-ubuntu26.04-amd64.deb` from **Releases**.
+From the download directory, replace `<version>` with the downloaded version and run:
+
+```bash
+sudo apt install "./SlurmMonitor-<version>-ubuntu26.04-amd64.deb"
+```
+
+Open **Slurm Monitor** from the app launcher. APT installs the GTK4,
+libadwaita, D-Bus menu and OpenSSH dependencies. The package includes the
+Swift runtime. Use a GNOME desktop session for notifications and launch at
+login. The tray indicator needs GNOME's AppIndicator extension, which is
+normally enabled on Ubuntu Desktop. If it is missing, install
+`gnome-shell-extension-appindicator` and enable it in GNOME Extensions.
+
+Closing the dashboard keeps monitoring running. Choose **Open Dashboard**
+from the tray indicator menu to reopen it, or launch **Slurm Monitor** again.
+Use **Quit** to stop monitoring. For login startup, enable **Launch at login**
+in Settings.
+
+For cross-cluster resubmission, install the optional Globus CLI, run
+`globus login` in a terminal, and use **Check Globus CLI** in Slurm Monitor
+Settings. A user install at `~/.local/bin/globus` is detected by the
+application. Add your collection IDs using the [cross-cluster setup below](#cross-cluster-resubmission-optional-off-by-default).
+
+To remove the package:
+
+```bash
+sudo apt remove slurm-monitor
+```
+
+#### Build the Ubuntu package from source
+
+On Ubuntu 26.04 amd64 with Swift 6.4.3 available:
+
+```bash
+sudo apt install libgtk-4-dev libadwaita-1-dev libdbusmenu-glib-dev pkg-config binutils
+./scripts/package-linux.sh 0.0.0
+sudo apt install ./build/linux/SlurmMonitor-0.0.0-ubuntu26.04-amd64.deb
+```
+
 ## First-time setup
 
 The first time you open the panel you'll see **Add your clusters**.
@@ -71,7 +116,7 @@ The first time you open the panel you'll see **Add your clusters**.
 
 | Tab | Use when |
 |---|---|
-| **Alliance clusters** (default) | Fresh Mac or no SSH config. Enter your **Alliance username** once (your cluster login name, not your email) and keep the clusters you use ticked. |
+| **Alliance clusters** (default) | Fresh install or no SSH config. Enter your **Alliance username** once (your cluster login name, not your email) and keep the clusters you use ticked. |
 | **Import SSH config** | You already have `Host` entries in `~/.ssh/config`. Alliance/SciNet hosts are pre-selected. Only shown when that file has hosts. |
 | **Custom host** | Any other Slurm cluster: name, host, username, optional SSH alias / identity file. |
 
@@ -121,7 +166,7 @@ If the chosen CLI is missing, unauthenticated, or blocked by cluster sandbox res
 ### 2. Starting a debug session (Manual vs Automatic)
 
 - **Manual (`Automatic debugging` Off — default):**
-  - Newly ended `FAILED` batch-script jobs trigger a macOS notification and a **CHOICE** card in **Overview** / **Debug** with **Fix with Codex**, **Fix with Grok**, and **Skip**.
+  - Newly ended `FAILED` batch-script jobs trigger a desktop notification and a **CHOICE** card in **Overview** / **Debug** with **Fix with Codex**, **Fix with Grok**, and **Skip**.
   - Any `FAILED`, `TIMEOUT`, or `OUT_OF_MEMORY` job from the last 7 days can also be started manually from **Debug → Recent ended failures (7d)** by clicking **Debug…** while the cluster is **● live**.
 - **Automatic (`Automatic debugging` On):**
   - Newly ended `FAILED` batch-script jobs immediately launch your **Default agent** on the cluster (no countdown) and send a notification. (`TIMEOUT`, `OUT_OF_MEMORY`, `CANCELLED`, `NODE_FAIL`, and `PREEMPTED` are never auto-launched; `TIMEOUT` and `OUT_OF_MEMORY` remain available via manual **Debug…**.)
@@ -135,7 +180,7 @@ If the chosen CLI is missing, unauthenticated, or blocked by cluster sandbox res
 - **Resubmission, multi-round watching & notifications:**
   - Fixes covering up to **50** failed tasks are resubmitted automatically via `sbatch` (coalescing array tasks); batches over 50 wait in **APPROVAL** for **Approve Resubmit**.
   - Resubmitted jobs are tracked in **WATCHING**: when all finish `COMPLETED`, the session moves to **FIXED**; if a resubmitted job fails again and rounds remain (up to **Max rounds**), the next round starts automatically.
-  - Sends macOS notifications when a fix is resubmitted, when resubmitted jobs complete, or when human attention is needed.
+  - Sends desktop notifications when a fix is resubmitted, when resubmitted jobs complete, or when human attention is needed.
   - Expand any card in **Debug** or **History** to inspect root cause, modified files, diff stats/excerpts, and resubmitted job IDs, or click **Revert Fix** to restore the pre-edit snapshot.
 
 ## Settings (⚙)
@@ -147,7 +192,7 @@ If the chosen CLI is missing, unauthenticated, or blocked by cluster sandbox res
 | Refresh interval | 5 min | Background refresh, which also keeps connections active |
 | Stay awake while plugged in | Off | Prevents idle sleep on AC power while at least one cluster is live. Doesn't prevent lid-close sleep. |
 | Show in Dock | On | Dock icon (click to open the panel). The menu-bar item is always shown. |
-| Launch at login | Off | Starts the app at login (works when installed in `/Applications`) |
+| Launch at login | Off | Starts monitoring at login. On macOS, install in `/Applications`. |
 
 Panel size: drag the grip in the bottom-right corner; double-click it to reset.
 
@@ -212,11 +257,11 @@ To reset the app completely: quit it and delete `~/.slurm-monitor`.
 
 When a pending job has waited longer than **Wait before moving** in **Settings (⚙) → Cross-cluster resubmission** (12, 18, 24, 36 or 48 hours; default **24 hours**), Slurm Monitor can copy the job's repository to another cluster with Globus, submit the same job there, and keep both queued until one starts. The first to start wins; the still-waiting side is cancelled. Automatic mode is off until you turn on **Automatic job resubmission**. You can also start a move by hand with **Move to…**.
 
-Moves only run while the app is open and your Mac is awake. Only the job's repository (or script folder) is copied, to the matching home, project, or scratch folder on the destination (re-rooted for that cluster, so `/home/leihan/x` becomes `/home/l/leihan/x` where home differs). A repository outside those locations is not resubmitted. Existing destination files are never deleted. Array jobs are moved as a whole.
+Moves only run while the app is running and your computer is awake. Only the job's repository (or script folder) is copied, to the matching home, project, or scratch folder on the destination (re-rooted for that cluster, so `/home/leihan/x` becomes `/home/l/leihan/x` where home differs). A repository outside those locations is not resubmitted. Existing destination files are never deleted. Array jobs are moved as a whole.
 
 ### Prerequisites
 
-- The [Globus CLI](https://docs.globus.org/cli/) on your Mac, and **Sign in** once under **Settings (⚙) → Cross-cluster resubmission** (`globus login`).
+- The [Globus CLI](https://docs.globus.org/cli/) on your desktop. On macOS use **Sign in** under **Settings (⚙) → Cross-cluster resubmission**. On Ubuntu run `globus login` in a terminal and select **Check Globus CLI** in Settings.
 - A file `~/.slurm-monitor/globus-collections.json` that maps cluster names to Globus collection IDs:
 
       {"collections": {"rorqual": "<collection-uuid>", "nibi": "<collection-uuid>"}}
@@ -290,12 +335,15 @@ Project layout:
 
 - `Sources/SlurmMonitorCore`: models, Slurm parsing, SSH config/ControlPath resolution, transports, refresh logic, login session (UI-free, unit-tested)
 - `Sources/CPTYHelper`: small C helper that spawns `ssh` with a controlling terminal
-- `Sources/SlurmMonitorApp`: SwiftUI menu-bar app
+- `Sources/SlurmMonitorApp`: macOS SwiftUI menu-bar app and Ubuntu GTK dashboard
 - `docs/superpowers/`: design spec and implementation plan
 
 ### Releasing
 
-Push a version tag; GitHub Actions ([`.github/workflows/release.yml`](.github/workflows/release.yml)) runs the tests, builds the app, and publishes a release with the app as a `.dmg` and `SHA256SUMS.txt`:
+Push a version tag to run both platform builds. The release workflow publishes
+the macOS `.dmg`, Ubuntu amd64 `.deb` and their shared `SHA256SUMS.txt`
+after both builds pass. Debian orders a prerelease such as `0.2.0~beta.1-1`
+before its final version `0.2.0-1`. See [the release workflow](.github/workflows/release.yml).
 
 ```bash
 git tag v0.1.0 && git push origin v0.1.0     # tags with a hyphen (v0.2.0-beta.1) become pre-releases

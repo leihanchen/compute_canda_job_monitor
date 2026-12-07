@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Slurm Monitor
+Comment=Monitor Slurm jobs across clusters
+Exec=/usr/bin/SlurmMonitorLinux
+Icon=org.slurmmonitor.SlurmMonitor
+Terminal=false
+Categories=System;Monitor;

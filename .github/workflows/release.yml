@@ -8,14 +8,14 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  release:
+  macos:
     runs-on: macos-15
     steps:
       - name: Check out tagged source
@@ -23,15 +23,7 @@ jobs:
 
       - name: Resolve version
         id: version
-        run: |
-          TAG="${GITHUB_REF_NAME}"
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
-          if [[ "$TAG" == *-* ]]; then
-            echo "prerelease=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "prerelease=false" >> "$GITHUB_OUTPUT"
-          fi
+        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
 
       - name: Show toolchain
         run: |
@@ -47,36 +39,60 @@ jobs:
           BUILD_NUMBER: ${{ github.run_number }}
         run: ./scripts/build-app.sh
 
-      - name: Package release assets
+      - name: Package disk image
         env:
-          TAG: ${{ steps.version.outputs.tag }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           mkdir -p dist
 
-          # App: a standalone disk image (drag the app onto the Applications shortcut).
           STAGE="$(mktemp -d)"
+          trap 'rm -rf "$STAGE"' EXIT
           ditto "build/Slurm Monitor.app" "${STAGE}/Slurm Monitor.app"
           ln -s /Applications "${STAGE}/Applications"
           hdiutil create -volname "Slurm Monitor ${VERSION}" -srcfolder "${STAGE}" \
             -fs HFS+ -format UDZO -ov "dist/SlurmMonitor-${VERSION}-macOS.dmg"
-          rm -rf "${STAGE}"
 
-          (cd dist && shasum -a 256 *.dmg > SHA256SUMS.txt)
-          ls -l dist
+      - name: Upload disk image
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-dmg
+          path: dist/*.dmg
+          if-no-files-found: error
+
+  linux:
+    uses: ./.github/workflows/ci.yml
+    with:
+      release_tag: ${{ github.ref_name }}
+
+  publish:
+    needs: [macos, linux]
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download platform assets
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksum both assets
+        working-directory: dist
+        run: sha256sum *.dmg *.deb > SHA256SUMS.txt
 
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.version.outputs.tag }}
-          PRERELEASE: ${{ steps.version.outputs.prerelease }}
         run: |
+          TAG="$GITHUB_REF_NAME"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --clobber
+            gh release upload "$TAG" dist/*.dmg dist/*.deb dist/SHA256SUMS.txt --clobber
           else
             FLAGS=()
-            if [[ "$PRERELEASE" == "true" ]]; then FLAGS+=(--prerelease); fi
-            gh release create "$TAG" dist/* \
+            if [[ "$TAG" == *-* ]]; then FLAGS+=(--prerelease); fi
+            gh release create "$TAG" dist/*.dmg dist/*.deb dist/SHA256SUMS.txt \
               --verify-tag \
               --title "Slurm Monitor ${TAG}" \
               --notes-file .github/release-notes.md \
