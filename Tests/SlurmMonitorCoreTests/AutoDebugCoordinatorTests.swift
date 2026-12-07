@@ -1925,6 +1925,7 @@ private final class GateTransport: ClusterTransport, @unchecked Sendable {
     private let lock = NSLock()
     private var _probeGate: AsyncStream<Void>?
     private var probeContinuation: AsyncStream<Void>.Continuation?
+    private var probeStarted: AsyncStream<Void>.Continuation?
     private let runHandler: @Sendable (String, TimeInterval) async throws -> String
     private var _scripts: [String] = []
 
@@ -1938,26 +1939,35 @@ private final class GateTransport: ClusterTransport, @unchecked Sendable {
         return _scripts
     }
 
-    func armProbeGate() {
-        lock.lock()
-        let (stream, cont) = AsyncStream<Void>.makeStream()
-        _probeGate = stream
-        probeContinuation = cont
-        lock.unlock()
+    @discardableResult
+    func armProbeGate() -> AsyncStream<Void> {
+        let (gate, release) = AsyncStream<Void>.makeStream()
+        let (started, signalStart) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        lock.withLock {
+            _probeGate = gate
+            probeContinuation = release
+            probeStarted = signalStart
+        }
+        return started
     }
 
     func releaseProbeGate() {
-        lock.lock()
-        let cont = probeContinuation
-        _probeGate = nil
-        probeContinuation = nil
-        lock.unlock()
-        cont?.yield()
-        cont?.finish()
+        let (release, signalStart) = lock.withLock {
+            let continuations = (probeContinuation, probeStarted)
+            _probeGate = nil
+            probeContinuation = nil
+            probeStarted = nil
+            return continuations
+        }
+        signalStart?.finish()
+        release?.yield()
+        release?.finish()
     }
 
     func probe() async -> TransportState {
-        let gate: AsyncStream<Void>? = lock.withLock { _probeGate }
+        let (gate, signalStart) = lock.withLock { (_probeGate, probeStarted) }
+        signalStart?.yield()
+        signalStart?.finish()
         if let gate {
             for await _ in gate { break }
         }
@@ -2113,9 +2123,9 @@ private final class GateTransport: ClusterTransport, @unchecked Sendable {
     let settings = AppSettings(autoDebugEnabled: true, notificationEmail: "user@example.com")
     let clusterView = ClusterView(config: cluster, status: .live, snapshot: ClusterSnapshot(clusterID: cluster.id, fetchedAt: t0))
 
-    cancelGate.armProbeGate()
+    var probeStarted = cancelGate.armProbeGate().makeAsyncIterator()
     async let pendingCancel: Void = coordinator.cancelRun(sessionID, clusters: [clusterView])
-    await Task.yield()
+    _ = try #require(await probeStarted.next())
 
     useCancelGate.value = false
     await coordinator.pollActiveRuns(clusters: [clusterView], settings: settings)
