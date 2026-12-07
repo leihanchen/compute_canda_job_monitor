@@ -1054,13 +1054,11 @@ import Testing
     let receivedDir = root.appendingPathComponent("received")
     try FileManager.default.createDirectory(at: receivedDir, withIntermediateDirectories: true)
     let mockServerScript = root.appendingPathComponent("mock_smtp.py")
+    let stopFile = root.appendingPathComponent("smtp.stop")
     let serverPy = """
-    import os, signal, socket, ssl, sys, threading, time
+    import os, socket, ssl, sys, threading, time
 
     def main():
-        # Process can inherit a blocked SIGTERM from its Swift launcher thread on Linux.
-        signal.signal(signal.SIGTERM, signal.SIG_DFL)
-        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
         ppid = os.getppid()
         def watch_parent():
             while True:
@@ -1069,13 +1067,14 @@ import Testing
                     os._exit(0)
         threading.Thread(target=watch_parent, daemon=True).start()
 
-        cert_file, key_file, port_file, out_dir = sys.argv[1:5]
+        cert_file, key_file, port_file, out_dir, stop_file = sys.argv[1:6]
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.load_cert_chain(certfile=cert_file, keyfile=key_file)
 
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.bind(("127.0.0.1", 0))
         srv.listen(16)
+        srv.settimeout(0.2)
         port = srv.getsockname()[1]
         with open(port_file, "w") as f:
             f.write(str(port))
@@ -1157,9 +1156,13 @@ import Testing
                 except Exception:
                     pass
 
-        while True:
-            conn, _ = srv.accept()
+        while os.path.isdir(out_dir) and not os.path.exists(stop_file):
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                continue
             handle_conn(conn)
+        srv.close()
 
     if __name__ == "__main__":
         main()
@@ -1168,17 +1171,20 @@ import Testing
 
     let serverProcess = Process()
     serverProcess.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-    serverProcess.arguments = ["python3", mockServerScript.path, certPath, keyPath, portFile.path, receivedDir.path]
+    serverProcess.arguments = [
+        "python3", mockServerScript.path, certPath, keyPath, portFile.path, receivedDir.path, stopFile.path
+    ]
     serverProcess.standardOutput = FileHandle.nullDevice
     serverProcess.standardError = FileHandle.nullDevice
     serverProcess.standardInput = FileHandle.nullDevice
+    let serverExited = DispatchSemaphore(value: 0)
+    serverProcess.terminationHandler = { _ in serverExited.signal() }
     try serverProcess.run()
-    defer {
-        if serverProcess.isRunning {
-            serverProcess.terminate()
-            serverProcess.waitUntilExit()
-        }
+    func stopServer() {
+        try? Data().write(to: stopFile)
+        _ = serverExited.wait(timeout: .now() + .seconds(2))
     }
+    defer { stopServer() }
 
     var smtpPort: Int?
     for _ in 0..<50 {
