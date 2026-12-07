@@ -737,3 +737,55 @@ private let autoOff = AppSettings()
 
     #expect(coordinator.moves.count == 1)
 }
+
+// MARK: Cancel job
+
+@MainActor
+@Test func cancellingAJobOnALiveClusterScancelsExactlyTheCardId() async {
+    let rig = ResubmitRig()
+    defer { rig.cleanUp() }
+    let coordinator = rig.makeCoordinator()
+    let views = rig.views()
+
+    let result = await coordinator.cancelJob(clusterID: rig.source.id, jobID: "100_[0-99%10]", clusters: views)
+
+    #expect(result.failureValue == nil)
+    #expect(rig.world.read(\.scancels).contains(where: { $0.contains("rorqual:") && $0.contains("scancel '100_[0-99%10]'") }))
+}
+
+@MainActor
+@Test func cancellingAJobIsRefusedWhenTheClusterIsNotLive() async {
+    let rig = ResubmitRig()
+    defer { rig.cleanUp() }
+    let coordinator = rig.makeCoordinator()
+    var views = rig.views()
+    views = [
+        ClusterView(config: rig.source, status: .stale, snapshot: views[0].snapshot),
+        views[1]
+    ]
+
+    let result = await coordinator.cancelJob(clusterID: rig.source.id, jobID: "100_[0-99%10]", clusters: views)
+
+    #expect(result.failureValue?.message == "rorqual is not logged in")
+    #expect(rig.world.read(\.scancels).isEmpty)
+}
+
+@MainActor
+@Test func cancellingAJobWithAnActiveMoveAlsoCancelsTheCopyAndFinalizesTheMove() async throws {
+    let rig = ResubmitRig()
+    defer { rig.cleanUp() }
+    let coordinator = rig.makeCoordinator()
+    await coordinator.reconcile(clusters: rig.views(), settings: resubmitOn)
+    rig.globus.taskResult = .success(.succeeded)
+    await coordinator.reconcile(clusters: rig.views(), settings: resubmitOn)
+    #expect(coordinator.moves.first?.step == .racing)
+
+    let result = await coordinator.cancelJob(clusterID: rig.source.id, jobID: "100_[0-99%10]", clusters: rig.views())
+
+    #expect(result.failureValue == nil)
+    let move = try #require(coordinator.moves.first)
+    #expect(move.step == .cancelled)
+    let cancels = rig.world.read(\.scancels)
+    #expect(cancels.contains(where: { $0.contains("nibi:") && $0.contains("scancel '555'") }))
+    #expect(cancels.contains(where: { $0.contains("rorqual:") && $0.contains("scancel '100_[0-99%10]'") }))
+}

@@ -1,9 +1,8 @@
 import SlurmMonitorCore
 import SwiftUI
 
-/// Jobs tab grouping active and pending jobs by cluster with expandable details. Read-only except for the
-/// **Cancel move** button on jobs that belong to a cross-cluster resubmission and, while automatic resubmission
-/// is off, the **Move to…** menu on pending jobs.
+/// Jobs tab grouping active and pending jobs by cluster with expandable details. Actions: **Cancel job** on
+/// live-cluster cards, **Cancel move** on a resubmission, and, while automatic resubmission is off, **Move to…**.
 struct JobsTab: View {
     @EnvironmentObject private var env: AppEnvironment
 
@@ -11,7 +10,9 @@ struct JobsTab: View {
 
     @State private var expandedJobKeys: Set<String> = []
     @State private var confirmingMove: ManualMoveChoice?
+    @State private var confirmingCancelKey: String?
     @State private var moveErrors: [String: String] = [:]
+    @State private var cancelErrors: [String: String] = [:]
 
     private struct ManualMoveChoice {
         let key: String
@@ -144,6 +145,10 @@ struct JobsTab: View {
                 manualMoveRow(view: view, job: job, key: key)
             }
 
+            if !job.state.isTerminal {
+                cancelJobRow(view: view, job: job, key: key)
+            }
+
             if isExpanded {
                 expandedDetails(for: job)
             }
@@ -153,13 +158,15 @@ struct JobsTab: View {
     /// Shared typography for the move-status line and the **Move to…** control.
     private func resubmitLine<Trailing: View, Style: ShapeStyle>(
         _ text: String,
+        icon: String = "arrow.left.arrow.right",
+        iconColor: Color = .blue,
         color: Style = HierarchicalShapeStyle.secondary,
         @ViewBuilder trailing: () -> Trailing
     ) -> some View {
         HStack(spacing: 6) {
-            Image(systemName: "arrow.left.arrow.right")
+            Image(systemName: icon)
                 .font(.system(size: 9, weight: .semibold))
-                .foregroundStyle(.blue)
+                .foregroundStyle(iconColor)
             Text(text)
                 .font(.caption2)
                 .foregroundStyle(color)
@@ -251,6 +258,58 @@ struct JobsTab: View {
                 .controlSize(.mini)
             }
             if let message = moveErrors[key] {
+                Text(message)
+                    .font(.caption2)
+                    .foregroundStyle(.red)
+                    .lineLimit(3)
+            }
+        }
+    }
+
+    private func cancelJobRow(view: ClusterView, job: ActiveJob, key: String) -> some View {
+        let enabled = env.canCancelJob(job, on: view)
+        return VStack(alignment: .leading, spacing: 2) {
+            if confirmingCancelKey == key, enabled {
+                Text("Cancel \(job.id) on \(view.config.name)?")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 6) {
+                    Button("Cancel job", role: .destructive) {
+                        confirmingCancelKey = nil
+                        cancelErrors[key] = nil
+                        Task {
+                            cancelErrors[key] = await env.cancelJob(job, on: view.config)
+                        }
+                    }
+                    Button("Keep") {
+                        confirmingCancelKey = nil
+                    }
+                }
+                .controlSize(.mini)
+            } else {
+                Button {
+                    guard enabled else { return }
+                    confirmingCancelKey = key
+                    cancelErrors[key] = nil
+                } label: {
+                    resubmitLine(
+                        "Cancel job",
+                        icon: "xmark.circle",
+                        iconColor: enabled ? .secondary : Color.secondary.opacity(0.5),
+                        color: enabled ? HierarchicalShapeStyle.secondary : HierarchicalShapeStyle.tertiary
+                    ) {
+                        if let hint = env.cancelJobHint(on: view) {
+                            Text(hint)
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+                .disabled(!enabled)
+            }
+            if let message = cancelErrors[key] {
                 Text(message)
                     .font(.caption2)
                     .foregroundStyle(.red)

@@ -602,7 +602,44 @@ public final class ResubmitCoordinator: ObservableObject {
         return jobID
     }
 
-    // MARK: - Manual cancel
+    // MARK: - Cancel job
+
+    /// Cancels the Jobs-tab card `jobID` on `clusterID`. If that job belongs to an active move, the move is
+    /// cleaned up first (pending copy or in-flight transfer) so nothing is left orphaned, then this job is cancelled.
+    public func cancelJob(clusterID: UUID, jobID: String, clusters: [ClusterView]) async -> Result<Void, CancelJobError> {
+        guard let view = clusters.first(where: { $0.config.id == clusterID }) else {
+            return .failure(CancelJobError(message: "Cluster is no longer configured"))
+        }
+        guard view.status == .live else {
+            return .failure(CancelJobError(message: "\(view.config.name) is not logged in"))
+        }
+
+        if let link = move(forClusterID: clusterID, jobID: jobID), !link.move.step.isTerminal, link.move.step.isCancellable {
+            let ok = await cancelMove(link.move.id, clusters: clusters)
+            if ok, link.side == .copy {
+                return .success(())
+            }
+            if !ok {
+                if link.move.step == .transferring {
+                    return .failure(CancelJobError(message: "Could not cancel the transfer"))
+                }
+                if link.move.step == .racing,
+                   let destination = clusters.first(where: { $0.config.id == link.move.destinationClusterID }),
+                   let copyJobID = link.move.copyJobID,
+                   await sideState(of: destination.config, jobID: copyJobID) == .pending
+                {
+                    return .failure(CancelJobError(message: "Could not cancel the copy on \(destination.config.name)"))
+                }
+            }
+        }
+
+        switch await scancel(jobID, on: view.config) {
+        case .ok:
+            return .success(())
+        case .error(let message):
+            return .failure(CancelJobError(message: message))
+        }
+    }
 
     /// Cancels a move that has not produced a started job. Returns `false` when it is too late or a command failed.
     public func cancelMove(_ id: UUID, clusters: [ClusterView]) async -> Bool {
@@ -721,5 +758,10 @@ public final class ResubmitCoordinator: ObservableObject {
 
 /// Why a manual **Move to…** could not be started; `message` is shown to the user.
 public struct ManualMoveError: Error, Equatable, Sendable {
+    public var message: String
+}
+
+/// Why a Jobs-tab **Cancel job** could not be completed; `message` is shown in the row.
+public struct CancelJobError: Error, Equatable, Sendable {
     public var message: String
 }

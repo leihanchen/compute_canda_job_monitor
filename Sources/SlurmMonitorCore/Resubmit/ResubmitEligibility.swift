@@ -51,6 +51,17 @@ public enum ResubmitEligibility {
         }
     }
 
+    /// The exact Slurm id to pass to `scancel` for this Jobs-tab card. Array subset cards such as
+    /// `27766987_[3-5]` or `27897095_[1]` are cancelled as written, never reduced to the master id.
+    public static func scancelJobID(for job: ActiveJob) -> String {
+        job.id
+    }
+
+    /// `true` when the Jobs-tab **Cancel job** control may run `scancel` (cluster live, job not finished).
+    public static func canCancelJob(state: JobState, clusterStatus: ClusterStatus) -> Bool {
+        !state.isTerminal && clusterStatus == .live
+    }
+
     /// `true` when the user may start a move by hand: every visible task is pending, none is an app-made copy,
     /// and no move for it is active or finished (a failed or cancelled one without a copy may be retried).
     public static func canMoveManually(masterJobID: String, in view: ClusterView, moves: [ResubmitMove]) -> Bool {

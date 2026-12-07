@@ -578,6 +578,28 @@ final class AppEnvironment: ObservableObject {
         }
     }
 
+    func canCancelJob(_ job: ActiveJob, on view: ClusterView) -> Bool {
+        ResubmitEligibility.canCancelJob(state: job.state, clusterStatus: view.status)
+    }
+
+    func cancelJobHint(on view: ClusterView) -> String? {
+        view.status == .live ? nil : "— not logged in"
+    }
+
+    /// Cleans up an active move if needed, then `scancel`s this card's id. Triggers a refresh on success.
+    func cancelJob(_ job: ActiveJob, on cluster: ClusterConfig) async -> String? {
+        let jobID = ResubmitEligibility.scancelJobID(for: job)
+        switch await resubmit.cancelJob(clusterID: cluster.id, jobID: jobID, clusters: model.clusters) {
+        case .failure(let error):
+            return error.message
+        case .success:
+            Task { @MainActor [weak self] in
+                await self?.refreshAll(.manual)
+            }
+            return nil
+        }
+    }
+
     func cancelResubmitMove(_ id: UUID) {
         Task { @MainActor [weak self] in
             guard let self else { return }

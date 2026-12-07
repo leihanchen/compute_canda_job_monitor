@@ -242,6 +242,14 @@ private func pendingMove() -> ResubmitMove {
     #expect(!found.contains("SHOULD-NOT-RUN") && !missing.contains("SHOULD-NOT-RUN"))
 }
 
+@Test func scancelScriptQuotesArraySubsetIdsSoTheShellDoesNotExpandThem() {
+    #expect(ResubmitRemote.scancelScript(jobID: "29688547").contains("scancel '29688547'"))
+    #expect(ResubmitRemote.scancelScript(jobID: "27897095_[1]").contains("scancel '27897095_[1]'"))
+    let subset = ResubmitRemote.scancelScript(jobID: "27766987_[3-5]")
+    #expect(subset.contains("scancel '27766987_[3-5]'"))
+    #expect(!subset.contains("scancel '27766987'"))
+}
+
 @Test func scancelParserReadsOutcomes() {
     #expect(ResubmitRemote.parseScancel("@@OK\n@@END\n") == .ok)
     #expect(ResubmitRemote.parseScancel("@@ERR Invalid job id\n@@END\n") == .error("Invalid job id"))

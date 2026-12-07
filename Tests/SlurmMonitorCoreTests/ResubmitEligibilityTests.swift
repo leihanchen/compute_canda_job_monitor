@@ -273,3 +273,23 @@ private func manualMove(_ step: ResubmitStep, on source: ClusterView, jobID: Str
     #expect(allowed(manualMove(.cancelled, on: source)))
     #expect(!allowed(manualMove(.failed, on: source, copyJobID: "55")))
 }
+
+// MARK: Cancel job
+
+@Test func scancelUsesTheCardIdIncludingArraySubsetsAndNeverTheMasterAlone() {
+    #expect(ResubmitEligibility.scancelJobID(for: job("29688547")) == "29688547")
+    #expect(ResubmitEligibility.scancelJobID(for: job("27897095_[1]")) == "27897095_[1]")
+    #expect(ResubmitEligibility.scancelJobID(for: job("27766987_[3-5]")) == "27766987_[3-5]")
+    #expect(ResubmitEligibility.scancelJobID(for: job("100_[0-99%10]")) == "100_[0-99%10]")
+    #expect(ResubmitEligibility.masterID(of: "27766987_[3-5]") == "27766987")
+}
+
+@Test func cancelJobIsEnabledOnlyOnALiveClusterForAnUnfinishedJob() {
+    #expect(ResubmitEligibility.canCancelJob(state: .pending, clusterStatus: .live))
+    #expect(ResubmitEligibility.canCancelJob(state: .running, clusterStatus: .live))
+    #expect(ResubmitEligibility.canCancelJob(state: .completing, clusterStatus: .live))
+    #expect(!ResubmitEligibility.canCancelJob(state: .pending, clusterStatus: .stale))
+    #expect(!ResubmitEligibility.canCancelJob(state: .running, clusterStatus: .loggingIn))
+    #expect(!ResubmitEligibility.canCancelJob(state: .completed, clusterStatus: .live))
+    #expect(!ResubmitEligibility.canCancelJob(state: .cancelled, clusterStatus: .live))
+}

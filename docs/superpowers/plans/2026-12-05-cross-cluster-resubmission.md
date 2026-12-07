@@ -7269,6 +7269,8 @@ cd "$WT" && git add README.md docs/superpowers/plans && git commit -m "docs: doc
 
   12. Manual move (automatic resubmission **off**): hold a job in `$SCRATCH/smon-e2e` on nibi (`sbatch --hold job.sh`). Launch with `SLURM_MONITOR_RESUBMIT_WAIT_SECONDS=120` (or wait the Settings interval). Before that wait elapses, **Move to…** is visible but greyed, with a caption such as `Move available after 2m pending (≈1m left)`, in the same caption size as the move-status line. After the wait, the menu lists tamia (unusable clusters greyed with a reason). Choose tamia, read the confirmation, click **Move and submit**, and expect the badge "Moving to tamia · …". Confirm the copy appears on tamia with the `smon-move:` comment and the right account. Turn automatic resubmission on and confirm **Move to…** disappears. Then retry on a job whose move failed (for example with a deliberately wrong pairing) and confirm **Move to…** is offered again.
 
+  13. Cancel job: on a live cluster, a pending or running card shows **Cancel job** in the same caption size as the move-status line. When the cluster is not live the control is greyed with "— not logged in". Confirm, then check `squeue` that only that card's id is gone (an array subset such as `27766987_[3-5]` must not cancel the rest of the array). If the card has an active move, the copy on the other cluster is cancelled too.
+
 - [ ] **Step 6: Stop.** Do not push. Report the branch name, `git log --oneline` for the 14 task commits, the `swt` output, and the manual-check results to Yu Chu and wait for an explicit yes before any push or PR.
 
 ---
