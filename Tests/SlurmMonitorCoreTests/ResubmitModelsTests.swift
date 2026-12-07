@@ -89,3 +89,26 @@ private func move(
 
     #expect(terminal == [.succeeded, .failed, .cancelled])
 }
+
+@Test func onlyUnstartedStepsCanBeCancelledByTheUser() {
+    #expect(ResubmitStep.allCases.filter(\.isCancellable) == [.inspecting, .picking, .transferring, .racing])
+}
+
+@Test func badgeTextDescribesEachSideOfTheMove() {
+    #expect(move(step: .picking).badgeText(side: .original) == "Moving to another cluster · choosing cluster")
+
+    var item = move(step: .transferring)
+    item.destinationClusterName = "nibi"
+
+    #expect(item.badgeText(side: .original) == "Moving to nibi · transferring")
+    #expect(item.badgeText(side: .copy) == "Copy of 100 from rorqual · transferring")
+
+    item.step = .failed
+    item.lastError = "Endpoint not found"
+    #expect(item.badgeText(side: .original) == "Move failed: Endpoint not found")
+
+    item.step = .cancelled
+    #expect(item.badgeText(side: .original) == "Move cancelled")
+    item.step = .succeeded
+    #expect(item.badgeText(side: .copy) == "Move finished")
+}

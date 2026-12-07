@@ -7066,6 +7066,8 @@ The text and the "can it be cancelled" rule live in `Core` so they are unit-test
 }
 
 @Test func badgeTextDescribesEachSideOfTheMove() {
+    #expect(move(step: .picking).badgeText(side: .original) == "Moving to another cluster · choosing cluster")
+
     var item = move(step: .transferring)
     item.destinationClusterName = "nibi"
 
@@ -7198,7 +7200,7 @@ Expected: `Build complete!`.
 
 
 ```bash
-cd "$WT" && git add Sources/SlurmMonitorCore/Resubmit/ResubmitModels.swift Tests/SlurmMonitorCoreTests/ResubmitModelsTests.swift Sources/SlurmMonitorApp/Views/JobsTab.swift \
+cd "$WT" && git add Sources/SlurmMonitorCore/Resubmit/ResubmitModels.swift Tests/SlurmMonitorCoreTests/ResubmitModelsTests.swift Sources/SlurmMonitorApp/Views/JobsTab.swift docs/superpowers/plans \
   && git commit -m "feat(resubmit): show a move badge on jobs and let the user cancel a move"
 ```
 

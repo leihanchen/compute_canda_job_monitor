@@ -1,7 +1,8 @@
 import SlurmMonitorCore
 import SwiftUI
 
-/// Strictly read-only Jobs tab grouping active and pending jobs by cluster with expandable details.
+/// Jobs tab grouping active and pending jobs by cluster with expandable details. Read-only except for the
+/// **Cancel move** button on jobs that belong to a cross-cluster resubmission.
 struct JobsTab: View {
     @EnvironmentObject private var env: AppEnvironment
 
@@ -126,8 +127,40 @@ struct JobsTab: View {
             }
             .buttonStyle(.plain)
 
+            if let link = env.resubmit.move(forClusterID: cluster.id, jobID: job.id) {
+                resubmitRow(link.move, side: link.side, jobState: job.state)
+            }
+
             if isExpanded {
                 expandedDetails(for: job)
+            }
+        }
+    }
+
+    private func resubmitRow(_ move: ResubmitMove, side: ResubmitSide, jobState: JobState) -> some View {
+        let canCancel = move.step.isCancellable && (move.step != .racing || jobState == .pending)
+        return VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                Image(systemName: "arrow.left.arrow.right")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(.blue)
+                Text(move.badgeText(side: side))
+                    .font(.caption2)
+                    .foregroundStyle(move.step == .failed ? .red : .secondary)
+                    .lineLimit(2)
+                Spacer(minLength: 4)
+                if canCancel {
+                    Button("Cancel move") {
+                        env.cancelResubmitMove(move.id)
+                    }
+                    .controlSize(.mini)
+                }
+            }
+            if let warning = move.warning {
+                Text(warning)
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                    .lineLimit(3)
             }
         }
     }

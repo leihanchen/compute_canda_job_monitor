@@ -35,6 +35,16 @@ public enum ResubmitStep: String, Codable, CaseIterable, Equatable, Sendable {
         case .cancelled: return "cancelled"
         }
     }
+
+    /// `true` while the user can still cancel the move (no job has started yet).
+    public var isCancellable: Bool {
+        switch self {
+        case .inspecting, .picking, .transferring, .racing:
+            return true
+        case .submitting, .cancellingLoser, .succeeded, .failed, .cancelled:
+            return false
+        }
+    }
 }
 
 /// Which side of a move a job belongs to.
@@ -129,6 +139,25 @@ public struct ResubmitMove: Codable, Identifiable, Equatable, Sendable {
     /// `sbatch --comment` value that tags the copy so a restart can find an already-accepted submission.
     public var commentTag: String {
         "\(Self.commentTagPrefix)\(id.uuidString.lowercased())"
+    }
+
+    /// One-line Jobs-tab badge for the job on `side` of this move.
+    public func badgeText(side: ResubmitSide) -> String {
+        switch step {
+        case .failed:
+            return "Move failed: \(lastError ?? "unknown error")"
+        case .cancelled:
+            return "Move cancelled"
+        case .succeeded:
+            return "Move finished"
+        case .inspecting, .picking, .transferring, .submitting, .racing, .cancellingLoser:
+            switch side {
+            case .original:
+                return "Moving to \(destinationClusterName ?? "another cluster") · \(step.displayName)"
+            case .copy:
+                return "Copy of \(originalJobID) from \(sourceClusterName) · \(step.displayName)"
+            }
+        }
     }
 
     /// `true` when `jobID` on `clusterID` is this move's original or its copy (one-move rule).
