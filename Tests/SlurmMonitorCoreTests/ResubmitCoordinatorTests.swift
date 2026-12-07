@@ -584,3 +584,120 @@ private final class Seen: @unchecked Sendable {
     let script = try #require(rig.world.read(\.submitScripts).first)
     #expect(!script.contains("sbatch"))
 }
+
+// MARK: Manual moves (automatic resubmission off)
+
+private let autoOff = AppSettings()
+
+@MainActor
+@Test func aManualMoveUsesTheChosenClusterEvenWithAutomaticResubmissionOffAndNoWait() async throws {
+    let rig = ResubmitRig()
+    defer { rig.cleanUp() }
+    let coordinator = rig.makeCoordinator()
+    let views = rig.views(jobs: [rig.pendingArray(submittedHoursAgo: 0.1)])
+
+    let started = await coordinator.startManualMove(
+        masterJobID: "100",
+        sourceClusterID: rig.source.id,
+        destinationClusterID: rig.destination.id,
+        clusters: views
+    )
+    await coordinator.reconcile(clusters: views, settings: autoOff)
+
+    #expect(started.failureValue == nil)
+    let move = try #require(coordinator.moves.first)
+    #expect(move.forcedDestinationID == rig.destination.id)
+    #expect(move.step == .transferring)
+    #expect(move.destinationClusterName == "nibi")
+    #expect(rig.globus.starts.count == 1)
+}
+
+@MainActor
+@Test func aManualMoveNeverAsksTheOtherClustersAndFailsClearlyWhenTheChosenOneIsFull() async throws {
+    let rig = ResubmitRig()
+    defer { rig.cleanUp() }
+    rig.world.set(\.destinationDisk, "/project (group def-pi)   999GB/1000GB   10/1000k")
+    let coordinator = rig.makeCoordinator()
+    let extra = ClusterConfig(name: "extra", host: "extra.example.org", username: "tester")
+    let views = rig.views() + [ClusterView(config: extra, status: .live, snapshot: nil)]
+
+    _ = await coordinator.startManualMove(
+        masterJobID: "100",
+        sourceClusterID: rig.source.id,
+        destinationClusterID: rig.destination.id,
+        clusters: views
+    )
+    await coordinator.reconcile(clusters: views, settings: autoOff)
+
+    let move = try #require(coordinator.moves.first)
+    #expect(move.step == .failed)
+    #expect(move.lastError == "nibi: not enough free space")
+    #expect(rig.globus.starts.isEmpty)
+    #expect(rig.notes.items.map(\.title) == ["Resubmission failed"])
+}
+
+@MainActor
+@Test func aManualMoveIsRefusedWhenGlobusIsSignedOutOrTheDestinationIsUnavailable() async {
+    let rig = ResubmitRig()
+    defer { rig.cleanUp() }
+    let coordinator = rig.makeCoordinator()
+
+    rig.globus.session = .signedOut
+    let signedOut = await coordinator.startManualMove(
+        masterJobID: "100", sourceClusterID: rig.source.id, destinationClusterID: rig.destination.id, clusters: rig.views()
+    )
+    rig.globus.session = .signedIn
+    let notLive = await coordinator.startManualMove(
+        masterJobID: "100", sourceClusterID: rig.source.id, destinationClusterID: rig.destination.id,
+        clusters: rig.views(destinationStatus: .stale)
+    )
+
+    #expect(signedOut.failureValue?.message == GlobusError.notSignedIn.message)
+    #expect(notLive.failureValue?.message == "nibi: not logged in")
+    #expect(coordinator.moves.isEmpty)
+}
+
+@MainActor
+@Test func aSecondManualMoveOfTheSameJobIsRefusedButARetryAfterAFailureIsAllowed() async throws {
+    let rig = ResubmitRig()
+    defer { rig.cleanUp() }
+    let coordinator = rig.makeCoordinator()
+    let views = rig.views()
+    func start() async -> Result<Void, ManualMoveError> {
+        await coordinator.startManualMove(
+            masterJobID: "100", sourceClusterID: rig.source.id, destinationClusterID: rig.destination.id, clusters: views
+        )
+    }
+
+    let first = await start()
+    let second = await start()
+
+    #expect(first.failureValue == nil)
+    #expect(second.failureValue?.message == "100 can no longer be moved (not pending, or already moved)")
+    #expect(coordinator.moves.count == 1)
+
+    rig.world.set(\.destinationDisk, "/project (group def-pi)   999GB/1000GB   10/1000k")
+    await coordinator.reconcile(clusters: views, settings: autoOff)
+    #expect(coordinator.moves.first?.step == .failed)
+
+    let retry = await start()
+    #expect(retry.failureValue == nil)
+    #expect(coordinator.moves.count == 2)
+}
+
+@MainActor
+@Test func automaticResubmissionDoesNotTouchAJobWhoseManualMoveFailed() async throws {
+    let rig = ResubmitRig()
+    defer { rig.cleanUp() }
+    rig.world.set(\.destinationDisk, "/project (group def-pi)   999GB/1000GB   10/1000k")
+    let coordinator = rig.makeCoordinator()
+    let views = rig.views()
+    _ = await coordinator.startManualMove(
+        masterJobID: "100", sourceClusterID: rig.source.id, destinationClusterID: rig.destination.id, clusters: views
+    )
+    await coordinator.reconcile(clusters: views, settings: autoOff)
+
+    await coordinator.reconcile(clusters: views, settings: resubmitOn)
+
+    #expect(coordinator.moves.count == 1)
+}

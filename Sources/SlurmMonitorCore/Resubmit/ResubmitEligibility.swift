@@ -9,6 +9,12 @@ public struct EligibleJob: Equatable, Sendable {
     public var tasks: [ActiveJob]
 }
 
+/// One cluster in the manual **Move to…** menu; `unavailableReason` is set when it cannot be chosen right now.
+public struct MoveDestination: Equatable, Sendable {
+    public var cluster: ClusterConfig
+    public var unavailableReason: String?
+}
+
 /// Decides which pending jobs may start a cross-cluster move.
 public enum ResubmitEligibility {
     /// `"123"`, `"123_5"`, and `"123_[0-9%2]"` map to `"123"`; heterogeneous (`+`) or non-numeric IDs map to `nil`.
@@ -23,6 +29,40 @@ public enum ResubmitEligibility {
     /// Every visible active row of `masterJobID` on `view`.
     public static func tasks(of masterJobID: String, in view: ClusterView) -> [ActiveJob] {
         (view.snapshot?.active ?? []).filter { masterID(of: $0.id) == masterJobID }
+    }
+
+    /// The other enabled clusters for the manual menu. Path, account and headroom problems are only known after
+    /// the repository is inspected, so they surface as a failed move rather than here.
+    public static func moveDestinations(
+        from source: ClusterConfig,
+        clusters: [ClusterView],
+        collections: GlobusCollections
+    ) -> [MoveDestination] {
+        clusters.filter { $0.config.enabled && $0.config.id != source.id }.map { view in
+            let reason: String?
+            if view.status != .live {
+                reason = "not logged in"
+            } else if collections.collectionID(forCluster: view.config.name) == nil {
+                reason = "no Globus collection configured"
+            } else {
+                reason = nil
+            }
+            return MoveDestination(cluster: view.config, unavailableReason: reason)
+        }
+    }
+
+    /// `true` when the user may start a move by hand: every visible task is pending, none is an app-made copy,
+    /// and no move for it is active or finished (a failed or cancelled one without a copy may be retried).
+    public static func canMoveManually(masterJobID: String, in view: ClusterView, moves: [ResubmitMove]) -> Bool {
+        guard view.config.enabled, view.status == .live else { return false }
+        let tasks = tasks(of: masterJobID, in: view)
+        guard !tasks.isEmpty, tasks.allSatisfy({ $0.state == .pending }),
+              !tasks.contains(where: { $0.comment?.contains(ResubmitMove.commentTagPrefix) == true })
+        else { return false }
+        return !moves.contains { move in
+            move.involves(clusterID: view.config.id, masterJobID: masterJobID)
+                && !((move.step == .failed || move.step == .cancelled) && move.copyJobID == nil)
+        }
     }
 
     public static func eligibleJobs(

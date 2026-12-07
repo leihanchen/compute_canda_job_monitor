@@ -169,3 +169,71 @@ private func eligible(_ views: [ClusterView], moves: [ResubmitMove] = [], hours:
     #expect(text.contains("JobState=PENDING"))
     #expect(text.contains("SubmitLine="))
 }
+
+// MARK: Manual moves
+
+private func manualMove(_ step: ResubmitStep, on source: ClusterView, jobID: String = "1", copyJobID: String? = nil) -> ResubmitMove {
+    var move = ResubmitMove(
+        sourceClusterID: source.config.id,
+        sourceClusterName: source.config.name,
+        originalJobID: jobID,
+        jobName: "train",
+        isArray: false,
+        step: step,
+        createdAt: now
+    )
+    move.copyJobID = copyJobID
+    return move
+}
+
+@Test func manualDestinationsListOtherClustersAndSayWhyOneIsUnavailable() {
+    let source = view("nibi", jobs: [job("1")])
+    let tamia = view("tamia", jobs: [])
+    let rorqual = view("rorqual", status: .stale, jobs: [])
+    let narval = view("narval", jobs: [])
+    let off = view("fir", enabled: false, jobs: [])
+
+    let list = ResubmitEligibility.moveDestinations(
+        from: source.config,
+        clusters: [source, tamia, rorqual, narval, off],
+        collections: GlobusCollections(["nibi": "c1", "tamia": "c2", "rorqual": "c3"])
+    )
+
+    #expect(list.map(\.cluster.name) == ["tamia", "rorqual", "narval"])
+    #expect(list.map(\.unavailableReason) == [nil, "not logged in", "no Globus collection configured"])
+}
+
+@Test func aFreshPendingJobCanBeMovedByHandWithoutWaiting() {
+    let source = view(jobs: [job("1", submittedHoursAgo: 0.1)])
+
+    #expect(ResubmitEligibility.canMoveManually(masterJobID: "1", in: source, moves: []))
+}
+
+@Test func manualMoveIsRefusedForRunningMixedOrTaggedJobsAndUnusableClusters() {
+    let running = view(jobs: [job("1", state: .running)])
+    let mixed = view(jobs: [job("2_0", state: .running), job("2_[1-3]")])
+    var copy = job("3")
+    copy.comment = "smon-move:abc"
+    let tagged = view(jobs: [copy])
+    let stale = view(status: .stale, jobs: [job("4")])
+
+    #expect(!ResubmitEligibility.canMoveManually(masterJobID: "1", in: running, moves: []))
+    #expect(!ResubmitEligibility.canMoveManually(masterJobID: "2", in: mixed, moves: []))
+    #expect(!ResubmitEligibility.canMoveManually(masterJobID: "3", in: tagged, moves: []))
+    #expect(!ResubmitEligibility.canMoveManually(masterJobID: "4", in: stale, moves: []))
+    #expect(!ResubmitEligibility.canMoveManually(masterJobID: "9", in: running, moves: []))
+}
+
+@Test func manualMoveIsRefusedWhileAMoveIsActiveOrFinishedButAllowedAfterAFailureOrCancel() {
+    let source = view(jobs: [job("1")])
+    func allowed(_ move: ResubmitMove) -> Bool {
+        ResubmitEligibility.canMoveManually(masterJobID: "1", in: source, moves: [move])
+    }
+
+    for step in [ResubmitStep.inspecting, .picking, .transferring, .submitting, .racing, .cancellingLoser, .succeeded] {
+        #expect(!allowed(manualMove(step, on: source)), "\(step)")
+    }
+    #expect(allowed(manualMove(.failed, on: source)))
+    #expect(allowed(manualMove(.cancelled, on: source)))
+    #expect(!allowed(manualMove(.failed, on: source, copyJobID: "55")))
+}

@@ -7267,9 +7267,20 @@ cd "$WT" && git add README.md docs/superpowers/plans && git commit -m "docs: doc
   10. Force failures: run `globus logout`, wait for the next refresh, and confirm the "Automatic resubmission is paused" notification and that the original job is still pending. Then remove one destination's collection ID from `globus-collections.json` and confirm the "Resubmission failed" notification (and the email if you enabled it). Cancel your held test jobs afterwards.
   11. Vanished side: with a move queued on both sides, `scancel` the copy yourself and confirm the "Resubmission: one side disappeared before starting" notification and the orange warning on the original's row.
 
+  12. Manual move (automatic resubmission **off**): hold a job in `$SCRATCH/smon-e2e` on nibi (`sbatch --hold job.sh`). In the Jobs tab the pending row shows **Move to…**; the menu lists tamia (and shows any unusable cluster greyed out with a reason). Choose tamia, read the confirmation, click **Move and submit**, and expect the badge "Moving to tamia · …" without waiting. Confirm the copy appears on tamia with the `smon-move:` comment and the right account. Turn automatic resubmission on and confirm **Move to…** disappears. Then retry on a job whose move failed (for example with a deliberately wrong pairing) and confirm **Move to…** is offered again.
+
 - [ ] **Step 6: Stop.** Do not push. Report the branch name, `git log --oneline` for the 14 task commits, the `swt` output, and the manual-check results to Yu Chu and wait for an explicit yes before any push or PR.
 
 ---
+
+## Task 15: Manual **Move to…** (automatic resubmission off)
+
+Added after the live end-to-end run. Files: `ResubmitModels.swift` (`ResubmitMove.forcedDestinationID`), `ResubmitEligibility.swift` (`MoveDestination`, `moveDestinations`, `canMoveManually`), `ResubmitCoordinator.swift` (`startManualMove`, `ManualMoveError`, reconcile rerun flag, forced candidate list in `runStart`), `AppEnvironment.swift`, `JobsTab.swift`, with tests in `ResubmitEligibilityTests` and `ResubmitCoordinatorTests`.
+
+- `startManualMove` only records a move (with the chosen destination) after cheap checks: the job is pending with no active or finished move, the destination is live with a Globus collection ID, the source has one, and Globus is signed in. The normal reconcile pass then runs it, so there is one code path and one in-flight guard. A move started during a pass triggers one more pass instead of waiting for the next refresh.
+- The picker is given only the chosen cluster, so there is no ranking, but path mapping, account translation, the `--test-only` dry run and the free space and file count checks still apply; a failure reads `nibi: not enough free space` and posts the usual "Resubmission failed" notification.
+- The menu is offered only while automatic resubmission is off. A failed or cancelled move without a copy can be retried; an active or finished one cannot. Auto mode never re-moves a job that has any move record.
+- The menu cannot know in advance whether a project path needs a pairing or an account can be translated (the repository is inspected only after the move starts), so those show up as a failed move, not a greyed-out entry.
 
 ## Spec Coverage Map
 

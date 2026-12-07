@@ -530,6 +530,39 @@ final class AppEnvironment: ObservableObject {
         await reconcileResubmit()
     }
 
+    /// The **Move to…** menu is only offered while automatic resubmission is off.
+    func canMoveManually(_ job: ActiveJob, on view: ClusterView) -> Bool {
+        guard !settings.autoResubmitEnabled, job.state == .pending,
+              let master = ResubmitEligibility.masterID(of: job.id)
+        else {
+            return false
+        }
+        return resubmit.canMoveManually(masterJobID: master, in: view)
+    }
+
+    func manualMoveDestinations(from cluster: ClusterConfig) -> [MoveDestination] {
+        resubmit.moveDestinations(from: cluster, clusters: model.clusters)
+    }
+
+    /// Records the move and lets the normal reconcile pass run it; returns an error message when it cannot start.
+    func startManualResubmit(job: ActiveJob, source: ClusterConfig, destination: ClusterConfig) async -> String? {
+        guard let master = ResubmitEligibility.masterID(of: job.id) else { return "Unsupported job id \(job.id)" }
+        switch await resubmit.startManualMove(
+            masterJobID: master,
+            sourceClusterID: source.id,
+            destinationClusterID: destination.id,
+            clusters: model.clusters
+        ) {
+        case .failure(let error):
+            return error.message
+        case .success:
+            Task { @MainActor [weak self] in
+                await self?.reconcileResubmit()
+            }
+            return nil
+        }
+    }
+
     func cancelResubmitMove(_ id: UUID) {
         Task { @MainActor [weak self] in
             guard let self else { return }

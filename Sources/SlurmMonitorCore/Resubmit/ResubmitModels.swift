@@ -60,6 +60,8 @@ public struct ResubmitMove: Codable, Identifiable, Equatable, Sendable {
     public var sourceClusterName: String
     public var destinationClusterID: UUID?
     public var destinationClusterName: String?
+    /// Set by a manual **Move to…**: the only cluster the picker may consider (no ranking).
+    public var forcedDestinationID: UUID?
     /// Master job ID on the source cluster (`ArrayJobId` for arrays, otherwise the plain job ID).
     public var originalJobID: String
     public var jobName: String
@@ -108,6 +110,7 @@ public struct ResubmitMove: Codable, Identifiable, Equatable, Sendable {
         self.sourceClusterName = sourceClusterName
         self.destinationClusterID = nil
         self.destinationClusterName = nil
+        self.forcedDestinationID = nil
         self.originalJobID = originalJobID
         self.jobName = jobName
         self.isArray = isArray

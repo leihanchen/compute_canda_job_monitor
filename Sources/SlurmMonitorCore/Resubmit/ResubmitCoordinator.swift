@@ -23,6 +23,7 @@ public final class ResubmitCoordinator: ObservableObject {
 
     private var settings = AppSettings()
     private var isReconciling = false
+    private var rerunRequested = false
     private var lastGlobusIssue: GlobusSessionStatus?
 
     /// `true` while a Globus transfer is polling or a losing-side `scancel` is being retried.
@@ -80,6 +81,14 @@ public final class ResubmitCoordinator: ObservableObject {
         guard !isReconciling else { return }
         isReconciling = true
         defer { isReconciling = false }
+        // A manual move started during a pass is picked up by one more pass instead of waiting for the next refresh.
+        repeat {
+            rerunRequested = false
+            await reconcilePass(clusters: clusters, settings: settings)
+        } while rerunRequested
+    }
+
+    private func reconcilePass(clusters: [ClusterView], settings: AppSettings) async {
         self.settings = settings
 
         // A submit that actually queued a copy but failed to parse the id leaves the move failed; look it up by tag.
@@ -127,6 +136,68 @@ public final class ResubmitCoordinator: ObservableObject {
             persist()
             await advance(move.id, clusters: clusters)
         }
+    }
+
+    // MARK: - Manual move
+
+    /// The other clusters offered by **Move to…**, each with the reason it is unavailable (if any).
+    public func moveDestinations(from source: ClusterConfig, clusters: [ClusterView]) -> [MoveDestination] {
+        ResubmitEligibility.moveDestinations(from: source, clusters: clusters, collections: collections())
+    }
+
+    public func canMoveManually(masterJobID: String, in view: ClusterView) -> Bool {
+        ResubmitEligibility.canMoveManually(masterJobID: masterJobID, in: view, moves: moves)
+    }
+
+    /// Records a move to `destinationClusterID` for a pending job; the normal reconcile pass then inspects, checks
+    /// headroom, transfers, submits and races exactly as for an automatic move. Works with automatic resubmission off.
+    public func startManualMove(
+        masterJobID: String,
+        sourceClusterID: UUID,
+        destinationClusterID: UUID,
+        clusters: [ClusterView]
+    ) async -> Result<Void, ManualMoveError> {
+        guard let source = clusters.first(where: { $0.config.id == sourceClusterID }),
+              canMoveManually(masterJobID: masterJobID, in: source)
+        else {
+            return .failure(ManualMoveError(message: "\(masterJobID) can no longer be moved (not pending, or already moved)"))
+        }
+        guard let destination = moveDestinations(from: source.config, clusters: clusters)
+            .first(where: { $0.cluster.id == destinationClusterID })
+        else {
+            return .failure(ManualMoveError(message: "Destination cluster is not configured"))
+        }
+        if let reason = destination.unavailableReason {
+            return .failure(ManualMoveError(message: "\(destination.cluster.name): \(reason)"))
+        }
+        guard collections().collectionID(forCluster: source.config.name) != nil else {
+            return .failure(ManualMoveError(message: GlobusError.noCollection(source.config.name).message))
+        }
+        let status = await globus.sessionStatus()
+        globusStatus = status
+        guard status == .signedIn else {
+            let cause: GlobusError = status == .cliMissing ? .cliMissing : .notSignedIn
+            return .failure(ManualMoveError(message: cause.message))
+        }
+        // The session check suspended; another tap may have started a move meanwhile.
+        guard canMoveManually(masterJobID: masterJobID, in: source) else {
+            return .failure(ManualMoveError(message: "\(masterJobID) can no longer be moved (not pending, or already moved)"))
+        }
+
+        let tasks = ResubmitEligibility.tasks(of: masterJobID, in: source)
+        var move = ResubmitMove(
+            sourceClusterID: source.config.id,
+            sourceClusterName: source.config.name,
+            originalJobID: masterJobID,
+            jobName: tasks.first?.name ?? masterJobID,
+            isArray: tasks.contains { $0.id.contains("_") },
+            createdAt: now()
+        )
+        move.forcedDestinationID = destinationClusterID
+        moves.append(move)
+        persist()
+        if isReconciling { rerunRequested = true }
+        return .success(())
     }
 
     private func advance(_ id: UUID, clusters: [ClusterView]) async {
@@ -249,7 +320,15 @@ public final class ResubmitCoordinator: ObservableObject {
             $0.step = .picking
         }
 
-        // 2. Pick the destination cluster.
+        // 2. Pick the destination cluster (a manual move offers the picker only the cluster the user chose).
+        var candidates = clusters
+        if let forced = move.forcedDestinationID {
+            candidates = clusters.filter { $0.config.id == forced }
+            if candidates.isEmpty {
+                await fail(id, step: "choose cluster", error: "Destination cluster is no longer configured")
+                return
+            }
+        }
         let picker = TargetPicker(transports: transports, collections: collections(), rootsCache: rootsCache, now: now)
         let selection: TargetSelection
         switch await picker.pick(
@@ -262,7 +341,7 @@ public final class ResubmitCoordinator: ObservableObject {
                 pairings: settings.projectGroupPairings
             ),
             source: source.config,
-            clusters: clusters
+            clusters: candidates
         ) {
         case .success(let chosen):
             selection = chosen
@@ -613,4 +692,9 @@ public final class ResubmitCoordinator: ObservableObject {
     private func persist() {
         try? store.save(PersistedResubmitState(moves: moves), now: now())
     }
+}
+
+/// Why a manual **Move to…** could not be started; `message` is shown to the user.
+public struct ManualMoveError: Error, Equatable, Sendable {
+    public var message: String
 }

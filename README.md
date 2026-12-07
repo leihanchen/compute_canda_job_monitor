@@ -206,6 +206,8 @@ Requirements: the [Globus CLI](https://docs.globus.org/cli/) on your Mac, `globu
 
 Only the job's repository (or script folder) is copied, to the matching folder on the destination (the same home, project or scratch location, re-rooted for that cluster, so `/home/leihan/x` becomes `/home/l/leihan/x` where home differs; a repository outside those locations is not resubmitted), and existing destination files are never deleted. Moves only run while the app is open and your Mac is awake. To test with a short wait, launch the app with `SLURM_MONITOR_RESUBMIT_WAIT_SECONDS=60`.
 
+With **Automatic job resubmission** off, each pending job in the Jobs tab has a **Move to…** menu that lists the other clusters (greyed out with a reason when one is not logged in or has no Globus collection ID). Picking one asks for confirmation, then runs the same pipeline immediately, with no wait, to that cluster only: free space and file count are still checked and the move fails with a message if there is not enough room. The menu is hidden while automatic resubmission is on, and for jobs that already have a move; a failed or cancelled move can be retried.
+
 If the same allocation has a different project group on each cluster (for example `def-pi` on nibi and `aip-pi` on tamia), add a pairing such as `nibi=def-pi, tamia=aip-pi` under **Project group pairing** in Settings. The pairing maps `/project/<group>` paths and the copy's `--account` (a `_cpu`/`_gpu` suffix is added or dropped to match the destination's accounts). Copies are tagged with the job comment `smon-move:<id>` and are never moved again; in-progress moves are saved to `~/.slurm-monitor/resubmit-moves.json`.
 
 ## Development

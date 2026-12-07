@@ -2,13 +2,21 @@ import SlurmMonitorCore
 import SwiftUI
 
 /// Jobs tab grouping active and pending jobs by cluster with expandable details. Read-only except for the
-/// **Cancel move** button on jobs that belong to a cross-cluster resubmission.
+/// **Cancel move** button on jobs that belong to a cross-cluster resubmission and, while automatic resubmission
+/// is off, the **Move to…** menu on pending jobs.
 struct JobsTab: View {
     @EnvironmentObject private var env: AppEnvironment
 
     let now: Date
 
     @State private var expandedJobKeys: Set<String> = []
+    @State private var confirmingMove: ManualMoveChoice?
+    @State private var moveErrors: [String: String] = [:]
+
+    private struct ManualMoveChoice {
+        let key: String
+        let destination: ClusterConfig
+    }
 
     var body: some View {
         let clusterGroups = enabledClustersWithJobs()
@@ -70,13 +78,14 @@ struct JobsTab: View {
                         Divider()
                             .opacity(0.6)
                     }
-                    jobRow(cluster: view.config, job: job)
+                    jobRow(view: view, job: job)
                 }
             }
         }
     }
 
-    private func jobRow(cluster: ClusterConfig, job: ActiveJob) -> some View {
+    private func jobRow(view: ClusterView, job: ActiveJob) -> some View {
+        let cluster = view.config
         let key = "\(cluster.id.uuidString)-\(job.id)"
         let isExpanded = expandedJobKeys.contains(key)
 
@@ -131,6 +140,10 @@ struct JobsTab: View {
                 resubmitRow(link.move, side: link.side, jobState: job.state)
             }
 
+            if env.canMoveManually(job, on: view) {
+                manualMoveRow(view: view, job: job, key: key)
+            }
+
             if isExpanded {
                 expandedDetails(for: job)
             }
@@ -160,6 +173,61 @@ struct JobsTab: View {
                 Text(warning)
                     .font(.caption2)
                     .foregroundStyle(.orange)
+                    .lineLimit(3)
+            }
+        }
+    }
+
+    private func manualMoveRow(view: ClusterView, job: ActiveJob, key: String) -> some View {
+        let destinations = env.manualMoveDestinations(from: view.config)
+        return VStack(alignment: .leading, spacing: 4) {
+            if let choice = confirmingMove, choice.key == key {
+                Text(
+                    "Copy this job's repository to \(choice.destination.name) with Globus and submit a real job there? The original stays queued; whichever starts first wins and the other is cancelled."
+                )
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 6) {
+                    Button("Move and submit") {
+                        confirmingMove = nil
+                        moveErrors[key] = nil
+                        Task {
+                            moveErrors[key] = await env.startManualResubmit(
+                                job: job,
+                                source: view.config,
+                                destination: choice.destination
+                            )
+                        }
+                    }
+                    Button("Cancel") {
+                        confirmingMove = nil
+                    }
+                }
+                .controlSize(.mini)
+            } else {
+                Menu {
+                    ForEach(destinations, id: \.cluster.id) { destination in
+                        Button(destination.unavailableReason.map { "\(destination.cluster.name) — \($0)" } ?? destination.cluster.name) {
+                            moveErrors[key] = nil
+                            confirmingMove = ManualMoveChoice(key: key, destination: destination.cluster)
+                        }
+                        .disabled(destination.unavailableReason != nil)
+                    }
+                    if destinations.isEmpty {
+                        Text("No other clusters")
+                    }
+                } label: {
+                    Label("Move to…", systemImage: "arrow.left.arrow.right")
+                        .font(.caption2)
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+            }
+            if let message = moveErrors[key] {
+                Text(message)
+                    .font(.caption2)
+                    .foregroundStyle(.red)
                     .lineLimit(3)
             }
         }
