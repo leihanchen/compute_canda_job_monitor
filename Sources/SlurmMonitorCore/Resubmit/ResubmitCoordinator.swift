@@ -25,6 +25,8 @@ public final class ResubmitCoordinator: ObservableObject {
     private var isReconciling = false
     private var rerunRequested = false
     private var lastGlobusIssue: GlobusSessionStatus?
+    /// Latest job lists from `reconcile` (or from dismiss/clear). Used so dismissal does not need a remote probe.
+    private var lastClusters: [ClusterView] = []
 
     /// `true` while a Globus transfer is polling or a losing-side `scancel` is being retried.
     public var hasActiveWork: Bool {
@@ -90,6 +92,7 @@ public final class ResubmitCoordinator: ObservableObject {
 
     private func reconcilePass(clusters: [ClusterView], settings: AppSettings) async {
         self.settings = settings
+        lastClusters = clusters
 
         // A submit that actually queued a copy but failed to parse the id leaves the move failed; look it up by tag.
         for id in moves.filter({
@@ -614,9 +617,11 @@ public final class ResubmitCoordinator: ObservableObject {
 
     /// Cancels the Jobs-tab card `jobID` on `clusterID`. If that job belongs to an active move, the move is
     /// cleaned up first (pending copy or in-flight transfer) so nothing is left orphaned, then this job is cancelled.
-    /// Removes a failed move from the local store. No remote action.
-    public func dismissFailedMove(_ id: UUID) {
-        guard let move = move(id), move.step == .failed else { return }
+    /// Removes a failed move from the local store. No remote action. A failed move that still holds the
+    /// one-move lock (a submitted copy, and the original still on the source snapshot) is left alone.
+    public func dismissFailedMove(_ id: UUID, clusters: [ClusterView]? = nil) {
+        let views = remember(clusters)
+        guard let move = move(id), move.step == .failed, !mustKeepTerminalMove(move, clusters: views) else { return }
         moves.removeAll { $0.id == id }
         persist()
     }
@@ -626,13 +631,56 @@ public final class ResubmitCoordinator: ObservableObject {
         moves.contains { $0.step.isTerminal }
     }
 
-    /// Drops every terminal move record (failed, cancelled, succeeded) across all clusters. In-flight
-    /// records are kept. Local store only; no remote action.
-    public func clearFinishedMoves() {
-        let remaining = moves.filter { !$0.step.isTerminal }
+    /// `true` when Clear finished moves would actually remove something.
+    public var hasClearableFinishedMoves: Bool {
+        hasClearableFinishedMoves(in: lastClusters)
+    }
+
+    public func hasClearableFinishedMoves(in clusters: [ClusterView]) -> Bool {
+        moves.contains { $0.step.isTerminal && !mustKeepTerminalMove($0, clusters: clusters) }
+    }
+
+    /// `true` when the Jobs-tab Dismiss control may remove this failed record.
+    public func canDismissFailedMove(_ id: UUID, clusters: [ClusterView]? = nil) -> Bool {
+        guard let move = move(id), move.step == .failed else { return false }
+        return !mustKeepTerminalMove(move, clusters: clusters ?? lastClusters)
+    }
+
+    /// A terminal record with a `copyJobID` still locks auto rematch of the original while that original
+    /// is pending or running in the current snapshot. No remote probe: uses `clusters` or the last reconcile list.
+    /// If the source cluster is in the list but has no snapshot yet, the lock is kept (the original may still be there).
+    public func mustKeepTerminalMove(_ move: ResubmitMove, clusters: [ClusterView]? = nil) -> Bool {
+        Self.mustKeepTerminalMove(move, clusters: clusters ?? lastClusters)
+    }
+
+    public static func mustKeepTerminalMove(_ move: ResubmitMove, clusters: [ClusterView]) -> Bool {
+        guard move.step.isTerminal, move.copyJobID != nil else { return false }
+        guard let view = clusters.first(where: { $0.config.id == move.sourceClusterID }) else {
+            // Cluster is no longer configured; do not keep the record forever.
+            return false
+        }
+        guard let active = view.snapshot?.active else { return true }
+        return active.contains { job in
+            !job.state.isTerminal && ResubmitEligibility.masterID(of: job.id) == move.originalJobID
+        }
+    }
+
+    /// Drops terminal move records that are safe to forget. In-flight records, and terminal ones that still
+    /// lock a living original against a submitted copy, are kept. Local store only; no remote action.
+    public func clearFinishedMoves(clusters: [ClusterView]? = nil) {
+        let views = remember(clusters)
+        let remaining = moves.filter { !$0.step.isTerminal || mustKeepTerminalMove($0, clusters: views) }
         guard remaining.count != moves.count else { return }
         moves = remaining
         persist()
+    }
+
+    private func remember(_ clusters: [ClusterView]?) -> [ClusterView] {
+        if let clusters {
+            lastClusters = clusters
+            return clusters
+        }
+        return lastClusters
     }
 
     public func cancelJob(clusterID: UUID, jobID: String, clusters: [ClusterView]) async -> Result<Void, CancelJobError> {

@@ -604,15 +604,19 @@ final class AppEnvironment: ObservableObject {
     }
 
     func dismissFailedResubmitMove(_ id: UUID) {
-        resubmit.dismissFailedMove(id)
+        resubmit.dismissFailedMove(id, clusters: model.clusters)
+    }
+
+    func canDismissFailedResubmitMove(_ id: UUID) -> Bool {
+        resubmit.canDismissFailedMove(id, clusters: model.clusters)
     }
 
     var hasFinishedResubmitMoves: Bool {
-        resubmit.hasFinishedMoves
+        resubmit.hasClearableFinishedMoves(in: model.clusters)
     }
 
     func clearFinishedResubmitMoves() {
-        resubmit.clearFinishedMoves()
+        resubmit.clearFinishedMoves(clusters: model.clusters)
     }
 
     func cancelResubmitMove(_ id: UUID) {

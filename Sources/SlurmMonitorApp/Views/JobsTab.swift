@@ -192,12 +192,17 @@ struct JobsTab: View {
                         env.cancelResubmitMove(move.id)
                     }
                     .controlSize(.mini)
-                } else if move.step == .failed {
+                } else if move.step == .failed, env.canDismissFailedResubmitMove(move.id) {
                     Button("Dismiss") {
                         env.dismissFailedResubmitMove(move.id)
                     }
                     .controlSize(.mini)
                 }
+            }
+            if move.step == .failed, !env.canDismissFailedResubmitMove(move.id) {
+                Text("Can't dismiss: the copy is still queued")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
             if let warning = move.warning {
                 Text(warning)

@@ -896,3 +896,68 @@ private let autoOff = AppSettings()
     let reloaded = rig.makeCoordinator()
     #expect(Set(reloaded.moves.map(\.originalJobID)) == ["100", "200"])
 }
+
+@MainActor
+@Test func clearingFinishedMovesKeepsAFailedRecordWithACopyWhileTheOriginalIsStillQueued() throws {
+    let rig = ResubmitRig()
+    defer { rig.cleanUp() }
+    var locked = ResubmitMove(
+        sourceClusterID: rig.source.id,
+        sourceClusterName: "rorqual",
+        originalJobID: "869973",
+        jobName: "easyr1",
+        isArray: false,
+        step: .failed,
+        createdAt: rig.clock.now
+    )
+    locked.copyJobID = "555"
+    locked.destinationClusterID = rig.destination.id
+    locked.destinationClusterName = "nibi"
+    locked.lastError = "nibi: sbatch --test-only rejected: something after submit"
+    let leftover = ResubmitMove(
+        sourceClusterID: rig.source.id,
+        sourceClusterName: "rorqual",
+        originalJobID: "869974",
+        jobName: "easyr1",
+        isArray: false,
+        step: .failed,
+        createdAt: rig.clock.now
+    )
+    let racing = ResubmitMove(
+        sourceClusterID: rig.source.id,
+        sourceClusterName: "rorqual",
+        originalJobID: "100",
+        jobName: "train",
+        isArray: true,
+        step: .racing,
+        createdAt: rig.clock.now
+    )
+    try rig.store.save(PersistedResubmitState(moves: [locked, leftover, racing]), now: rig.clock.now)
+    let coordinator = rig.makeCoordinator()
+    let original = ActiveJob(
+        id: "869973",
+        name: "easyr1",
+        state: .pending,
+        partition: "p",
+        account: "def-pi",
+        reasonOrNodes: "Priority",
+        submitTime: rig.clock.now.addingTimeInterval(-30 * 3_600)
+    )
+    let withOriginal = rig.views(jobs: [original])
+
+    #expect(coordinator.mustKeepTerminalMove(locked, clusters: withOriginal))
+    #expect(!coordinator.canDismissFailedMove(locked.id, clusters: withOriginal))
+    coordinator.dismissFailedMove(locked.id, clusters: withOriginal)
+    #expect(coordinator.moves.map(\.originalJobID).contains("869973"))
+
+    coordinator.clearFinishedMoves(clusters: withOriginal)
+    #expect(Set(coordinator.moves.map(\.originalJobID)) == ["869973", "100"])
+
+    let afterOriginalLeft = rig.views(jobs: [])
+    #expect(!coordinator.mustKeepTerminalMove(try #require(coordinator.moves.first { $0.originalJobID == "869973" }), clusters: afterOriginalLeft))
+    coordinator.clearFinishedMoves(clusters: afterOriginalLeft)
+    #expect(coordinator.moves.map(\.originalJobID) == ["100"])
+
+    let reloaded = rig.makeCoordinator()
+    #expect(reloaded.moves.map(\.originalJobID) == ["100"])
+}
