@@ -607,6 +607,14 @@ final class AppEnvironment: ObservableObject {
         resubmit.dismissFailedMove(id)
     }
 
+    var hasFinishedResubmitMoves: Bool {
+        resubmit.hasFinishedMoves
+    }
+
+    func clearFinishedResubmitMoves() {
+        resubmit.clearFinishedMoves()
+    }
+
     func cancelResubmitMove(_ id: UUID) {
         Task { @MainActor [weak self] in
             guard let self else { return }

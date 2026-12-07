@@ -621,6 +621,20 @@ public final class ResubmitCoordinator: ObservableObject {
         persist()
     }
 
+    /// `true` when at least one failed, cancelled, or succeeded record is still in the store.
+    public var hasFinishedMoves: Bool {
+        moves.contains { $0.step.isTerminal }
+    }
+
+    /// Drops every terminal move record (failed, cancelled, succeeded) across all clusters. In-flight
+    /// records are kept. Local store only; no remote action.
+    public func clearFinishedMoves() {
+        let remaining = moves.filter { !$0.step.isTerminal }
+        guard remaining.count != moves.count else { return }
+        moves = remaining
+        persist()
+    }
+
     public func cancelJob(clusterID: UUID, jobID: String, clusters: [ClusterView]) async -> Result<Void, CancelJobError> {
         guard let view = clusters.first(where: { $0.config.id == clusterID }) else {
             return .failure(CancelJobError(message: "Cluster is no longer configured"))

@@ -2,7 +2,8 @@ import SlurmMonitorCore
 import SwiftUI
 
 /// Jobs tab grouping active and pending jobs by cluster with expandable details. Actions: **Cancel job** on
-/// live-cluster cards, **Cancel move** on a resubmission, and, while automatic resubmission is off, **Move to…**.
+/// live-cluster cards, **Cancel move** on a resubmission, **Clear finished moves** for terminal badges, and,
+/// while automatic resubmission is off, **Move to…**.
 struct JobsTab: View {
     @EnvironmentObject private var env: AppEnvironment
 
@@ -23,6 +24,12 @@ struct JobsTab: View {
         let clusterGroups = enabledClustersWithJobs()
 
         VStack(alignment: .leading, spacing: 10) {
+            if env.hasFinishedResubmitMoves {
+                Button(action: env.clearFinishedResubmitMoves) {
+                    resubmitLine("Clear finished moves", icon: "xmark.circle", iconColor: .secondary) { EmptyView() }
+                }
+                .buttonStyle(.plain)
+            }
             if clusterGroups.isEmpty {
                 emptyStateCard
             } else {

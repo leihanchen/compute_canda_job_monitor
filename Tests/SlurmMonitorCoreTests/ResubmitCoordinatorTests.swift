@@ -859,3 +859,40 @@ private let autoOff = AppSettings()
     let reloaded = rig.makeCoordinator()
     #expect(reloaded.moves.map(\.originalJobID) == ["100"])
 }
+
+@MainActor
+@Test func clearingFinishedMovesRemovesTerminalRecordsAndKeepsInFlightOnes() throws {
+    let rig = ResubmitRig()
+    defer { rig.cleanUp() }
+    func move(_ jobID: String, step: ResubmitStep) -> ResubmitMove {
+        ResubmitMove(
+            sourceClusterID: rig.source.id,
+            sourceClusterName: "rorqual",
+            originalJobID: jobID,
+            jobName: "train",
+            isArray: false,
+            step: step,
+            createdAt: rig.clock.now
+        )
+    }
+    let failed = move("869973", step: .failed)
+    let cancelled = move("869974", step: .cancelled)
+    let succeeded = move("869975", step: .succeeded)
+    let racing = move("100", step: .racing)
+    let transferring = move("200", step: .transferring)
+    try rig.store.save(
+        PersistedResubmitState(moves: [failed, cancelled, succeeded, racing, transferring]),
+        now: rig.clock.now
+    )
+    let coordinator = rig.makeCoordinator()
+
+    #expect(coordinator.hasFinishedMoves)
+    coordinator.clearFinishedMoves()
+
+    #expect(!coordinator.hasFinishedMoves)
+    #expect(Set(coordinator.moves.map(\.originalJobID)) == ["100", "200"])
+    #expect(coordinator.moves.allSatisfy { !$0.step.isTerminal })
+
+    let reloaded = rig.makeCoordinator()
+    #expect(Set(reloaded.moves.map(\.originalJobID)) == ["100", "200"])
+}
