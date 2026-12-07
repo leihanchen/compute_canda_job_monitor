@@ -40,6 +40,18 @@ Slurm Monitor logs in **once per cluster**, keeps that authenticated SSH connect
 
 ## Install
 
+### Install the latest release with one command
+
+Run on Ubuntu 26.04 amd64 or macOS. The installer downloads the matching
+asset, checks its SHA-256 against the release manifest, and installs it.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/leihanchen/compute_canda_job_monitor/main/install.sh | bash
+```
+
+From a checkout, run `./install.sh`. To select a release, pass its tag to
+`./install.sh` or use `bash -s -- TAG` in the pipeline above.
+
 ### macOS
 
 #### Option A: download a release
