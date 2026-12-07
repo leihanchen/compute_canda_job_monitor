@@ -6,6 +6,7 @@ void tray_stop(void);
 void tray_status(const char *summary, gboolean stale);
 static AdwApplication *app;
 static GtkWindow *window, *form;
+static GtkStack *dashboard_stack;
 static GtkBox *pages[5], *row_buttons[5], *fields;
 static GPtrArray *entries;
 static char *form_action;
@@ -28,6 +29,11 @@ void sm_idle(void (*run)(void *), void *context) {
     g_source_unref(source);
 }
 void sm_open(void) { if (window) gtk_window_present(window); }
+void sm_show_debug(void) {
+    if (!window) return;
+    gtk_stack_set_visible_child_name(dashboard_stack,"Debug");
+    sm_open();
+}
 void sm_quit(void) { if (app) g_application_quit(G_APPLICATION(app)); }
 void sm_status(const char *text, int stale) { tray_status(text, stale); }
 void sm_copy(const char *text) {
@@ -196,7 +202,9 @@ void sm_notify(const char *title,const char *body,const char *session,int prompt
 }
 static gboolean timeout_smoke(gpointer unused) { sm_quit(); return G_SOURCE_REMOVE; }
 void sm_smoke_complete(void) {
-    smoked = window && gtk_widget_get_realized(GTK_WIDGET(window)) &&
+    // The unrelated result queued during login is presented after the credential prompt closes.
+    smoked = form && g_strcmp0(gtk_window_get_title(form),"Synthetic async result") == 0 &&
+        window && gtk_widget_get_realized(GTK_WIDGET(window)) &&
         gtk_widget_get_first_child(GTK_WIDGET(pages[0])) != NULL;
     for (int i=1;i<5;i++) smoked = smoked && gtk_widget_get_first_child(GTK_WIDGET(pages[i])) != NULL;
     sm_quit();
@@ -213,6 +221,7 @@ static void activate(GApplication *application,gpointer unused) {
     GtkWidget *header = adw_header_bar_new();
     gtk_box_append(GTK_BOX(layout),header);
     GtkWidget *stack = gtk_stack_new();
+    dashboard_stack = GTK_STACK(stack);
     GtkWidget *switcher = gtk_stack_switcher_new();
     gtk_stack_switcher_set_stack(GTK_STACK_SWITCHER(switcher),GTK_STACK(stack));
     adw_header_bar_set_title_widget(ADW_HEADER_BAR(header),switcher);

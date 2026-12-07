@@ -164,6 +164,7 @@ extension Desktop {
     let old = loginKey
     guard let active = env.activeLoginState else {
       loginKey = nil
+      answeredLoginKey = nil
       observe(nil)
       if old != nil, formHandler?.id.hasPrefix("login/") == true {
         formHandler = nil
@@ -191,6 +192,7 @@ extension Desktop {
       }
       if key != old {
         loginKey = key
+        answeredLoginKey = nil
         if formHandler?.id.hasPrefix("login/") == true {
           formHandler = nil
           onGTK { sm_close_form() }
@@ -216,7 +218,7 @@ extension Desktop {
           submit = "Continue"
         case .denied: return
         }
-        guard key != old else { return }
+        guard formHandler == nil, answeredLoginKey != key else { return }
         form(
           title, "\(session.cluster.name)\n\(session.transcript)", fields, submit: submit,
           login: true

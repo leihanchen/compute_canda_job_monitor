@@ -147,6 +147,15 @@ private func exit4(stdout: String = "", stderr: String = "") -> CommandResult {
     #expect(GlobusCollections.load(from: dir.appendingPathComponent("missing.json")) == GlobusCollections())
 }
 
+@Test func globusCollectionsHandleConflictingCaseVariantsDeterministically() {
+    let collections = GlobusCollections([
+        "nibi": "canonical", "NiBi": "other", "NIBI": "another",
+        "Fir": "fallback", "FIR": "first"
+    ])
+    #expect(collections.collectionID(forCluster: "Nibi") == "canonical")
+    #expect(collections.collectionID(forCluster: "fir") == "first")
+}
+
 // MARK: CLI wrapper
 
 #if os(Linux)

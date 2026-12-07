@@ -21,8 +21,12 @@ extension Desktop {
         if env.canCancelJob(job, on: view) {
           button(2, "Cancel job", "cancel/" + id) {
             self.confirm("Cancel job", "Cancel job \(job.id) on \(c.name)?") {
-              if let error = await self.env.cancelJob(job, on: c) { throw DesktopError(error) }
-              self.feedback = "Cancelled \(job.id) on \(c.name)"
+              guard let current = self.env.model.clusters.first(where: { $0.config.id == c.id && $0.config.enabled && $0.status == .live }),
+                let active = current.snapshot?.active.first(where: { $0.id == job.id }),
+                self.env.canCancelJob(active, on: current)
+              else { throw DesktopError("This job is no longer active on a live cluster. Refresh and select it again.") }
+              if let error = await self.env.cancelJob(active, on: current.config) { throw DesktopError(error) }
+              self.feedback = "Cancelled \(active.id) on \(current.config.name)"
             }
           }
         }
@@ -101,6 +105,14 @@ extension Desktop {
     return String(format: "%d:%02d:%02d", s / 3600, (s / 60) % 60, s % 60)
   }
   func debug() {
+    if let alert = env.autoDebug.pendingAgentUnavailableAlert {
+      row(3, "Agent action required · " + alert.scriptDisplayName,
+          alert.info.reason + "\n" + alert.info.remediation)
+      button(3, "Dismiss alert", "dismiss-alert/" + alert.id.uuidString) {
+        guard self.env.autoDebug.pendingAgentUnavailableAlert?.id == alert.id else { return }
+        self.env.dismissAgentUnavailableAlert()
+      }
+    }
     let failures = env.model.dashboard.recentFailures
     row(3, "Recent failed jobs", failures.isEmpty ? "No recent failures." : "")
     for failure in failures {
@@ -172,13 +184,20 @@ extension Desktop {
             self.env.chooseAutoDebugAgent(s.id, agent: agent)
           }
         }
-        if case .agentUnavailable(let info) = s.phase, info.isSandboxRestriction,
+        if case .agentUnavailable(let info) = s.phase, info.agent == .codex, info.isSandboxRestriction,
           !env.settings.allowUnsandboxedCodex
         {
           add("Allow unsandboxed Codex and retry", "unsandboxed") {
             self.confirm(
               "Allow unsandboxed Codex", "Allow Codex to run on the cluster without its sandbox?"
-            ) { self.env.enableUnsandboxedCodexAndRetry(s.id) }
+            ) {
+              guard let current = self.env.autoDebug.sessions.first(where: { $0.id == s.id }),
+                current.phase == s.phase, case .agentUnavailable(let restriction) = current.phase,
+                restriction.agent == .codex, restriction.isSandboxRestriction,
+                !self.env.isAutoDebugSessionBusy(s.id), !self.env.settings.allowUnsandboxedCodex
+              else { throw DesktopError("This sandbox restriction has changed. Review the current debug session.") }
+              self.env.enableUnsandboxedCodexAndRetry(s.id)
+            }
           }
         }
         add("Skip", "skip") { self.env.skipAutoDebug(s.id) }

@@ -61,12 +61,16 @@ public struct GlobusEndpointPath: Equatable, Sendable {
 
 /// Cluster name → Globus collection ID, filled by the user in `~/.slurm-monitor/globus-collections.json`.
 public struct GlobusCollections: Equatable, Sendable {
-    private var byCluster: [String: String]
+    public let byCluster: [String: String]
 
     public init(_ byCluster: [String: String] = [:]) {
-        self.byCluster = Dictionary(
-            uniqueKeysWithValues: byCluster.map { ($0.key.lowercased(), $0.value) }
-        )
+        // Prefer an explicitly lowercase key; for other case collisions use the first sorted spelling.
+        var normalized: [String: String] = [:]
+        for (name, value) in byCluster.sorted(by: { $0.key < $1.key }) {
+            let key = name.lowercased()
+            if normalized[key] == nil || name == key { normalized[key] = value }
+        }
+        self.byCluster = normalized
     }
 
     public func collectionID(forCluster name: String) -> String? {

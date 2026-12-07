@@ -4,6 +4,7 @@ int sm_run(int background, int smoke, SMEvent event);
 void sm_idle(void (*run)(void *), void *context);
 // All calls below run on the GTK owner thread.
 void sm_open(void);
+void sm_show_debug(void);
 void sm_quit(void);
 void sm_status(const char *summary, int stale);
 void sm_reset(int page);

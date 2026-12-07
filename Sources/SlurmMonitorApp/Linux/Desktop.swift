@@ -61,6 +61,9 @@ final class Desktop {
   var handlers: [String: Handler] = [:]
   var formHandler: (id: String, action: FormHandler)?
   var loginKey: String?
+  var answeredLoginKey: String?
+  private var deferredForms: [() -> Void] = []
+  private var presentedAlertID: UUID?
   private var previous = [[DesktopRow]]()
   private var subscriptions = Set<AnyCancellable>()
   private var loginSubscription: AnyCancellable?
@@ -123,6 +126,7 @@ final class Desktop {
     guard let self = instance, !self.stopped else { return }
     do {
       if key == "smoke-refresh", self.fixture != nil {
+        self.message("Synthetic async result", "This result arrived while SSH was waiting.")
         self.feedback = "Synthetic state delivered"
         self.render()
         onGTK { _ = sm_smoke_prompt(1) }
@@ -136,12 +140,14 @@ final class Desktop {
         }
       } else if self.formHandler?.id == key, let form = self.formHandler {
         self.formHandler = nil
+        if key.hasPrefix("login/") { self.answeredLoginKey = self.loginKey }
         try await form.action(values)
       } else if key.hasPrefix("skip-login/"),
         self.formHandler?.id == String(key.dropFirst("skip-login/".count)),
         case .session(let login) = self.env.activeLoginState
       {
         self.formHandler = nil
+        self.answeredLoginKey = self.loginKey
         self.smokeSkipped = self.fixture != nil
         login.skip()
       } else if key.hasPrefix("closed/"), self.formHandler?.id == String(key.dropFirst(7)) {
@@ -168,6 +174,7 @@ final class Desktop {
 
   func stop() async {
     stopped = true
+    deferredForms.removeAll()
     subscriptions.removeAll()
     loginSubscription = nil
     await env.shutdown()
@@ -196,6 +203,12 @@ final class Desktop {
     _ title: String, _ detail: String = "", _ fields: [Field] = [], submit: String = "Save",
     login: Bool = false, _ run: @escaping FormHandler
   ) {
+    if !login && (formHandler != nil || env.activeLoginState != nil) {
+      deferredForms.append { [weak self] in
+        self?.form(title, detail, fields, submit: submit, run)
+      }
+      return
+    }
     let id = (login ? "login/" : "form/") + UUID().uuidString
     formHandler = (id, run)
     onGTK {
@@ -235,6 +248,13 @@ final class Desktop {
     debug()
     settings()
     login()
+    if formHandler == nil, env.activeLoginState == nil {
+      if !deferredForms.isEmpty { deferredForms.removeFirst()() }
+      else if let alert = env.autoDebug.pendingAgentUnavailableAlert, presentedAlertID != alert.id {
+        presentedAlertID = alert.id
+        onGTK { sm_show_debug() }
+      }
+    }
     for (index, rows) in pages.enumerated()
     where previous.indices.contains(index) == false || previous[index] != rows {
       onGTK {

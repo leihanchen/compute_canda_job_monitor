@@ -124,10 +124,11 @@ extension Desktop {
     button(4, "Sign in to Globus", "globusLogin") { await self.env.signInToGlobus() }
     button(4, "Edit Globus collections", "collections") {
       let url = self.env.paths.globusCollections
-      let current =
+      let stored =
         FileManager.default.fileExists(atPath: url.path)
         ? try JSONDecoder().decode([String: [String: String]].self, from: Data(contentsOf: url))[
           "collections"] ?? [:] : [:]
+      let current = GlobusCollections(stored).byCluster
       let names = Set(current.keys).union(self.configs.map { $0.name.lowercased() }).sorted()
       guard !names.isEmpty else {
         self.message("Globus collections", "Add a cluster first.")
