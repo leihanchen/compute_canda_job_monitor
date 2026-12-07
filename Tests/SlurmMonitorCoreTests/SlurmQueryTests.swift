@@ -153,6 +153,8 @@ private let fullSampleOutput = """
     squeue -u "$USER" -h -o '%i|%j|%T|%P|%a|%M|%l|%D|%C|%m|%b|%R|%V|%S|%Z' || echo "@@ERR squeue $?"
     echo '@@START'
     squeue -u "$USER" -h -t PD --start -o '%i|%S' 2>/dev/null || true
+    echo '@@COMMENT'
+    squeue -u "$USER" -h -t PD -o '%i|%k' 2>/dev/null | grep -F 'smon-move:' || true
     echo '@@ENDED'
     sacct -u "$USER" -X -n -P -S now-7days -o JobID,JobName,State,ExitCode,End,Elapsed 2>/dev/null || true
     echo '@@DONE'
@@ -194,3 +196,21 @@ private let fullSampleOutput = """
     #expect(s.active.count == 1)
     #expect(s.active[0].id == "101" && s.active[0].workDir == "/tmp")
 }
+
+@Test func pendingJobsTaggedByAResubmissionCarryTheirComment() throws {
+    let out = """
+    @@ACTIVE
+    555_[0-9]|train|PENDING|p|def-pi_gpu|0:00|1:00:00|1|4|4G|N/A|(Priority)|2026-12-05T10:00:00|N/A|/project/def-pi/repo
+    556|other|PENDING|p|def-pi_gpu|0:00|1:00:00|1|4|4G|N/A|(Priority)|2026-12-05T10:00:00|N/A|/project/def-pi/repo
+    @@START
+    @@COMMENT
+    555_[0-9]|smon-move:3f0c|with a pipe
+    @@ENDED
+    @@DONE
+    """
+
+    let snapshot = try SlurmQuery.parse(out, clusterID: UUID(), fetchedAt: Date())
+
+    #expect(snapshot.active.map(\.comment) == ["smon-move:3f0c|with a pipe", nil])
+}
+

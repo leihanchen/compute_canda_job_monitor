@@ -75,6 +75,24 @@ import Testing
     #expect(loaded.showInDock == true)
 }
 
+@Test func settingsFromTheProductionVersionWithoutResubmitKeysStillLoad() throws {
+    let suiteName = "ClusterStoreTests.\(UUID().uuidString)"
+    let defaults = try #require(UserDefaults(suiteName: suiteName))
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+
+    let legacy = #"{"refreshIntervalMinutes":12,"autoDebugEnabled":true,"emailNotificationsEnabled":true,"notificationEmail":"me@example.com"}"#
+    defaults.set(Data(legacy.utf8), forKey: "appSettings")
+    let loaded = AppSettings.load(from: defaults)
+
+    #expect(loaded.refreshIntervalMinutes == 12)
+    #expect(loaded.autoDebugEnabled == true)
+    #expect(loaded.notificationEmail == "me@example.com")
+    #expect(loaded.autoResubmitEnabled == false)
+    #expect(loaded.autoResubmitWaitInterval == .hours24)
+    #expect(loaded.emailResubmitFailuresEnabled == false)
+    #expect(loaded.projectGroupPairings.isEmpty)
+}
+
 @Test func settingsRoundTripsUserDefaults() throws {
     let suiteName = "ClusterStoreTests.\(UUID().uuidString)"
     let defaults = try #require(UserDefaults(suiteName: suiteName))

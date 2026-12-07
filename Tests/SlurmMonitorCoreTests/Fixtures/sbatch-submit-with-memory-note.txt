@@ -1,0 +1,3 @@
+@@JOB sbatch: NOTE: Your memory request of 1024M was likely submitted as 1G. Please note that Slurm interprets memory requests denominated in G as multiples of 1024M, not 1000M.
+914562
+@@END

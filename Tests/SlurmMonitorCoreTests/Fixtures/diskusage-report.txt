@@ -1,0 +1,8 @@
+                            Description                Space         # of files
+                    /home (user tester)      9350MiB/  25GiB          96K/ 250K
+                 /scratch (user tester)       448GiB/ 500GiB         112K/ 500K
+          /project (project aip-pi)   ->  486GiB/ 500GiB          57K/ 250K
+
+-> Usage near or over quota (warning threshold at 95% of the quota)
+--
+On some clusters, a break down per user may be available by adding the option '--per_user'.

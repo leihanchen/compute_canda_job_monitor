@@ -12,6 +12,7 @@ public enum SlurmQuery {
         case preamble
         case active
         case start
+        case comment
         case ended
         case done
     }
@@ -26,6 +27,8 @@ public enum SlurmQuery {
     squeue -u "$USER" -h -o '%i|%j|%T|%P|%a|%M|%l|%D|%C|%m|%b|%R|%V|%S|%Z' || echo "@@ERR squeue $?"
     echo '@@START'
     squeue -u "$USER" -h -t PD --start -o '%i|%S' 2>/dev/null || true
+    echo '@@COMMENT'
+    squeue -u "$USER" -h -t PD -o '%i|%k' 2>/dev/null | grep -F 'smon-move:' || true
     echo '@@ENDED'
     sacct -u "$USER" -X -n -P -S now-7days -o JobID,JobName,State,ExitCode,End,Elapsed 2>/dev/null || true
     echo '@@DONE'
@@ -37,6 +40,7 @@ public enum SlurmQuery {
         var sawDone = false
         var activeJobs: [ActiveJob] = []
         var estimatedStarts: [String: Date] = [:]
+        var comments: [String: String] = [:]
         var endedJobs: [EndedJob] = []
 
         for rawLine in output.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
@@ -54,6 +58,9 @@ public enum SlurmQuery {
                 continue
             case "@@START":
                 section = .start
+                continue
+            case "@@COMMENT":
+                section = .comment
                 continue
             case "@@ENDED":
                 section = .ended
@@ -77,6 +84,11 @@ public enum SlurmQuery {
                 if let (jobID, startDate) = parseStartRow(line), estimatedStarts[jobID] == nil {
                     estimatedStarts[jobID] = startDate
                 }
+            case .comment:
+                // Only comments carrying a resubmission tag are listed; the comment may itself contain `|`.
+                if let bar = line.firstIndex(of: "|") {
+                    comments[String(line[..<bar])] = String(line[line.index(after: bar)...])
+                }
             case .ended:
                 if let job = parseEndedRow(line), job.state.isTerminal {
                     endedJobs.append(job)
@@ -92,6 +104,7 @@ public enum SlurmQuery {
             if let estimatedStart = estimatedStarts[activeJobs[index].id] {
                 activeJobs[index].estimatedStart = estimatedStart
             }
+            activeJobs[index].comment = comments[activeJobs[index].id]
         }
 
         return ClusterSnapshot(

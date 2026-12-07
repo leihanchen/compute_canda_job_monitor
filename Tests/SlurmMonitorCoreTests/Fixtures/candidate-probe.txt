@@ -1,0 +1,17 @@
+@@NOW
+2026-12-06T17:22:54
+@@PATH
+CREATABLE
+@@DISK
+                            Description                Space         # of files
+                    /home (user tester)      9351MiB/  25GiB          96K/ 250K
+                 /scratch (user tester)       448GiB/ 500GiB         112K/ 500K
+          /project (project aip-pi)   ->  486GiB/ 500GiB          57K/ 250K
+
+-> Usage near or over quota (warning threshold at 95% of the quota)
+--
+On some clusters, a break down per user may be available by adding the option '--per_user'.
+@@TESTONLY
+sbatch: NOTE: Your memory request of 1024M was likely submitted as 1G. Please note that Slurm interprets memory requests denominated in G as multiples of 1024M, not 1000M.
+sbatch: Job 912133 to start at 2026-12-06T19:03:54 a using 1 processors on nodes tc11102 in partition cpubase_bycore_b1
+@@END

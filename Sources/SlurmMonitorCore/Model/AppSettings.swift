@@ -52,6 +52,101 @@ public enum SMTPSecurity: String, Codable, CaseIterable, Identifiable, Sendable 
     }
 }
 
+/// How long a job may sit pending on one cluster before automatic cross-cluster resubmission starts.
+public enum ResubmitWaitInterval: Int, Codable, CaseIterable, Identifiable, Sendable {
+    case hours12 = 12
+    case hours18 = 18
+    case hours24 = 24
+    case hours36 = 36
+    case hours48 = 48
+
+    public var id: Int { rawValue }
+
+    public var seconds: TimeInterval {
+        TimeInterval(rawValue) * 3_600
+    }
+
+    public var displayName: String {
+        "\(rawValue) hours"
+    }
+}
+
+/// One allocation that carries a different project group name on each cluster,
+/// for example `["nibi": "def-wangcs", "tamia": "aip-wangcs"]`.
+public struct ProjectGroupPairing: Codable, Equatable, Sendable {
+    /// Cluster name → project group.
+    public var groupsByCluster: [String: String]
+
+    public init(_ groupsByCluster: [String: String] = [:]) {
+        self.groupsByCluster = groupsByCluster
+    }
+
+    /// The group on `destination` that names the same allocation as `group` on `source`, if this pairing says so.
+    /// Cluster names compare case-insensitively.
+    public func pairedGroup(for group: String, from source: String, to destination: String) -> String? {
+        func entry(_ cluster: String) -> String? {
+            groupsByCluster.first { $0.key.caseInsensitiveCompare(cluster) == .orderedSame }?.value
+        }
+        guard entry(source) == group else { return nil }
+        return entry(destination)
+    }
+
+    /// Parses the Settings text `nibi=def-wangcs, tamia=aip-wangcs`: at least two entries, distinct clusters, no empty side.
+    public init?(parsing text: String) {
+        var groups: [String: String] = [:]
+        for entry in text.split(separator: ",") {
+            let sides = entry.split(separator: "=", omittingEmptySubsequences: false)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+            guard sides.count == 2, !sides[0].isEmpty, !sides[1].isEmpty,
+                  !groups.keys.contains(where: { $0.caseInsensitiveCompare(sides[0]) == .orderedSame })
+            else {
+                return nil
+            }
+            groups[sides[0]] = sides[1]
+        }
+        guard groups.count >= 2 else { return nil }
+        self.init(groups)
+    }
+
+    /// The Settings text, entries sorted by cluster name.
+    public var text: String {
+        groupsByCluster.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: ", ")
+    }
+}
+
+/// Slurm account names on Alliance clusters: a plain project group (`aip-wangcs`) or the group with a
+/// `_cpu`/`_gpu` suffix (`def-wangcs_gpu`), depending on the cluster.
+public enum SlurmAccount {
+    private static let suffixes = ["_cpu", "_gpu"]
+
+    /// `def-wangcs_gpu` → `def-wangcs`; a plain account is its own group.
+    public static func group(of account: String) -> String {
+        for suffix in suffixes where account.hasSuffix(suffix) {
+            return String(account.dropLast(suffix.count))
+        }
+        return account
+    }
+
+    /// The account to charge on `destination` for a job charged to `account` on `source`.
+    /// The group goes through `pairings`; the destination's associations decide plain or `_gpu`/`_cpu`
+    /// (`_gpu` when the job requests GPUs). When neither is known there, the source's naming style is kept.
+    public static func translate(
+        _ account: String,
+        from source: String,
+        to destination: String,
+        pairings: [ProjectGroupPairing],
+        destinationAccounts: [String],
+        usesGPUs: Bool
+    ) -> String {
+        let group = group(of: account)
+        let target = pairings.lazy.compactMap { $0.pairedGroup(for: group, from: source, to: destination) }.first ?? group
+        let suffixed = target + (usesGPUs ? "_gpu" : "_cpu")
+        if destinationAccounts.contains(suffixed) { return suffixed }
+        if destinationAccounts.contains(target) { return target }
+        return account == group ? target : suffixed
+    }
+}
+
 /// Global application preferences persisted in `UserDefaults`.
 public struct AppSettings: Codable, Equatable, Sendable {
     private static let storageKey = "appSettings"
@@ -74,6 +169,17 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var smtpSecurity: SMTPSecurity
     public var smtpUsername: String
     public var smtpFromAddress: String
+    public var autoResubmitEnabled: Bool
+    public var autoResubmitWaitInterval: ResubmitWaitInterval
+    public var emailResubmitFailuresEnabled: Bool
+    /// Project groups that name the same allocation on different clusters; see `ProjectGroupPairing`.
+    public var projectGroupPairings: [ProjectGroupPairing]
+
+    /// `true` when a failed resubmission step should also send email (checkbox on and a recipient is saved).
+    public var shouldEmailResubmitFailures: Bool {
+        emailResubmitFailuresEnabled
+            && !notificationEmail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     public init(
         refreshIntervalMinutes: Int = 5,
@@ -92,7 +198,11 @@ public struct AppSettings: Codable, Equatable, Sendable {
         smtpPort: Int = 587,
         smtpSecurity: SMTPSecurity = .startTLS,
         smtpUsername: String = "",
-        smtpFromAddress: String = ""
+        smtpFromAddress: String = "",
+        autoResubmitEnabled: Bool = false,
+        autoResubmitWaitInterval: ResubmitWaitInterval = .hours24,
+        emailResubmitFailuresEnabled: Bool = false,
+        projectGroupPairings: [ProjectGroupPairing] = []
     ) {
         self.refreshIntervalMinutes = refreshIntervalMinutes
         self.stayAwakeWhilePluggedIn = stayAwakeWhilePluggedIn
@@ -112,6 +222,10 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.smtpSecurity = smtpSecurity
         self.smtpUsername = smtpUsername
         self.smtpFromAddress = smtpFromAddress
+        self.autoResubmitEnabled = autoResubmitEnabled
+        self.autoResubmitWaitInterval = autoResubmitWaitInterval
+        self.emailResubmitFailuresEnabled = emailResubmitFailuresEnabled
+        self.projectGroupPairings = projectGroupPairings
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -132,6 +246,10 @@ public struct AppSettings: Codable, Equatable, Sendable {
         case smtpSecurity
         case smtpUsername
         case smtpFromAddress
+        case autoResubmitEnabled
+        case autoResubmitWaitInterval
+        case emailResubmitFailuresEnabled
+        case projectGroupPairings
     }
 
     /// Missing keys fall back to defaults so settings saved by older versions still load.
@@ -166,6 +284,14 @@ public struct AppSettings: Codable, Equatable, Sendable {
         smtpSecurity = try c.decodeIfPresent(SMTPSecurity.self, forKey: .smtpSecurity) ?? defaults.smtpSecurity
         smtpUsername = try c.decodeIfPresent(String.self, forKey: .smtpUsername) ?? defaults.smtpUsername
         smtpFromAddress = try c.decodeIfPresent(String.self, forKey: .smtpFromAddress) ?? defaults.smtpFromAddress
+        autoResubmitEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoResubmitEnabled)
+            ?? defaults.autoResubmitEnabled
+        autoResubmitWaitInterval = try c.decodeIfPresent(ResubmitWaitInterval.self, forKey: .autoResubmitWaitInterval)
+            ?? defaults.autoResubmitWaitInterval
+        emailResubmitFailuresEnabled = try c.decodeIfPresent(Bool.self, forKey: .emailResubmitFailuresEnabled)
+            ?? defaults.emailResubmitFailuresEnabled
+        projectGroupPairings = try c.decodeIfPresent([ProjectGroupPairing].self, forKey: .projectGroupPairings)
+            ?? defaults.projectGroupPairings
     }
 
     /// Loads saved settings from `defaults`, returning defaults when absent or unreadable.

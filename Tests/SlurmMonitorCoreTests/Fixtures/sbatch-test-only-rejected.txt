@@ -1,0 +1,2 @@
+sbatch: error: NOTE: Your memory request of 1024M was likely submitted as 1G. Please note that Slurm interprets memory requests denominated in G as multiples of 1024M, not 1000M.
+allocation failure: Invalid account or account/partition combination specified

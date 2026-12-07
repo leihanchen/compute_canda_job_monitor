@@ -1,18 +1,35 @@
 import SlurmMonitorCore
 import SwiftUI
 
-/// Strictly read-only Jobs tab grouping active and pending jobs by cluster with expandable details.
+/// Jobs tab grouping active and pending jobs by cluster with expandable details. Actions: **Cancel job** on
+/// live-cluster cards, **Cancel move** on a resubmission, **Clear finished moves** for terminal badges, and,
+/// while automatic resubmission is off, **Move to…**.
 struct JobsTab: View {
     @EnvironmentObject private var env: AppEnvironment
 
     let now: Date
 
     @State private var expandedJobKeys: Set<String> = []
+    @State private var confirmingMove: ManualMoveChoice?
+    @State private var confirmingCancelKey: String?
+    @State private var moveErrors: [String: String] = [:]
+    @State private var cancelErrors: [String: String] = [:]
+
+    private struct ManualMoveChoice {
+        let key: String
+        let destination: ClusterConfig
+    }
 
     var body: some View {
         let clusterGroups = enabledClustersWithJobs()
 
         VStack(alignment: .leading, spacing: 10) {
+            if env.hasFinishedResubmitMoves {
+                Button(action: env.clearFinishedResubmitMoves) {
+                    resubmitLine("Clear finished moves", icon: "xmark.circle", iconColor: .secondary) { EmptyView() }
+                }
+                .buttonStyle(.plain)
+            }
             if clusterGroups.isEmpty {
                 emptyStateCard
             } else {
@@ -69,13 +86,14 @@ struct JobsTab: View {
                         Divider()
                             .opacity(0.6)
                     }
-                    jobRow(cluster: view.config, job: job)
+                    jobRow(view: view, job: job)
                 }
             }
         }
     }
 
-    private func jobRow(cluster: ClusterConfig, job: ActiveJob) -> some View {
+    private func jobRow(view: ClusterView, job: ActiveJob) -> some View {
+        let cluster = view.config
         let key = "\(cluster.id.uuidString)-\(job.id)"
         let isExpanded = expandedJobKeys.contains(key)
 
@@ -126,8 +144,193 @@ struct JobsTab: View {
             }
             .buttonStyle(.plain)
 
+            if let link = env.resubmit.move(forClusterID: cluster.id, jobID: job.id) {
+                resubmitRow(link.move, side: link.side, jobState: job.state)
+            }
+
+            if env.canOfferManualMove(job, on: view) {
+                manualMoveRow(view: view, job: job, key: key)
+            }
+
+            if !job.state.isTerminal {
+                cancelJobRow(view: view, job: job, key: key)
+            }
+
             if isExpanded {
                 expandedDetails(for: job)
+            }
+        }
+    }
+
+    /// Shared typography for the move-status line and the **Move to…** control.
+    private func resubmitLine<Trailing: View, Style: ShapeStyle>(
+        _ text: String,
+        icon: String = "arrow.left.arrow.right",
+        iconColor: Color = .blue,
+        color: Style = HierarchicalShapeStyle.secondary,
+        @ViewBuilder trailing: () -> Trailing
+    ) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: icon)
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(iconColor)
+            Text(text)
+                .font(.caption2)
+                .foregroundStyle(color)
+                .lineLimit(2)
+            Spacer(minLength: 4)
+            trailing()
+        }
+    }
+
+    private func resubmitRow(_ move: ResubmitMove, side: ResubmitSide, jobState: JobState) -> some View {
+        let canCancel = move.step.isCancellable && (move.step != .racing || jobState == .pending)
+        return VStack(alignment: .leading, spacing: 2) {
+            resubmitLine(move.badgeText(side: side), color: move.step == .failed ? .red : .secondary) {
+                if canCancel {
+                    Button("Cancel move") {
+                        env.cancelResubmitMove(move.id)
+                    }
+                    .controlSize(.mini)
+                } else if move.step == .failed, env.canDismissFailedResubmitMove(move.id) {
+                    Button("Dismiss") {
+                        env.dismissFailedResubmitMove(move.id)
+                    }
+                    .controlSize(.mini)
+                }
+            }
+            if move.step == .failed, !env.canDismissFailedResubmitMove(move.id) {
+                Text("Can't dismiss: the copy is still queued")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            if let warning = move.warning {
+                Text(warning)
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                    .lineLimit(3)
+            }
+        }
+    }
+
+    private func manualMoveRow(view: ClusterView, job: ActiveJob, key: String) -> some View {
+        let destinations = env.manualMoveDestinations(from: view.config)
+        let waitHint = env.manualMoveWaitHint(job, on: view)
+        let isWaiting = waitHint != nil
+        return VStack(alignment: .leading, spacing: 2) {
+            if let choice = confirmingMove, choice.key == key, !isWaiting {
+                Text(
+                    "Copy this job's repository to \(choice.destination.name) with Globus and submit a real job there? The original stays queued; whichever starts first wins and the other is cancelled."
+                )
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 6) {
+                    Button("Move and submit") {
+                        confirmingMove = nil
+                        moveErrors[key] = nil
+                        Task {
+                            moveErrors[key] = await env.startManualResubmit(
+                                job: job,
+                                source: view.config,
+                                destination: choice.destination
+                            )
+                        }
+                    }
+                    Button("Cancel") {
+                        confirmingMove = nil
+                    }
+                }
+                .controlSize(.mini)
+            } else if isWaiting {
+                resubmitLine("Move to…", color: .tertiary) { EmptyView() }
+                if let waitHint {
+                    Text(waitHint)
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(2)
+                }
+            } else {
+                Menu {
+                    ForEach(destinations, id: \.cluster.id) { destination in
+                        Button(destination.unavailableReason.map { "\(destination.cluster.name) — \($0)" } ?? destination.cluster.name) {
+                            moveErrors[key] = nil
+                            confirmingMove = ManualMoveChoice(key: key, destination: destination.cluster)
+                        }
+                        .disabled(destination.unavailableReason != nil)
+                    }
+                    if destinations.isEmpty {
+                        Text("No other clusters")
+                    }
+                } label: {
+                    resubmitLine("Move to…") {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .buttonStyle(.plain)
+                .controlSize(.mini)
+            }
+            if let message = moveErrors[key] {
+                Text(message)
+                    .font(.caption2)
+                    .foregroundStyle(.red)
+                    .lineLimit(3)
+            }
+        }
+    }
+
+    private func cancelJobRow(view: ClusterView, job: ActiveJob, key: String) -> some View {
+        let enabled = env.canCancelJob(job, on: view)
+        return VStack(alignment: .leading, spacing: 2) {
+            if confirmingCancelKey == key, enabled {
+                Text("Cancel \(job.id) on \(view.config.name)?")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 6) {
+                    Button("Cancel job", role: .destructive) {
+                        confirmingCancelKey = nil
+                        cancelErrors[key] = nil
+                        Task {
+                            cancelErrors[key] = await env.cancelJob(job, on: view.config)
+                        }
+                    }
+                    Button("Keep") {
+                        confirmingCancelKey = nil
+                    }
+                }
+                .controlSize(.mini)
+            } else {
+                Button {
+                    guard enabled else { return }
+                    confirmingCancelKey = key
+                    cancelErrors[key] = nil
+                } label: {
+                    resubmitLine(
+                        "Cancel job",
+                        icon: "xmark.circle",
+                        iconColor: enabled ? .secondary : Color.secondary.opacity(0.5),
+                        color: enabled ? HierarchicalShapeStyle.secondary : HierarchicalShapeStyle.tertiary
+                    ) {
+                        if let hint = env.cancelJobHint(on: view) {
+                            Text(hint)
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+                .disabled(!enabled)
+            }
+            if let message = cancelErrors[key] {
+                Text(message)
+                    .font(.caption2)
+                    .foregroundStyle(.red)
+                    .lineLimit(3)
             }
         }
     }
