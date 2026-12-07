@@ -171,6 +171,19 @@ private func pendingMove() -> ResubmitMove {
     #expect(ResubmitRemote.parseSubmit("@@JOB 4242\n") == nil)
 }
 
+@Test func submitParserReadsTheJobIdAfterAnSbatchMemoryNote() throws {
+    #expect(ResubmitRemote.parseSubmit(try ResubmitFixture.text("sbatch-submit-with-memory-note.txt")) == .job("914562"))
+    #expect(
+        ResubmitRemote.parseSubmit(
+            "@@JOB sbatch: NOTE: Your memory request of 1024M was likely submitted as 1G. 914562\n@@END\n"
+        ) == .job("914562")
+    )
+    #expect(
+        ResubmitRemote.parseSubmit("@@JOB sbatch: NOTE: not a job id\nSubmitted batch job 914562\n@@END\n")
+            == .job("914562")
+    )
+}
+
 @Test func submitScriptReusesAnAlreadyTaggedJobInsteadOfSubmittingTwice() throws {
     let workDir = FileManager.default.temporaryDirectory.path
     let script = ResubmitRemote.submitScript(workDir: workDir, command: "'sbatch' '--parsable' 'x.sh'", commentTag: "smon-move:abc")
@@ -196,6 +209,37 @@ private func pendingMove() -> ResubmitMove {
 
     #expect(ResubmitRemote.parseSubmit(accepted) == .job("4242"))
     #expect(ResubmitRemote.parseSubmit(rejected) == .error("sbatch: error: no"))
+}
+
+@Test func submitScriptExtractsTheJobIdWhenSbatchPrintsAMemoryNoteFirst() throws {
+    let workDir = FileManager.default.temporaryDirectory.path
+    let script = ResubmitRemote.submitScript(workDir: workDir, command: "'sbatch' '--parsable' 'x.sh'", commentTag: "smon-move:abc")
+    let note = "sbatch: NOTE: Your memory request of 1024M was likely submitted as 1G. Please note that Slurm interprets memory requests denominated in G as multiples of 1024M, not 1000M."
+
+    let parsable = try runBash(
+        script,
+        stubs: ["squeue": "true", "sbatch": "echo '\(note)' >&2; echo 914562"]
+    )
+    let verbose = try runBash(
+        script,
+        stubs: ["squeue": "true", "sbatch": "echo '\(note)' >&2; echo 'Submitted batch job 914562'"]
+    )
+
+    #expect(ResubmitRemote.parseSubmit(parsable) == .job("914562"))
+    #expect(parsable.contains("@@JOB 914562"))
+    #expect(!parsable.contains("@@JOB sbatch:"))
+    #expect(ResubmitRemote.parseSubmit(verbose) == .job("914562"))
+}
+
+@Test func lookupScriptFindsATaggedJobWithoutSubmitting() throws {
+    let script = ResubmitRemote.lookupTaggedJobScript(commentTag: "smon-move:abc")
+
+    let found = try runBash(script, stubs: ["squeue": "echo '914562|smon-move:abc'", "sbatch": "echo SHOULD-NOT-RUN"])
+    let missing = try runBash(script, stubs: ["squeue": "echo '1000|other'", "sbatch": "echo SHOULD-NOT-RUN"])
+
+    #expect(ResubmitRemote.parseSubmit(found) == .job("914562"))
+    #expect(ResubmitRemote.parseSubmit(missing) == .error("no tagged job"))
+    #expect(!found.contains("SHOULD-NOT-RUN") && !missing.contains("SHOULD-NOT-RUN"))
 }
 
 @Test func scancelParserReadsOutcomes() {

@@ -35,6 +35,15 @@ import Testing
     )
 }
 
+@Test func testOnlyParserStillReadsTheStartTimeWhenAMemoryNoteComesFirst() {
+    let output = """
+    sbatch: NOTE: Your memory request of 1024M was likely submitted as 1G. Please note that Slurm interprets memory requests denominated in G as multiples of 1024M, not 1000M.
+    sbatch: Job 914562 to start at 2026-12-06T03:04:05 using 1 processors on nodes n1 in partition p
+    """
+
+    #expect(SbatchTestOnlyParser.parse(output) == .start(SlurmTime.date("2026-12-06T03:04:05")!))
+}
+
 @Test func testOnlyParserSkipsNoiseBeforeTheStartLine() {
     let output = """
     sbatch: Warning: something harmless

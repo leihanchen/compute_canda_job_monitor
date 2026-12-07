@@ -394,7 +394,14 @@ public enum ResubmitRemote {
         if [ -n "$EXISTING" ]; then echo "@@JOB $EXISTING"; echo '@@END'; exit 0; fi
         OUT=$(\#(command) 2>&1)
         RC=$?
-        if [ $RC -eq 0 ]; then echo "@@JOB $OUT"; else echo "@@ERR $(echo "$OUT" | tr '\n' ' ')"; fi
+        ID=$(printf '%s\n' "$OUT" | awk '
+          /Submitted batch job / { for (i = 1; i <= NF; i++) if ($(i) ~ /^[0-9]+$/) id = $(i) }
+          /^[0-9]+([;].*)?$/ { id = $1; sub(/;.*/, "", id) }
+          END { print id }
+        ')
+        if [ $RC -eq 0 ] && [ -n "$ID" ]; then echo "@@JOB $ID"
+        elif [ $RC -eq 0 ]; then echo "@@ERR unparseable job id: $(echo "$OUT" | tr '\n' ' ')"
+        else echo "@@ERR $(echo "$OUT" | tr '\n' ' ')"; fi
         echo '@@END'
         """#
     }
@@ -404,15 +411,40 @@ public enum ResubmitRemote {
         var result: SubmitResult?
         for raw in output.split(whereSeparator: \.isNewline) {
             let line = raw.trimmingCharacters(in: .whitespaces)
-            if line == "@@END" { sawEnd = true }
+            if line == "@@END" { sawEnd = true; continue }
             if line.hasPrefix("@@JOB ") {
-                let digits = line.dropFirst("@@JOB ".count).prefix(while: \.isNumber)
-                result = digits.isEmpty ? .error("unparseable job id: \(line)") : .job(String(digits))
+                let rest = String(line.dropFirst("@@JOB ".count))
+                result = jobID(in: rest).map(SubmitResult.job) ?? .error("unparseable job id: \(line)")
             } else if line.hasPrefix("@@ERR") {
                 result = .error(String(line.dropFirst("@@ERR".count)).trimmingCharacters(in: .whitespaces))
+            } else if case .error(let message) = result, message.hasPrefix("unparseable job id:"), let id = jobID(in: line) {
+                result = .job(id)
             }
         }
         return sawEnd ? result : nil
+    }
+
+    /// The numeric id from `Submitted batch job N` or a bare `sbatch --parsable` token (`N` or `N;cluster`).
+    /// Ignores advisory `sbatch: NOTE:` text (which can mention values like 1024M).
+    static func jobID(in text: String) -> String? {
+        if let match = text.range(of: #"Submitted batch job [0-9]+"#, options: .regularExpression),
+           let id = text[match].split(separator: " ").last, id.allSatisfy(\.isNumber) {
+            return String(id)
+        }
+        for token in text.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).reversed() {
+            let core = token.split(separator: ";").first.map(String.init) ?? ""
+            if !core.isEmpty, core.allSatisfy(\.isNumber) { return core }
+        }
+        return nil
+    }
+
+    /// Looks up a copy already accepted under `commentTag` without submitting again.
+    public static func lookupTaggedJobScript(commentTag: String) -> String {
+        #"""
+        EXISTING=$(squeue -u "$USER" -h -o '%i|%k' 2>/dev/null | awk -F'|' -v t=\#(q(commentTag)) '$2==t {print $1; exit}')
+        if [ -n "$EXISTING" ]; then echo "@@JOB $EXISTING"; else echo '@@ERR no tagged job'; fi
+        echo '@@END'
+        """#
     }
 
     public static func scancelScript(jobID: String) -> String {

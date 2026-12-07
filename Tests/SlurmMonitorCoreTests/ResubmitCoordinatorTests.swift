@@ -530,3 +530,57 @@ private final class Seen: @unchecked Sendable {
     #expect(result.failureValue == .commandFailed("browser closed"))
     #expect(coordinator.globusStatus == .signedOut)
 }
+
+@MainActor
+@Test func aSubmitNoteInFrontOfTheJobIdStillStartsTheRace() async throws {
+    let rig = ResubmitRig()
+    defer { rig.cleanUp() }
+    rig.world.set(
+        \.submitOutput,
+        """
+        @@JOB sbatch: NOTE: Your memory request of 1024M was likely submitted as 1G. Please note that Slurm interprets memory requests denominated in G as multiples of 1024M, not 1000M.
+        914562
+        """
+    )
+    rig.world.set(\.destinationSide, "914562|PENDING|N/A")
+    let coordinator = rig.makeCoordinator()
+    await coordinator.reconcile(clusters: rig.views(), settings: resubmitOn)
+    rig.globus.taskResult = .success(.succeeded)
+
+    await coordinator.reconcile(clusters: rig.views(), settings: resubmitOn)
+
+    let move = try #require(coordinator.moves.first)
+    #expect(move.step == .racing)
+    #expect(move.copyJobID == "914562")
+}
+
+@MainActor
+@Test func aFailedUnparseableSubmitIsRecoveredByLookingUpTheTaggedCopy() async throws {
+    let rig = ResubmitRig()
+    defer { rig.cleanUp() }
+    var move = ResubmitMove(
+        sourceClusterID: rig.source.id,
+        sourceClusterName: "rorqual",
+        originalJobID: "100",
+        jobName: "train",
+        isArray: false,
+        step: .failed,
+        createdAt: rig.clock.now
+    )
+    move.destinationClusterID = rig.destination.id
+    move.destinationClusterName = "nibi"
+    move.lastError = "unparseable job id: @@JOB sbatch: NOTE: Your memory request of 1024M was likely submitted as 1G."
+    try rig.store.save(PersistedResubmitState(moves: [move]), now: rig.clock.now)
+    rig.world.set(\.submitOutput, "@@JOB 914562")
+    rig.world.set(\.destinationSide, "914562|PENDING|N/A")
+    let coordinator = rig.makeCoordinator()
+
+    await coordinator.reconcile(clusters: rig.views(), settings: resubmitOn)
+
+    let recovered = try #require(coordinator.moves.first)
+    #expect(recovered.step == .racing)
+    #expect(recovered.copyJobID == "914562")
+    #expect(recovered.lastError == nil)
+    let script = try #require(rig.world.read(\.submitScripts).first)
+    #expect(!script.contains("sbatch"))
+}

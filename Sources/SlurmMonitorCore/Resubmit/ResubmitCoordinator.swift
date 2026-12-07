@@ -82,6 +82,14 @@ public final class ResubmitCoordinator: ObservableObject {
         defer { isReconciling = false }
         self.settings = settings
 
+        // A submit that actually queued a copy but failed to parse the id leaves the move failed; look it up by tag.
+        for id in moves.filter({
+            $0.step == .failed && $0.copyJobID == nil && $0.destinationClusterID != nil
+                && $0.lastError?.contains("unparseable job id") == true
+        }).map(\.id) {
+            await recoverTaggedCopy(id, clusters: clusters)
+        }
+
         for id in moves.filter({ !$0.step.isTerminal }).map(\.id) {
             await advance(id, clusters: clusters)
         }
@@ -397,7 +405,11 @@ public final class ResubmitCoordinator: ObservableObject {
         case .job(let jobID):
             update(id) { $0.copyJobID = jobID; $0.step = .racing; $0.lastError = nil }
         case .error(let message):
-            await fail(id, step: "submit", error: message)
+            if let jobID = await taggedCopyID(of: move, on: destination.config) {
+                update(id) { $0.copyJobID = jobID; $0.step = .racing; $0.lastError = nil }
+            } else {
+                await fail(id, step: "submit", error: message)
+            }
         case nil:
             update(id) { $0.lastError = "Incomplete sbatch output" }
         }
@@ -464,6 +476,26 @@ public final class ResubmitCoordinator: ObservableObject {
         update(id) { $0.warning = message }
         guard let move = move(id) else { return }
         notifier(AutoDebugNotification(title: "Resubmission: one side disappeared before starting", body: "\(move.jobName): \(message)"))
+    }
+
+    /// Adopts a copy that was accepted but whose job id was not parsed, so the move can race instead of staying failed.
+    private func recoverTaggedCopy(_ id: UUID, clusters: [ClusterView]) async {
+        guard let move = move(id),
+              let destination = clusters.first(where: { $0.config.id == move.destinationClusterID }),
+              let jobID = await taggedCopyID(of: move, on: destination.config)
+        else { return }
+        update(id) { $0.copyJobID = jobID; $0.step = .racing; $0.lastError = nil }
+    }
+
+    private func taggedCopyID(of move: ResubmitMove, on config: ClusterConfig) async -> String? {
+        guard let transport = await usableTransport(for: config),
+              let output = try? await transport.run(
+                  ResubmitRemote.lookupTaggedJobScript(commentTag: move.commentTag),
+                  timeout: Self.remoteTimeout
+              ),
+              case .job(let jobID) = ResubmitRemote.parseSubmit(output)
+        else { return nil }
+        return jobID
     }
 
     // MARK: - Manual cancel
