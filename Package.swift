@@ -44,12 +44,15 @@ targets += [
         pkgConfig: "gio-unix-2.0",
         providers: [.apt(["libglib2.0-dev"])]
     ),
+    .systemLibrary(name: "CAdwaita", pkgConfig: "libadwaita-1", providers: [.apt(["libadwaita-1-dev"])]),
+    .systemLibrary(name: "CDBusMenu", pkgConfig: "dbusmenu-glib-0.4", providers: [.apt(["libdbusmenu-glib-dev"])]),
+    .target(name: "CGTKDesktop", dependencies: ["CAdwaita", "CDBusMenu"]),
     .target(name: "CLinuxSystemEvents", dependencies: ["CGIO"]),
     .executableTarget(
         name: "SlurmMonitorLinux",
         dependencies: [
             "SlurmMonitorCore",
-            "CLinuxSystemEvents",
+            "CLinuxSystemEvents", "CGTKDesktop",
             .product(name: "OpenCombine", package: "OpenCombine")
         ],
         path: "Sources/SlurmMonitorApp",

@@ -1,0 +1,1 @@
+module CDBusMenu [system] { header "shim.h" export * }
