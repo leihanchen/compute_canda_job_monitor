@@ -199,6 +199,9 @@ public final class ResubmitCoordinator: ObservableObject {
         guard canMoveManually(masterJobID: masterJobID, in: source) else {
             return .failure(ManualMoveError(message: "\(masterJobID) can no longer be moved (not pending, or already moved)"))
         }
+        if ResubmitEligibility.tasks(of: masterJobID, in: source).contains(where: { ResubmitEligibility.hasDependency(reason: $0.reasonOrNodes) }) {
+            return .failure(ManualMoveError(message: "has a dependency"))
+        }
         let interval = effectiveWaitInterval()
         switch ResubmitEligibility.remainingWait(masterJobID: masterJobID, in: source, waitInterval: interval, now: now()) {
         case nil:
@@ -343,6 +346,11 @@ public final class ResubmitCoordinator: ObservableObject {
             $0.scriptArgs = spec.scriptArgs
             $0.arrayRange = ResubmitPaths.arrayRange(fromSubmitLine: spec.submitLine)
             $0.step = .picking
+        }
+
+        if ResubmitEligibility.hasDependency(reason: representative.reasonOrNodes, submitLine: spec.submitLine) {
+            await fail(id, step: "inspect", error: "has a dependency")
+            return
         }
 
         // 2. Pick the destination cluster (a manual move offers the picker only the cluster the user chose).
@@ -606,6 +614,13 @@ public final class ResubmitCoordinator: ObservableObject {
 
     /// Cancels the Jobs-tab card `jobID` on `clusterID`. If that job belongs to an active move, the move is
     /// cleaned up first (pending copy or in-flight transfer) so nothing is left orphaned, then this job is cancelled.
+    /// Removes a failed move from the local store. No remote action.
+    public func dismissFailedMove(_ id: UUID) {
+        guard let move = move(id), move.step == .failed else { return }
+        moves.removeAll { $0.id == id }
+        persist()
+    }
+
     public func cancelJob(clusterID: UUID, jobID: String, clusters: [ClusterView]) async -> Result<Void, CancelJobError> {
         guard let view = clusters.first(where: { $0.config.id == clusterID }) else {
             return .failure(CancelJobError(message: "Cluster is no longer configured"))

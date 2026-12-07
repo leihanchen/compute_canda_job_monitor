@@ -542,6 +542,9 @@ final class AppEnvironment: ObservableObject {
 
     /// Caption under a greyed **Move to…**; `nil` when the wait has elapsed and the menu may be used.
     func manualMoveWaitHint(_ job: ActiveJob, on view: ClusterView) -> String? {
+        if ResubmitEligibility.hasDependency(reason: job.reasonOrNodes) {
+            return "has a dependency"
+        }
         guard let master = ResubmitEligibility.masterID(of: job.id) else { return nil }
         let interval = resubmit.effectiveWaitInterval(settings: settings)
         switch resubmit.remainingWait(masterJobID: master, in: view, settings: settings) {
@@ -598,6 +601,10 @@ final class AppEnvironment: ObservableObject {
             }
             return nil
         }
+    }
+
+    func dismissFailedResubmitMove(_ id: UUID) {
+        resubmit.dismissFailedMove(id)
     }
 
     func cancelResubmitMove(_ id: UUID) {

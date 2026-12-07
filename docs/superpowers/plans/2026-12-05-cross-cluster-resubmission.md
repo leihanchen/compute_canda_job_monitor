@@ -7285,6 +7285,16 @@ Added after the live end-to-end run. Files: `ResubmitModels.swift` (`ResubmitMov
 - The menu cannot know in advance whether a project path needs a pairing or an account can be translated (the repository is inspected only after the move starts), so those show up as a failed move, not a greyed-out entry.
 - **Move to…** uses the same typography as the move-status line (`resubmitLine`, caption2, the 9 pt arrow, a hidden menu indicator). It stays visible but greyed until the job has been pending for `effectiveWaitInterval` (Settings, or `SLURM_MONITOR_RESUBMIT_WAIT_SECONDS`), with a caption `Move available after 12h pending (≈3h left)`. `startManualMove` enforces the same gate.
 
+## Task 16: Failed-move error text, cluster-local flags, dependencies, Dismiss
+
+Follow-up after live failed moves of tamia jobs 869973–869977 (nibi `--test-only` rejection hid behind an ANSI dash banner; submit lines carried `--partition` and `--dependency`).
+
+- `SbatchTestOnlyParser` strips ANSI and skips decorative dash/equals banners so the badge shows the real sbatch error (`sbatch-test-only-ansi-banner.txt`).
+- `rewriteSubmitLine` drops `--partition`/`-p` on the copied submit (the dry run already omitted it).
+- Jobs with a `--dependency`/`-d` or an squeue/scontrol Dependency are ineligible for auto and manual moves; the menu/badge says "has a dependency".
+- A failed move badge has **Dismiss**, which only deletes the local record.
+
+
 ## Spec Coverage Map
 
 | Spec | Where covered |

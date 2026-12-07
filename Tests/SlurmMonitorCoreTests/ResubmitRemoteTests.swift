@@ -615,6 +615,20 @@ private func pairedMapping(
     #expect(ResubmitPaths.rewriteSubmitLine("sbatch --wrap='sleep 1'", using: mapping) == "sbatch --wrap='sleep 1'")
 }
 
+@Test func rewriteSubmitLineDropsTheSourcePartitionButLeavesGPUTypeFlagsAlone() throws {
+    let mapping = try #require(try? ResubmitPaths.mapping(for: "/home/leihan/repo", from: nibiRoots, to: tamiaRoots).get())
+    let line = "sbatch --partition=gpubase_bynode_b2 --gpus-per-node=h100:4 --chdir=/home/leihan/repo "
+        + "/home/leihan/repo/train.slurm"
+    let separate = "sbatch -p gpubase_bynode_b1 --gpus-per-node=h100:4 /home/leihan/repo/train.slurm"
+
+    #expect(ShellQuoting.tokenize(ResubmitPaths.rewriteSubmitLine(line, using: mapping)) == [
+        "sbatch", "--gpus-per-node=h100:4", "--chdir=/home/l/leihan/repo", "/home/leihan/repo/train.slurm",
+    ])
+    #expect(ShellQuoting.tokenize(ResubmitPaths.rewriteSubmitLine(separate, using: mapping)) == [
+        "sbatch", "--gpus-per-node=h100:4", "/home/leihan/repo/train.slurm",
+    ])
+}
+
 @Test func submitCommandMovesTheWorkDirScriptAndLogPathsOntoTheDestinationRoot() throws {
     var move = pendingMove()
     move.editRoot = "/home/leihan/repo"

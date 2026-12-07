@@ -13,8 +13,8 @@ public enum SbatchTestOnlyParser {
     public static func parse(_ output: String) -> TestOnlyResult {
         let lines = output
             .split(whereSeparator: \.isNewline)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
+            .map { stripANSI(String($0)).trimmingCharacters(in: .whitespaces) }
+            .filter { !isDecorative($0) }
 
         for line in lines {
             guard let range = line.range(of: startPattern, options: .regularExpression) else { continue }
@@ -26,12 +26,30 @@ public enum SbatchTestOnlyParser {
         }
 
         // Slurm prints advisory `NOTE:` lines first (even prefixed with `sbatch: error:`); the reason is the line after.
+        // Decorative banners (`sbatch: error:` plus a row of dashes, often in red ANSI) are already dropped.
         let diagnostics = lines.filter { !$0.contains("NOTE:") }
         let failureWords = ["error", "failure", "invalid"]
         if let errorLine = diagnostics.first(where: { line in failureWords.contains { line.lowercased().contains($0) } }) {
             return .rejected(errorLine)
         }
         return .rejected(diagnostics.last ?? lines.last ?? "empty sbatch --test-only output")
+    }
+
+    /// Drops CSI colour/style sequences such as the red `\\u{001B}[00;31m` prefix on some cluster banners.
+    static func stripANSI(_ text: String) -> String {
+        text.replacingOccurrences(of: "\u{001B}\\[[0-9;]*[A-Za-z]", with: "", options: .regularExpression)
+    }
+
+    /// Blank lines, or `sbatch: error:` followed only by dashes/equals (the banner that hid nibi's real reason).
+    static func isDecorative(_ line: String) -> Bool {
+        if line.isEmpty { return true }
+        let payload = line.replacingOccurrences(
+            of: #"^sbatch:\s*(error|warning):\s*"#,
+            with: "",
+            options: [.regularExpression, .caseInsensitive]
+        ).trimmingCharacters(in: .whitespaces)
+        if payload.isEmpty { return true }
+        return payload.allSatisfy { $0 == "-" || $0 == "=" || $0 == "*" || $0.isWhitespace }
     }
 }
 

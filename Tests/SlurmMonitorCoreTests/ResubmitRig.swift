@@ -165,6 +165,7 @@ final class ResubmitWorld: @unchecked Sendable {
         var sourceRoots = "home|/home/tester|/home/tester\nproject/def-pi|/project/def-pi|/lustre/project/123"
         var destinationRoots = "home|/home/t/tester|/home/t/tester\nproject/def-pi|/project/def-pi|/lustre/project/456"
         var destinationDisk = "/project (group def-pi)   100GB/1TB   10/1000k"
+        var inspectSubmitLine = "sbatch -J train --array=0-99%10 /lustre/project/123/repo/train.slurm --lr 1e-4"
         var scancels: [String] = []
         var submitScripts: [String] = []
     }
@@ -194,9 +195,7 @@ final class ResubmitWorld: @unchecked Sendable {
     }
 }
 
-private let submitLine = "sbatch -J train --array=0-99%10 /lustre/project/123/repo/train.slurm --lr 1e-4"
-
-private func inspectorMetadata() -> String {
+private func inspectorMetadata(_ submitLine: String) -> String {
     """
     @@SCONTROL
     JobId=100 JobName=train WorkDir=/project/def-pi/repo/run Command=/lustre/project/123/repo/train.slurm SubmitTime=Unknown StartTime=Unknown SubmitLine=\(submitLine)
@@ -253,7 +252,7 @@ final class ResubmitRig {
         let destinationName = destination.name
         sourceTransport = FakeTransport(runHandler: { script, _ in
             if script.contains("@@ROOTS") { return "@@ROOTS\n\(world.read(\.sourceRoots))\n@@END\n" }
-            if script.contains("@@SCONTROL") { return inspectorMetadata() }
+            if script.contains("@@SCONTROL") { return inspectorMetadata(world.read(\.inspectSubmitLine)) }
             if script.contains("_slurm_inspect_target") { return inspectorContext() }
             if script.contains("@@REPO") { return repoProbe(world.read(\.scriptText)) }
             if script.contains("@@SQUEUE") { return "@@SQUEUE\n\(world.read(\.sourceSide))\n@@SACCT\n@@END\n" }

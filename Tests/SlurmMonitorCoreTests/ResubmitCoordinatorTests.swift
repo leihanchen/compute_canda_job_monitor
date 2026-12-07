@@ -789,3 +789,73 @@ private let autoOff = AppSettings()
     #expect(cancels.contains(where: { $0.contains("nibi:") && $0.contains("scancel '555'") }))
     #expect(cancels.contains(where: { $0.contains("rorqual:") && $0.contains("scancel '100_[0-99%10]'") }))
 }
+
+@MainActor
+@Test func aManualMoveIsRefusedWhenTheJobHasADependency() async {
+    let rig = ResubmitRig()
+    defer { rig.cleanUp() }
+    var job = rig.pendingArray()
+    job.reasonOrNodes = "Dependency"
+    let coordinator = rig.makeCoordinator()
+
+    let started = await coordinator.startManualMove(
+        masterJobID: "100",
+        sourceClusterID: rig.source.id,
+        destinationClusterID: rig.destination.id,
+        clusters: rig.views(jobs: [job])
+    )
+
+    #expect(started.failureValue?.message == "has a dependency")
+    #expect(coordinator.moves.isEmpty)
+}
+
+@MainActor
+@Test func anAutomaticMoveFailsAfterInspectWhenTheSubmitLineHasADependency() async throws {
+    let rig = ResubmitRig()
+    defer { rig.cleanUp() }
+    rig.world.set(\.inspectSubmitLine, "sbatch -J train --dependency=afterany:869973 --array=0-99%10 /lustre/project/123/repo/train.slurm --lr 1e-4")
+    let coordinator = rig.makeCoordinator()
+
+    await coordinator.reconcile(clusters: rig.views(), settings: resubmitOn)
+
+    let move = try #require(coordinator.moves.first)
+    #expect(move.step == .failed)
+    #expect(move.lastError == "has a dependency")
+    #expect(rig.globus.starts.isEmpty)
+}
+
+@MainActor
+@Test func dismissingAFailedMoveRemovesOnlyThatLocalRecord() throws {
+    let rig = ResubmitRig()
+    defer { rig.cleanUp() }
+    var failed = ResubmitMove(
+        sourceClusterID: rig.source.id,
+        sourceClusterName: "rorqual",
+        originalJobID: "869973",
+        jobName: "easyr1",
+        isArray: false,
+        step: .failed,
+        createdAt: rig.clock.now
+    )
+    failed.lastError = "nibi: sbatch --test-only rejected: sbatch: error: ----------------------------------------"
+    let racing = ResubmitMove(
+        sourceClusterID: rig.source.id,
+        sourceClusterName: "rorqual",
+        originalJobID: "100",
+        jobName: "train",
+        isArray: true,
+        step: .racing,
+        createdAt: rig.clock.now
+    )
+    try rig.store.save(PersistedResubmitState(moves: [failed, racing]), now: rig.clock.now)
+    let coordinator = rig.makeCoordinator()
+
+    coordinator.dismissFailedMove(racing.id)
+    #expect(coordinator.moves.map(\.originalJobID) == ["869973", "100"])
+
+    coordinator.dismissFailedMove(failed.id)
+    #expect(coordinator.moves.map(\.originalJobID) == ["100"])
+
+    let reloaded = rig.makeCoordinator()
+    #expect(reloaded.moves.map(\.originalJobID) == ["100"])
+}

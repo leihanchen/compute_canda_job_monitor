@@ -606,7 +606,34 @@ public enum ResubmitPaths {
             }
             index += 1
         }
+        // Partition names are cluster-local; the destination's default/router must choose.
+        tokens = stripClusterLocalFlags(tokens, scriptIndex: scriptIndex)
         return tokens.map(ShellQuoting.singleQuote).joined(separator: " ")
+    }
+
+    /// Drops `--partition`/`-p` (and a following value) that appear before the script token.
+    public static func stripClusterLocalFlags(_ tokens: [String], scriptIndex: Int) -> [String] {
+        var result: [String] = []
+        var index = 0
+        while index < tokens.count {
+            if index < scriptIndex {
+                let token = tokens[index]
+                if token.hasPrefix("--partition=") || token.hasPrefix("-p=") {
+                    index += 1
+                    continue
+                }
+                if token == "--partition" || token == "-p" {
+                    index += 1
+                    if index < scriptIndex {
+                        index += 1
+                    }
+                    continue
+                }
+            }
+            result.append(tokens[index])
+            index += 1
+        }
+        return result
     }
 
     /// Extracts the value of `-a`, `--array`, or `--array=` from a submit line.

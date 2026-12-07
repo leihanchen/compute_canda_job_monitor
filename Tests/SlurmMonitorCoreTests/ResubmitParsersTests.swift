@@ -53,6 +53,15 @@ import Testing
     #expect(SbatchTestOnlyParser.parse(output) == .start(SlurmTime.date("2026-12-06T03:04:05")!))
 }
 
+@Test func testOnlyParserSkipsAnANSIDashBannerAndKeepsTheRealRejection() throws {
+    let output = try ResubmitFixture.text("sbatch-test-only-ansi-banner.txt")
+
+    #expect(
+        SbatchTestOnlyParser.parse(output)
+            == .rejected("sbatch: error: Batch job submission failed: Invalid account or account/partition combination specified")
+    )
+}
+
 // MARK: diskusage_report
 
 private let syntheticDiskReport = """

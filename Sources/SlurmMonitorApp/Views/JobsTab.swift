@@ -185,6 +185,11 @@ struct JobsTab: View {
                         env.cancelResubmitMove(move.id)
                     }
                     .controlSize(.mini)
+                } else if move.step == .failed {
+                    Button("Dismiss") {
+                        env.dismissFailedResubmitMove(move.id)
+                    }
+                    .controlSize(.mini)
                 }
             }
             if let warning = move.warning {

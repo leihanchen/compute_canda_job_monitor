@@ -62,6 +62,27 @@ public enum ResubmitEligibility {
         !state.isTerminal && clusterStatus == .live
     }
 
+    /// `true` when a job is held for a cluster-local predecessor (`squeue` reason, `--dependency`/`-d`, or scontrol).
+    public static func hasDependency(reason: String? = nil, submitLine: String? = nil, scontrolDependency: String? = nil) -> Bool {
+        if let reason, reason.range(of: "dependency", options: .caseInsensitive) != nil {
+            return true
+        }
+        if let submitLine {
+            let tokens = ShellQuoting.tokenize(submitLine)
+            for token in tokens {
+                if token == "--dependency" || token == "-d" { return true }
+                if token.hasPrefix("--dependency=") || token.hasPrefix("-d=") { return true }
+            }
+        }
+        if let raw = scontrolDependency {
+            let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !value.isEmpty, value != "(null)", value.uppercased() != "N/A", value != "*" {
+                return true
+            }
+        }
+        return false
+    }
+
     /// `true` when the user may start a move by hand: every visible task is pending, none is an app-made copy,
     /// and no move for it is active or finished (a failed or cancelled one without a copy may be retried).
     public static func canMoveManually(masterJobID: String, in view: ClusterView, moves: [ResubmitMove]) -> Bool {
@@ -133,6 +154,7 @@ public enum ResubmitEligibility {
                 guard !moves.contains(where: { $0.involves(clusterID: view.config.id, masterJobID: master) }) else { continue }
                 // A copy this app submitted keeps its tag after the move record is pruned, so it never moves twice.
                 guard !tasks.contains(where: { $0.comment?.contains(ResubmitMove.commentTagPrefix) == true }) else { continue }
+                guard !tasks.contains(where: { hasDependency(reason: $0.reasonOrNodes) }) else { continue }
                 guard let submitted = tasks.compactMap(\.submitTime).min() else { continue }
                 guard now.timeIntervalSince(submitted) >= waitInterval else { continue }
                 result.append(

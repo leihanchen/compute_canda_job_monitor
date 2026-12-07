@@ -9,7 +9,8 @@ private func job(
     _ id: String,
     state: JobState = .pending,
     submittedHoursAgo: Double = 30,
-    name: String = "train"
+    name: String = "train",
+    reason: String = "Priority"
 ) -> ActiveJob {
     ActiveJob(
         id: id,
@@ -17,7 +18,7 @@ private func job(
         state: state,
         partition: "p",
         account: "def-pi",
-        reasonOrNodes: "Priority",
+        reasonOrNodes: reason,
         submitTime: now.addingTimeInterval(-submittedHoursAgo * 3_600)
     )
 }
@@ -292,4 +293,29 @@ private func manualMove(_ step: ResubmitStep, on source: ClusterView, jobID: Str
     #expect(!ResubmitEligibility.canCancelJob(state: .running, clusterStatus: .loggingIn))
     #expect(!ResubmitEligibility.canCancelJob(state: .completed, clusterStatus: .live))
     #expect(!ResubmitEligibility.canCancelJob(state: .cancelled, clusterStatus: .live))
+}
+
+@Test func hasDependencyReadsTheSqueueReasonTheSubmitLineAndScontrol() {
+    #expect(ResubmitEligibility.hasDependency(reason: "Dependency"))
+    #expect(ResubmitEligibility.hasDependency(reason: "DependencyNeverSatisfied"))
+    #expect(ResubmitEligibility.hasDependency(reason: "(Dependency)"))
+    #expect(!ResubmitEligibility.hasDependency(reason: "Priority"))
+
+    #expect(ResubmitEligibility.hasDependency(submitLine: "sbatch --dependency=afterany:869973 /w/train.slurm"))
+    #expect(ResubmitEligibility.hasDependency(submitLine: "sbatch -d afterok:869973 /w/train.slurm"))
+    #expect(!ResubmitEligibility.hasDependency(submitLine: "sbatch --partition=gpubase_bynode_b2 /w/train.slurm"))
+
+    #expect(ResubmitEligibility.hasDependency(scontrolDependency: "afterany:869973"))
+    #expect(!ResubmitEligibility.hasDependency(scontrolDependency: "(null)"))
+    #expect(!ResubmitEligibility.hasDependency(scontrolDependency: "N/A"))
+    #expect(!ResubmitEligibility.hasDependency(scontrolDependency: ""))
+}
+
+@Test func aJobWaitingOnADependencyIsIneligibleForAutomaticMoveButStillOfferedManually() {
+    let waiting = view(jobs: [job("869974", reason: "Dependency")])
+    let ready = view(jobs: [job("869973", reason: "Priority")])
+
+    #expect(eligible([waiting]).isEmpty)
+    #expect(eligible([ready]).map(\.masterJobID) == ["869973"])
+    #expect(ResubmitEligibility.canMoveManually(masterJobID: "869974", in: waiting, moves: []))
 }
