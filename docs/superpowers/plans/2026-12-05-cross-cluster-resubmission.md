@@ -267,7 +267,7 @@ to make a test pass. If a cluster's real output changes, re-capture and update t
 | `diskusage-report.txt` | `diskusage_report` | `DiskUsageReportParser` |
 | `sbatch-test-only-ok.txt`, `sbatch-test-only-rejected.txt` | `sbatch --test-only ...` | `SbatchTestOnlyParser` |
 | `cluster-now.txt` | `date +%Y-%m-%dT%H:%M:%S` | reference for the `@@NOW` probe section |
-| `squeue-sample.txt` | the app's own `squeue -o` format | job-id shapes (`ResubmitEligibility.masterID`) |
+| `squeue-sample.txt` | the app's own `squeue -o` format | job-id shapes (`ResubmitEligibility.masterID`), `ResubmitEligibility.eligibleJobs` via `SlurmQuery.parse` |
 | `scontrol-show-pending-job.txt` | `scontrol show job -o <pending id>` | confirms `SubmitLine=` exists for pending jobs |
 | `side-state-pending.txt`, `side-state-finished.txt`, `side-state-unknown.txt` | `ResubmitRemote.sideStateScript` commands | `ResubmitRemote.parseSideState` |
 | `globus-version.txt`, `globus-whoami.txt`, `globus-transfer-help.txt` | `globus version` (this CLI has no `--version`), `globus whoami`, `globus transfer --help` | reference for flags |
@@ -3812,13 +3812,13 @@ cd "$WT" && git add Sources/SlurmMonitorCore/Resubmit/TargetPicker.swift Tests/S
 - Create: `Tests/SlurmMonitorCoreTests/ResubmitEligibilityTests.swift`
 
 **Interfaces:**
-- Consumes: `ClusterView`, `ActiveJob`, `JobState`, `ClusterSnapshot` (existing); `ResubmitMove.involves(clusterID:masterJobID:)` (Task 3); `SideState`, `ResubmitSide` (Tasks 3 and 6); fixtures `squeue-sample.txt`, `scontrol-show-pending-job.txt`.
+- Consumes: `ClusterView`, `ActiveJob`, `JobState`, `ClusterSnapshot` (existing); `ResubmitMove.involves(clusterID:masterJobID:)` (Task 3); `SideState`, `ResubmitSide` (Tasks 3 and 6); fixtures `squeue-sample.txt` (also parsed with `SlurmQuery.parse` to build real `ActiveJob` rows), `scontrol-show-pending-job.txt`.
 - Produces:
   - `struct EligibleJob` (`cluster`, `masterJobID`, `jobName`, `isArray`, `tasks`)
   - `enum ResubmitEligibility`: `masterID(of:)`, `tasks(of:in:)`, `eligibleJobs(clusters:moves:waitInterval:now:)`
   - `enum RaceAction` (`wait`, `cancel(loser:)`, `finish`) and `enum RaceDecision.decide(original:copy:)`
 
-Rules (spec §5.3 and §5.8): the source must be enabled and `.live`; every visible row of the (array) job must be pending; the oldest `submitTime` must be at least the interval ago, and an unknown submit time skips the job without consuming the one-move token; any job recorded in a move (as original *or* copy, in any step) is never eligible. Race: first-started wins; a tie or unknown start keeps the original; a side that vanished ends the race with no cancel.
+Rules (spec §5.3 and §5.8): the source must be enabled and `.live`; every visible row of the (array) job must be pending; the oldest `submitTime` must be at least the interval ago, and an unknown submit time skips the job without consuming the one-move token; any job recorded in a move (as original *or* copy, in any step) is never eligible. Eligibility does not depend on paths or project groups, so path mapping and pairings enter later (Tasks 7 and 9). Race: first-started wins; a tie or unknown start keeps the original; a side that vanished ends the race with no cancel.
 
 - [ ] **Step 1: Write the failing tests.** Create `Tests/SlurmMonitorCoreTests/ResubmitEligibilityTests.swift`:
 
@@ -3963,6 +3963,25 @@ private func eligible(_ views: [ClusterView], moves: [ResubmitMove] = [], hours:
     }
 }
 
+@Test func fixtureSqueueRowsParsedByTheAppAreEligibleOncePastTheWaitInterval() throws {
+    let rows = try ResubmitFixture.text("squeue-sample.txt")
+    let config = ClusterConfig(name: "tamia", host: "tamia.example.org", username: "tester")
+    let snapshot = try SlurmQuery.parse(
+        "@@ACTIVE\n\(rows)@@START\n@@ENDED\n@@DONE\n",
+        clusterID: config.id,
+        fetchedAt: now
+    )
+    let submitted = try #require(snapshot.active.first?.submitTime)
+    let view = ClusterView(config: config, status: .live, snapshot: snapshot)
+    let later = submitted.addingTimeInterval(25 * 3_600)
+
+    let found = ResubmitEligibility.eligibleJobs(clusters: [view], moves: [], waitInterval: 24 * 3_600, now: later)
+
+    #expect(found.map(\.masterJobID).sorted() == ["869973", "869974", "869975", "869976", "869977"])
+    #expect(found.allSatisfy { $0.isArray && $0.tasks.count == 1 })
+    #expect(ResubmitEligibility.eligibleJobs(clusters: [view], moves: [], waitInterval: 48 * 3_600, now: later).isEmpty)
+}
+
 @Test func fixtureScontrolOutputForAPendingJobCarriesTheSubmitLine() throws {
     let text = try ResubmitFixture.text("scontrol-show-pending-job.txt")
 
@@ -4086,7 +4105,7 @@ public enum RaceDecision {
 ```bash
 swt --filter ResubmitEligibilityTests
 ```
-Expected: `Test run with 11 tests in 0 suites passed` (9 synthetic + 2 fixture tests).
+Expected: `Test run with 12 tests in 0 suites passed` (9 synthetic + 3 fixture tests).
 
 - [ ] **Step 5: Commit.**
 
@@ -6348,7 +6367,7 @@ Only the job's repository (or script folder) is copied, to the matching folder o
 ```bash
 swt
 ```
-Expected: every test passes, including all existing suites; the new files add 160 Swift Testing tests (8 + 6 + 13 + 20 + 47 + 16 + 11 + 24 + 12 + 2 added to `ResubmitModelsTests` + 1 added to `ClusterStoreTests`), and the run ends with `✔ Test run with N tests in M suites passed`.
+Expected: every test passes, including all existing suites; the new files add 161 Swift Testing tests (8 + 6 + 13 + 20 + 47 + 16 + 12 + 24 + 12 + 2 added to `ResubmitModelsTests` + 1 added to `ClusterStoreTests`), and the run ends with `✔ Test run with N tests in M suites passed`.
 
 - [ ] **Step 3: Build the app target and check for new warnings.**
 

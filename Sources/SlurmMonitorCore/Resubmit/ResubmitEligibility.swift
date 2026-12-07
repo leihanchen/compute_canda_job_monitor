@@ -1,0 +1,95 @@
+import Foundation
+
+/// A pending job (or whole pending array) that has waited long enough to move.
+public struct EligibleJob: Equatable, Sendable {
+    public var cluster: ClusterConfig
+    public var masterJobID: String
+    public var jobName: String
+    public var isArray: Bool
+    public var tasks: [ActiveJob]
+}
+
+/// Decides which pending jobs may start a cross-cluster move.
+public enum ResubmitEligibility {
+    /// `"123"`, `"123_5"`, and `"123_[0-9%2]"` map to `"123"`; heterogeneous (`+`) or non-numeric IDs map to `nil`.
+    public static func masterID(of jobID: String) -> String? {
+        let digits = jobID.prefix(while: \.isNumber)
+        guard !digits.isEmpty else { return nil }
+        let rest = jobID.dropFirst(digits.count)
+        guard rest.isEmpty || rest.hasPrefix("_") else { return nil }
+        return String(digits)
+    }
+
+    /// Every visible active row of `masterJobID` on `view`.
+    public static func tasks(of masterJobID: String, in view: ClusterView) -> [ActiveJob] {
+        (view.snapshot?.active ?? []).filter { masterID(of: $0.id) == masterJobID }
+    }
+
+    public static func eligibleJobs(
+        clusters: [ClusterView],
+        moves: [ResubmitMove],
+        waitInterval: TimeInterval,
+        now: Date
+    ) -> [EligibleJob] {
+        var result: [EligibleJob] = []
+
+        for view in clusters where view.config.enabled && view.status == .live {
+            guard let active = view.snapshot?.active else { continue }
+
+            var order: [String] = []
+            var groups: [String: [ActiveJob]] = [:]
+            for job in active {
+                guard let master = masterID(of: job.id) else { continue }
+                if groups[master] == nil { order.append(master) }
+                groups[master, default: []].append(job)
+            }
+
+            for master in order {
+                guard let tasks = groups[master], tasks.allSatisfy({ $0.state == .pending }) else { continue }
+                guard !moves.contains(where: { $0.involves(clusterID: view.config.id, masterJobID: master) }) else { continue }
+                guard let submitted = tasks.compactMap(\.submitTime).min() else { continue }
+                guard now.timeIntervalSince(submitted) >= waitInterval else { continue }
+                result.append(
+                    EligibleJob(
+                        cluster: view.config,
+                        masterJobID: master,
+                        jobName: tasks[0].name,
+                        isArray: tasks.contains { $0.id.contains("_") },
+                        tasks: tasks
+                    )
+                )
+            }
+        }
+        return result
+    }
+}
+
+/// What to do next when both copies of a job are queued.
+public enum RaceAction: Equatable, Sendable {
+    case wait
+    case cancel(loser: ResubmitSide)
+    case finish
+}
+
+/// First-started wins; a tie or unknown start time keeps the original.
+public enum RaceDecision {
+    public static func decide(original: SideState, copy: SideState) -> RaceAction {
+        switch (original, copy) {
+        case (.started(let originalStart), .started(let copyStart)):
+            if let originalStart, let copyStart, copyStart < originalStart {
+                return .cancel(loser: .original)
+            }
+            return .cancel(loser: .copy)
+        case (.started, .gone), (.gone, .started):
+            return .finish
+        case (.started, .pending):
+            return .cancel(loser: .copy)
+        case (.pending, .started):
+            return .cancel(loser: .original)
+        case (.gone, _), (_, .gone):
+            return .finish
+        case (.pending, .pending):
+            return .wait
+        }
+    }
+}
