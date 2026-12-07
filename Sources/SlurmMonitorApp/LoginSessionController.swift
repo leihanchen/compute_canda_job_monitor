@@ -192,10 +192,20 @@ final class LoginSessionController: ObservableObject {
         session.answer(response)
     }
 
+    #if os(Linux)
+    func waitForCancellation() async {
+        guard isCancelled else { return }
+        await session?.cancelAndWait()
+        session = nil
+    }
+    #endif
+
     private func cancelSession() {
         isCancelled = true
         session?.cancel()
+        #if os(macOS)
         session = nil
+        #endif
         eventTask?.cancel()
         eventTask = nil
     }

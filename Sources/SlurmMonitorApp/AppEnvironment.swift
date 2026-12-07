@@ -188,6 +188,8 @@ final class AppEnvironment: ObservableObject {
     var onActivateApp: (@MainActor () -> Void)?
     private let autostart = LinuxAutostart()
     private let systemEventsLock = SessionLock<LinuxSystemEventsMonitor?>(initialState: nil)
+    private var shutdownTask: Task<Void, Never>?
+    private var linuxSessionTasks: [UUID: Task<Void, Never>] = [:]
     #endif
     private let timerTaskLock = SessionLock<Task<Void, Never>?>(initialState: nil)
     private let autoDebugTaskLock = SessionLock<Task<Void, Never>?>(initialState: nil)
@@ -364,20 +366,44 @@ final class AppEnvironment: ObservableObject {
 
     /// Stops periodic work, releases the sleep inhibitor, and closes any active login PTY.
     func shutdown() async {
-        guard !isShuttingDown else { return }
+        if let shutdownTask {
+            await shutdownTask.value
+            return
+        }
         isShuttingDown = true
+        let task = Task { await finishShutdown() }
+        shutdownTask = task
+        await task.value
+    }
+
+    private func finishShutdown() async {
         stopSystemEvents()
-        let loginTask = self.loginTask
         cancelLogin()
-        let configTask = activeSSHConfigTask
-        configTask?.cancel()
-        let tasks = cancelBackgroundTasks() + [loginTask, configTask].compactMap { $0 }
+        let sessionTasks = Array(linuxSessionTasks.values) + [activeSSHConfigTask].compactMap { $0 }
+        sessionTasks.forEach { $0.cancel() }
+        let tasks = cancelBackgroundTasks() + sessionTasks
         cancellables.removeAll()
         onStateChange = nil
         onActivateApp = nil
         for task in tasks {
             await task.value
         }
+    }
+
+    @discardableResult
+    private func startLinuxSessionTask(
+        _ operation: @escaping @MainActor (AppEnvironment) async -> Void
+    ) -> Task<Void, Never>? {
+        guard !isShuttingDown else { return nil }
+        let id = UUID()
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.linuxSessionTasks[id] = nil }
+            guard !Task.isCancelled, !self.isShuttingDown else { return }
+            await operation(self)
+        }
+        linuxSessionTasks[id] = task
+        return task
     }
 
     /// Waits for the initial refresh when a command-line entry point needs deterministic startup.
@@ -423,7 +449,11 @@ final class AppEnvironment: ObservableObject {
 
         let onSystemChange: @Sendable () -> Void = { [weak self] in
             Task { @MainActor [weak self] in
+                #if os(macOS)
                 await self?.refreshAll(.wakeOrNetwork)
+                #elseif os(Linux)
+                self?.startLinuxSessionTask { await $0.refreshAll(.wakeOrNetwork) }
+                #endif
             }
         }
         #if os(macOS)
@@ -513,10 +543,14 @@ final class AppEnvironment: ObservableObject {
         guard !isShuttingDown else { return }
         clearResolvedLoginErrors()
         await reconcileAutoDebugAndUpdateLoop()
-        // Not awaited: picking a destination can take minutes and must not hold the refresh spinner.
+        // Picking a destination can take minutes and must not hold the refresh spinner.
+        #if os(macOS)
         Task { @MainActor [weak self] in
             await self?.reconcileResubmit()
         }
+        #elseif os(Linux)
+        startLinuxSessionTask { await $0.reconcileResubmit() }
+        #endif
     }
 
     /// Persists updated cluster definitions, regenerates the app SSH config, and refreshes non-interactively.
@@ -858,9 +892,13 @@ final class AppEnvironment: ObservableObject {
         loginGeneration &+= 1
         let generation = loginGeneration
         loginQueue = filtered
+        #if os(macOS)
         loginTask = Task { @MainActor [weak self] in
             await self?.runLoginQueue(filtered, generation: generation)
         }
+        #elseif os(Linux)
+        loginTask = startLinuxSessionTask { await $0.runLoginQueue(filtered, generation: generation) }
+        #endif
     }
 
     /// Closes the add-cluster sheet and launches `login(_:)` once sheet dismissal completes.
@@ -1105,6 +1143,9 @@ final class AppEnvironment: ObservableObject {
         activeLoginState = .session(controller)
 
         let outcome = await controller.run()
+        #if os(Linux)
+        await controller.waitForCancellation()
+        #endif
         guard loginGeneration == generation else {
             return false
         }
@@ -1142,17 +1183,28 @@ final class AppEnvironment: ObservableObject {
 
     private func triggerAfterLoginRefresh(for id: UUID) {
         notifyStateChanged()
+        #if os(macOS)
         Task { @MainActor [weak self] in
-            guard let self else { return }
-            await self.model.refresh(id, .afterLogin)
-            self.syncLoginError(for: id)
-            await self.reconcileAutoDebugAndUpdateLoop()
-            self.notifyStateChanged()
+            await self?.refreshAfterLogin(for: id)
         }
+        #elseif os(Linux)
+        startLinuxSessionTask { await $0.refreshAfterLogin(for: id) }
+        #endif
+    }
+
+    private func refreshAfterLogin(for id: UUID) async {
+        guard !isShuttingDown else { return }
+        await model.refresh(id, .afterLogin)
+        guard !isShuttingDown else { return }
+        syncLoginError(for: id)
+        await reconcileAutoDebugAndUpdateLoop()
+        notifyStateChanged()
     }
 
     private func reconcileAutoDebugAndUpdateLoop() async {
+        guard !isShuttingDown else { return }
         await autoDebug.reconcile(clusters: model.clusters, settings: settings)
+        guard !isShuttingDown else { return }
         countdownNow = Date()
         updateAutoDebugLoop()
     }
@@ -1217,13 +1269,14 @@ final class AppEnvironment: ObservableObject {
             while !Task.isCancelled {
                 let sleepSeconds: Int = (desiredMode == .countdown1s) ? 1 : 10
                 try? await Task.sleep(for: .seconds(sleepSeconds))
-                guard !Task.isCancelled, let self else { break }
+                guard !Task.isCancelled, let self, !self.isShuttingDown else { break }
 
                 tickCount += 1
                 switch desiredMode {
                 case .countdown1s:
                     self.countdownNow = Date()
                     await self.autoDebug.tick(clusters: self.model.clusters, settings: self.settings)
+                    guard !self.isShuttingDown else { return }
                     if tickCount % 10 == 0, self.autoDebug.hasActiveRemoteRuns {
                         await self.autoDebug.pollActiveRuns(clusters: self.model.clusters, settings: self.settings)
                     }
@@ -1231,10 +1284,11 @@ final class AppEnvironment: ObservableObject {
                     if self.autoDebug.hasActiveRemoteRuns {
                         await self.autoDebug.pollActiveRuns(clusters: self.model.clusters, settings: self.settings)
                     }
+                    guard !self.isShuttingDown else { return }
                     await self.autoDebug.tick(clusters: self.model.clusters, settings: self.settings)
                 }
 
-                guard !Task.isCancelled else { break }
+                guard !Task.isCancelled, !self.isShuttingDown else { break }
                 self.countdownNow = Date()
                 self.updateAutoDebugLoop()
             }

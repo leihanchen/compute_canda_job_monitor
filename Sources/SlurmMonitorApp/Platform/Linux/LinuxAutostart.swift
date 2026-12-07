@@ -3,6 +3,7 @@ import Foundation
 struct LinuxAutostart {
     static let appID = "org.slurmmonitor.SlurmMonitor"
     static let executable = "/usr/bin/SlurmMonitorLinux"
+    private static let ownershipMarker = "X-SlurmMonitor-Managed=true"
 
     let desktopFile: URL
 
@@ -18,14 +19,12 @@ struct LinuxAutostart {
     }
 
     var isEnabled: Bool {
-        guard (try? hasRegularDesktopFile()) == true,
-              let contents = try? String(contentsOf: desktopFile, encoding: .utf8) else { return false }
-        return !contents.split(whereSeparator: \.isNewline)
-            .contains { $0.trimmingCharacters(in: .whitespaces) == "Hidden=true" }
+        guard let lines = try? managedEntry() else { return false }
+        return !lines.contains("Hidden=true")
     }
 
     func setEnabled(_ enabled: Bool) throws {
-        let exists = try hasRegularDesktopFile()
+        let exists = try managedEntry() != nil
         if enabled {
             let entry = """
                 [Desktop Entry]
@@ -35,6 +34,7 @@ struct LinuxAutostart {
                 TryExec=\(Self.executable)
                 Icon=\(Self.appID)
                 Terminal=false
+                \(Self.ownershipMarker)
 
                 """
             try FileManager.default.createDirectory(
@@ -47,15 +47,18 @@ struct LinuxAutostart {
         }
     }
 
-    private func hasRegularDesktopFile() throws -> Bool {
+    private func managedEntry() throws -> [String]? {
+        let conflict = CocoaError(.fileWriteInvalidFileName, userInfo: [NSURLErrorKey: desktopFile])
         do {
             let attributes = try FileManager.default.attributesOfItem(atPath: desktopFile.path)
-            guard attributes[.type] as? FileAttributeType == .typeRegular else {
-                throw CocoaError(.fileWriteInvalidFileName, userInfo: [NSURLErrorKey: desktopFile])
-            }
-            return true
+            guard attributes[.type] as? FileAttributeType == .typeRegular else { throw conflict }
+            let entry = try String(contentsOf: desktopFile, encoding: .utf8)
+            let lines = entry.split(whereSeparator: \.isNewline)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+            guard lines.contains(Self.ownershipMarker) else { throw conflict }
+            return lines
         } catch CocoaError.fileReadNoSuchFile, CocoaError.fileNoSuchFile {
-            return false
+            return nil
         }
     }
 }

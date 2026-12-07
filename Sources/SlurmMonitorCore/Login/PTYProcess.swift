@@ -74,7 +74,7 @@ public final class PTYProcess: @unchecked Sendable {
 
         let queue = self.queue
         self.outputContinuation.onTermination = { [weak self] _ in
-            queue.async {
+            queue.async { [weak self] in
                 self?.streamConsumerCancelled = true
             }
         }
@@ -93,7 +93,7 @@ public final class PTYProcess: @unchecked Sendable {
         let spawnedPID = spawnResult.pid
         Thread.detachNewThread { [weak self] in
             _ = cpty_wait_no_reap(spawnedPID)
-            queue.async {
+            queue.async { [weak self] in
                 self?.handleChildReadyToReap()
             }
         }
@@ -151,7 +151,7 @@ public final class PTYProcess: @unchecked Sendable {
 
     /// Terminates the PTY process group (`SIGTERM`, escalating to `SIGKILL` after 200ms) and closes output.
     public func terminate() {
-        queue.async {
+        queue.async { [self] in
             if self.terminated {
                 return
             }
@@ -182,6 +182,13 @@ public final class PTYProcess: @unchecked Sendable {
     }
 
     private func handleChildReadyToReap() {
+        #if os(Linux)
+        // If the leader exited first, its unreaped PID still identifies the cancelled
+        // group. Kill remaining members before giving up that identity.
+        if terminated {
+            _ = kill(-pid, SIGKILL)
+        }
+        #endif
         var code: Int32 = -1
         _ = cpty_reap_exit_status(pid, &code)
 
