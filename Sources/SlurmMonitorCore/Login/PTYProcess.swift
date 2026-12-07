@@ -1,5 +1,9 @@
 import CPTYHelper
+#if os(Linux)
+import Glibc
+#else
 import Darwin
+#endif
 import Foundation
 
 /// Runs a subprocess attached to a pseudo-terminal with a controlling TTY (`/dev/tty`).
@@ -57,7 +61,9 @@ public final class PTYProcess: @unchecked Sendable {
         if flags >= 0 {
             _ = fcntl(spawnResult.master_fd, F_SETFL, flags | O_NONBLOCK)
         }
+        #if os(macOS)
         _ = fcntl(spawnResult.master_fd, F_SETNOSIGPIPE, 1)
+        #endif
 
         var capturedContinuation: AsyncStream<String>.Continuation!
         self.output = AsyncStream<String> { continuation in
@@ -79,7 +85,7 @@ public final class PTYProcess: @unchecked Sendable {
             self?.drainMasterFD()
         }
         source.setCancelHandler {
-            Darwin.close(fd)
+            _ = close(fd)
         }
         self.readSource = source
         source.resume()
@@ -109,7 +115,11 @@ public final class PTYProcess: @unchecked Sendable {
             while offset < bytes.count {
                 let written = bytes.withUnsafeBytes { rawBuffer -> ssize_t in
                     guard let base = rawBuffer.baseAddress else { return 0 }
+                    #if os(Linux)
+                    return Glibc.write(fd, base.advanced(by: offset), bytes.count - offset)
+                    #else
                     return Darwin.write(fd, base.advanced(by: offset), bytes.count - offset)
+                    #endif
                 }
                 if written > 0 {
                     offset += written
@@ -166,8 +176,8 @@ public final class PTYProcess: @unchecked Sendable {
     }
 
     private func sendSignal(_ sig: Int32) {
-        if Darwin.kill(-pid, sig) != 0 && errno == ESRCH {
-            _ = Darwin.kill(pid, sig)
+        if kill(-pid, sig) != 0 && errno == ESRCH {
+            _ = kill(pid, sig)
         }
     }
 
@@ -205,7 +215,7 @@ public final class PTYProcess: @unchecked Sendable {
 
         var buffer = [UInt8](repeating: 0, count: 16_384)
         while true {
-            let count = Darwin.read(fd, &buffer, buffer.count)
+            let count = read(fd, &buffer, buffer.count)
             if count > 0 {
                 if !streamConsumerCancelled && !streamFinished {
                     let text = decodeUTF8Chunk(Array(buffer[..<count]))
@@ -224,7 +234,7 @@ public final class PTYProcess: @unchecked Sendable {
                 if err == EAGAIN || err == EWOULDBLOCK {
                     return
                 }
-                // On macOS PTYs, slave closure may report EIO / ENXIO.
+                // PTYs may report EIO or ENXIO when the slave closes.
                 markReadEOF()
                 return
             }

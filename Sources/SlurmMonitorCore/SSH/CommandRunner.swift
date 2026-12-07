@@ -1,4 +1,9 @@
+#if os(Linux)
+import CPTYHelper
+import Glibc
+#else
 import Darwin
+#endif
 import Foundation
 
 /// Outcome of executing an external subprocess.
@@ -26,7 +31,7 @@ public protocol CommandRunner: Sendable {
     ) async -> CommandResult
 }
 
-/// Runs subprocesses via `Foundation.Process` with concurrent non-blocking pipe draining and timeout termination.
+/// Runs subprocesses with concurrent non-blocking pipe draining and timeout termination.
 public struct ProcessCommandRunner: CommandRunner {
     public init() {}
 
@@ -51,7 +56,13 @@ public struct ProcessCommandRunner: CommandRunner {
 
 private final class ProcessExecution: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.slurm-monitor.process-runner")
+    #if os(Linux)
+    private let executable: String
+    private let args: [String]
+    private var processID: pid_t?
+    #else
     private let process = Process()
+    #endif
     private let stdoutPipe = Pipe()
     private let stderrPipe = Pipe()
     private let stdinPipe: Pipe?
@@ -86,11 +97,16 @@ private final class ProcessExecution: @unchecked Sendable {
         self.timeout = max(0, timeout)
         self.continuation = continuation
 
+        #if os(Linux)
+        self.executable = URL(fileURLWithPath: executable).path
+        self.args = args
+        #else
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = args
         process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
         process.standardInput = stdinPipe ?? FileHandle.nullDevice
+        #endif
     }
 
     func start() {
@@ -101,18 +117,8 @@ private final class ProcessExecution: @unchecked Sendable {
     }
 
     private func startOnQueue() {
-        process.terminationHandler = { [weak self] proc in
-            let status = proc.terminationStatus
-            self?.queue.async {
-                guard let self else { return }
-                self.processExited = true
-                self.exitCode = status
-                self.finishIfReady()
-            }
-        }
-
         do {
-            try process.run()
+            try launchProcess()
         } catch {
             closeAllPipesOnLaunchFailure()
             finish(with: CommandResult(
@@ -130,6 +136,65 @@ private final class ProcessExecution: @unchecked Sendable {
         if let stdinString, let stdinPipe {
             writeStdinAsync(stdinString, to: stdinPipe.fileHandleForWriting)
         }
+    }
+
+    private func launchProcess() throws {
+        #if os(Linux)
+        // Linux Foundation keeps a wait socket open in descendants, even after they redirect stdio.
+        var argv: [UnsafeMutablePointer<CChar>?] = ([executable] + args).map { strdup($0) }
+        defer { argv.forEach { free($0) } }
+        guard !argv.contains(where: { $0 == nil }) else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(ENOMEM))
+        }
+        argv.append(nil)
+
+        var pid: pid_t = -1
+        let error = executable.withCString { path in
+            argv.withUnsafeBufferPointer { arguments in
+                cpty_spawn_command(
+                    path, arguments.baseAddress,
+                    stdinPipe?.fileHandleForReading.fileDescriptor ?? -1,
+                    stdoutPipe.fileHandleForWriting.fileDescriptor,
+                    stderrPipe.fileHandleForWriting.fileDescriptor, &pid
+                )
+            }
+        }
+        guard error == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(error))
+        }
+
+        processID = pid
+        try? stdinPipe?.fileHandleForReading.close()
+        try? stdoutPipe.fileHandleForWriting.close()
+        try? stderrPipe.fileHandleForWriting.close()
+
+        let spawnedPID = pid
+        let queue = self.queue
+        Thread.detachNewThread { [weak self] in
+            _ = cpty_wait_no_reap(spawnedPID)
+            queue.async { [weak self] in
+                // Reap on the timeout queue so a timer cannot signal a reused PID.
+                var status: Int32 = -1
+                _ = cpty_reap_command_status(spawnedPID, &status)
+                self?.processID = nil
+                self?.processDidExit(status)
+            }
+        }
+        #else
+        process.terminationHandler = { [weak self] proc in
+            let status = proc.terminationStatus
+            self?.queue.async { [weak self] in
+                self?.processDidExit(status)
+            }
+        }
+        try process.run()
+        #endif
+    }
+
+    private func processDidExit(_ status: Int32) {
+        processExited = true
+        exitCode = status
+        finishIfReady()
     }
 
     private func setupPipeSources() {
@@ -160,7 +225,7 @@ private final class ProcessExecution: @unchecked Sendable {
     private func drainPipe(fd: Int32, isStdout: Bool) {
         var buffer = [UInt8](repeating: 0, count: 65_536)
         while true {
-            let count = Darwin.read(fd, &buffer, buffer.count)
+            let count = read(fd, &buffer, buffer.count)
             if count > 0 {
                 if isStdout {
                     stdoutData.append(contentsOf: buffer[..<count])
@@ -210,18 +275,30 @@ private final class ProcessExecution: @unchecked Sendable {
     private func handleTimeout() {
         guard !finished else { return }
         timedOut = true
+        #if os(Linux)
+        if let processID {
+            _ = kill(processID, SIGTERM)
+        }
+        #else
         if process.isRunning {
             process.terminate()
         }
+        #endif
 
         // Ensure stubborn children or inherited pipe descriptors cannot keep us waiting indefinitely.
         let killTimer = DispatchSource.makeTimerSource(queue: queue)
         killTimer.schedule(deadline: .now() + .milliseconds(150))
         killTimer.setEventHandler { [weak self] in
             guard let self, !self.finished else { return }
-            if self.process.isRunning {
-                Darwin.kill(self.process.processIdentifier, SIGKILL)
+            #if os(Linux)
+            if let processID = self.processID {
+                _ = kill(processID, SIGKILL)
             }
+            #else
+            if self.process.isRunning {
+                _ = kill(self.process.processIdentifier, SIGKILL)
+            }
+            #endif
             self.finishNow()
         }
         forceKillTimer = killTimer
@@ -265,9 +342,29 @@ private final class ProcessExecution: @unchecked Sendable {
     private func writeStdinAsync(_ text: String, to handle: FileHandle) {
         let data = Data(text.utf8)
         DispatchQueue.global(qos: .userInitiated).async {
+            defer { try? handle.close() }
+            #if os(Linux)
+            // A child can close stdin early. Keep SIGPIPE blocked on this writer thread only.
+            var blocked = sigset_t()
+            sigemptyset(&blocked)
+            sigaddset(&blocked, SIGPIPE)
+            var originalMask = sigset_t()
+            guard pthread_sigmask(SIG_BLOCK, &blocked, &originalMask) == 0 else { return }
+
+            var pending = sigset_t()
+            let canDrainSignal = sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE) == 0
+            defer {
+                if canDrainSignal {
+                    // Consume a SIGPIPE from this write before restoring the original mask.
+                    var immediate = timespec()
+                    while sigtimedwait(&blocked, nil, &immediate) == -1 && errno == EINTR {}
+                }
+                _ = pthread_sigmask(SIG_SETMASK, &originalMask, nil)
+            }
+            #else
             _ = fcntl(handle.fileDescriptor, F_SETNOSIGPIPE, 1)
+            #endif
             try? handle.write(contentsOf: data)
-            try? handle.close()
         }
     }
 

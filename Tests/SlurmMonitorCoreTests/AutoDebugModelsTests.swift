@@ -103,9 +103,10 @@ import Testing
 }
 
 @Test func sessionKeyHashesAndDisplaysScriptName() {
-    let key = SessionKey(clusterID: UUID(), canonicalScriptPath: "/project/def-pi/my lab/train.slurm")
-    #expect(key.scriptHash.count == 32)
-    #expect(key.scriptHash.allSatisfy { ($0 >= "0" && $0 <= "9") || ($0 >= "a" && $0 <= "f") })
+    let clusterID = UUID(uuidString: "8BB72B71-248F-486C-A714-E1CC671A1385")!
+    let key = SessionKey(clusterID: clusterID, canonicalScriptPath: "/project/def-pi/my lab/train.slurm")
+    #expect(key.scriptHash == "9a5227f37642a87cc6715ec87b63d947")
+    #expect(key.persistenceKey == "8bb72b71-248f-486c-a714-e1cc671a1385:9a5227f37642a87cc6715ec87b63d947")
     #expect(key.scriptDisplayName == "train.slurm")
 }
 

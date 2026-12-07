@@ -1,4 +1,8 @@
+#if os(Linux)
+import OpenCombine
+#else
 import Combine
+#endif
 import Foundation
 
 /// `@MainActor` orchestrator that moves long-pending jobs to another cluster: inspect, pick, transfer, submit, race.

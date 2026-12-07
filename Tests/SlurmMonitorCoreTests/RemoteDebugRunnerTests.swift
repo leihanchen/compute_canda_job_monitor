@@ -1055,9 +1055,12 @@ import Testing
     try FileManager.default.createDirectory(at: receivedDir, withIntermediateDirectories: true)
     let mockServerScript = root.appendingPathComponent("mock_smtp.py")
     let serverPy = """
-    import os, socket, ssl, sys, threading, time
+    import os, signal, socket, ssl, sys, threading, time
 
     def main():
+        # Process can inherit a blocked SIGTERM from its Swift launcher thread on Linux.
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
         ppid = os.getppid()
         def watch_parent():
             while True:
@@ -1554,7 +1557,7 @@ import Testing
     let calls = try String(contentsOf: argsLog, encoding: .utf8)
         .split(whereSeparator: \.isNewline)
         .map(String.init)
-    #expect(calls.count == 5)
+    try #require(calls.count == 5)
     #expect(calls[0].contains("-C \(repo.path) ") && calls[0].contains("--add-dir \(work1.path)"))
     #expect(!calls[0].contains("resume"))
     #expect(calls[1].contains("cwd=\(repo.path) ") && calls[1].contains("exec resume thread-shared-1") && calls[1].contains(work2.path))

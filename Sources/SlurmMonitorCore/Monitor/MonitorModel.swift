@@ -1,4 +1,8 @@
+#if os(Linux)
+import OpenCombine
+#else
 import Combine
+#endif
 import Foundation
 
 /// Observable state coordinator for monitored Slurm clusters, offline cache hydration, and refresh execution.

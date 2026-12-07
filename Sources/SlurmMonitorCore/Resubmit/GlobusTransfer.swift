@@ -31,7 +31,7 @@ public enum GlobusError: Error, Equatable, Sendable {
     }
 }
 
-/// Whether the Mac `globus` CLI is installed and signed in.
+/// Whether the local `globus` CLI is installed and signed in.
 public enum GlobusSessionStatus: Equatable, Sendable {
     case signedIn
     case signedOut
@@ -178,11 +178,24 @@ public protocol GlobusTransferring: Sendable {
 
 /// `globus` CLI wrapper; runs through `CommandRunner` and never touches SSH.
 public struct GlobusTransfer: GlobusTransferring {
+    #if os(Linux)
+    public static let candidatePaths: [String] = {
+        let searchPath = ProcessInfo.processInfo.environment["PATH"] ?? ""
+        let directories = searchPath.split(separator: ":")
+            .filter { $0.hasPrefix("/") }
+            .map(String.init) + ["\(NSHomeDirectory())/.local/bin", "/usr/local/bin", "/usr/bin"]
+        var seen = Set<String>()
+        return directories
+            .map { URL(fileURLWithPath: $0, isDirectory: true).appendingPathComponent("globus").path }
+            .filter { seen.insert($0).inserted }
+    }()
+    #else
     public static let candidatePaths = [
         "/opt/homebrew/bin/globus",
         "/usr/local/bin/globus",
         "\(NSHomeDirectory())/.local/bin/globus"
     ]
+    #endif
     public static let commandTimeout: TimeInterval = 30
     public static let loginTimeout: TimeInterval = 300
 

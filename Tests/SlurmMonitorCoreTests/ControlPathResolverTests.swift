@@ -126,8 +126,14 @@ Host other
     let err = await ProcessCommandRunner().run("/bin/sh", ["-c", "echo oops >&2; exit 42"], stdin: nil, timeout: 2)
     #expect(err.exitCode == 42 && !err.timedOut && err.stderr == "oops\n")
 
+    let signaled = await ProcessCommandRunner().run("/bin/sh", ["-c", "kill -TERM $$"], stdin: nil, timeout: 2)
+    #expect(signaled.exitCode == SIGTERM && !signaled.timedOut)
+
     let missing = await ProcessCommandRunner().run("/nonexistent/smon/binary", [], stdin: nil, timeout: 2)
     #expect(missing.exitCode == -1 && !missing.timedOut && !missing.stderr.isEmpty)
+
+    let exit127 = await ProcessCommandRunner().run("/bin/sh", ["-c", "exit 127"], stdin: nil, timeout: 2)
+    #expect(exit127.exitCode == 127 && !exit127.timedOut)
 }
 
 @Test func processRunnerLargePipesAndStdin() async {
@@ -135,10 +141,13 @@ Host other
     let echoed = await runner.run("/bin/cat", [], stdin: "hello\nworld\n", timeout: 2)
     #expect(echoed.exitCode == 0 && !echoed.timedOut && echoed.stdout == "hello\nworld\n")
 
-    // Child that exits immediately without reading stdin should not trigger SIGPIPE crash
-    let payload = String(repeating: "x", count: 131_072)
-    let quickExit = await runner.run("/usr/bin/true", [], stdin: payload, timeout: 2)
-    #expect(quickExit.exitCode == 0 && !quickExit.timedOut)
+    // The child closes stdin without reading a payload larger than the pipe buffer.
+    let payload = String(repeating: "x", count: 1_048_576)
+    let closedStdin = await runner.run(
+        "/bin/sh", ["-c", "exec 0<&-; printf 'stdin closed\\n'"],
+        stdin: payload, timeout: 2
+    )
+    #expect(closedStdin.exitCode == 0 && !closedStdin.timedOut && closedStdin.stdout == "stdin closed\n")
 
     // Large simultaneous stdout and stderr (>128 KiB each) must not deadlock
     let bigScript = """
@@ -148,4 +157,12 @@ Host other
     #expect(big.exitCode == 0 && !big.timedOut)
     #expect(big.stdout.count == 150_000)
     #expect(big.stderr.count == 150_000)
+}
+
+@Test func processRunnerReturnsAfterLaunchingARedirectedBackgroundChild() async {
+    let result = await ProcessCommandRunner().run(
+        "/bin/sh", ["-c", "sleep 3 </dev/null >/dev/null 2>&1 & printf 'launched\\n'"],
+        stdin: nil, timeout: 1
+    )
+    #expect(result.exitCode == 0 && !result.timedOut && result.stdout == "launched\n")
 }

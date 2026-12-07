@@ -26,6 +26,16 @@ int cpty_wait_no_reap(pid_t pid);
 /// Returns 0 on success or -1 on error.
 int cpty_reap_exit_status(pid_t pid, int *out_exit_code);
 
+#ifdef __linux__
+/// Spawns a command with the given standard descriptors, closing all other descriptors in the child.
+/// Pass -1 for stdin to open /dev/null. Returns 0 on success or a POSIX error number.
+int cpty_spawn_command(const char *executable, char * const argv[], int stdin_fd,
+                       int stdout_fd, int stderr_fd, pid_t *out_pid);
+
+/// Reaps a command and reports an exit code or its terminating signal, as Foundation.Process does.
+int cpty_reap_command_status(pid_t pid, int *out_exit_code);
+#endif
+
 #ifdef __cplusplus
 }
 #endif

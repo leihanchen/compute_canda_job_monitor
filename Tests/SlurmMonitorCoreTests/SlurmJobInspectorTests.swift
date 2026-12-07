@@ -262,22 +262,10 @@ import Testing
     )
     let ctxScript = SlurmJobInspector.buildContextScript(targets: [target], username: "leihan")
 
-    let bash = Process()
-    bash.executableURL = URL(fileURLWithPath: "/bin/bash")
-    bash.arguments = ["-s"]
-    let stdinPipe = Pipe()
-    let stdoutPipe = Pipe()
-    bash.standardInput = stdinPipe
-    bash.standardOutput = stdoutPipe
-    try bash.run()
-    stdinPipe.fileHandleForWriting.write(Data(ctxScript.utf8))
-    stdinPipe.fileHandleForWriting.closeFile()
-    let outputData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-    bash.waitUntilExit()
-    #expect(bash.terminationStatus == 0)
+    let result = await ProcessCommandRunner().run("/bin/bash", ["-s"], stdin: ctxScript, timeout: 10)
+    try #require(result.exitCode == 0)
 
-    let output = String(decoding: outputData, as: UTF8.self)
-    let parsed = try SlurmJobInspector.parseContextOutput(output)
+    let parsed = try SlurmJobInspector.parseContextOutput(result.stdout)
     let ctx = try #require(parsed["600_4"])
     let resolvedRepoPath = repoDir.withUnsafeFileSystemRepresentation { ptr in
         guard let ptr, let resolved = realpath(ptr, nil) else { return repoDir.path }
@@ -347,7 +335,7 @@ import Testing
     #expect(spec2.logPaths == ["/scratch/911/logs/911.err"])
 }
 
-@Test func verboseStdoutDoesNotEvictStderrInMultiLogTail() throws {
+@Test func verboseStdoutDoesNotEvictStderrInMultiLogTail() async throws {
     let tempRoot = FileManager.default.temporaryDirectory.appendingPathComponent("inspector-multilog-\(UUID().uuidString)")
     let workDir = tempRoot.appendingPathComponent("work")
     try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
@@ -380,22 +368,10 @@ import Testing
     )
     let ctxScript = SlurmJobInspector.buildContextScript(targets: [target], username: "leihan")
 
-    let bash = Process()
-    bash.executableURL = URL(fileURLWithPath: "/bin/bash")
-    bash.arguments = ["-s"]
-    let stdinPipe = Pipe()
-    let stdoutPipe = Pipe()
-    bash.standardInput = stdinPipe
-    bash.standardOutput = stdoutPipe
-    try bash.run()
-    stdinPipe.fileHandleForWriting.write(Data(ctxScript.utf8))
-    stdinPipe.fileHandleForWriting.closeFile()
-    let outputData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-    bash.waitUntilExit()
-    #expect(bash.terminationStatus == 0)
+    let result = await ProcessCommandRunner().run("/bin/bash", ["-s"], stdin: ctxScript, timeout: 10)
+    try #require(result.exitCode == 0)
 
-    let output = String(decoding: outputData, as: UTF8.self)
-    let parsed = try SlurmJobInspector.parseContextOutput(output)
+    let parsed = try SlurmJobInspector.parseContextOutput(result.stdout)
     let ctx = try #require(parsed["777"])
 
     #expect(ctx.logPaths == [errFile.path, outFile.path])
