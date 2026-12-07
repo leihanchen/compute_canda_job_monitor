@@ -29,7 +29,7 @@ public final class PTYProcess: @unchecked Sendable {
     private var waitContinuations: [CheckedContinuation<Int32, Never>] = []
     private var retainedSelf: PTYProcess?
 
-    public init(executable: String, args: [String]) throws {
+    public init(executable: String, args: [String], privateEnvironment: Bool = false) throws {
         let allArgs = [executable] + args
         var cStrings: [UnsafeMutablePointer<CChar>?] = allArgs.map { strdup($0) }
         cStrings.append(nil)
@@ -45,7 +45,7 @@ public final class PTYProcess: @unchecked Sendable {
 
         let spawnResult = executable.withCString { execPtr in
             cStrings.withUnsafeMutableBufferPointer { buffer in
-                cpty_spawn(execPtr, buffer.baseAddress!)
+                cpty_spawn(execPtr, buffer.baseAddress!, privateEnvironment ? 1 : 0)
             }
         }
 

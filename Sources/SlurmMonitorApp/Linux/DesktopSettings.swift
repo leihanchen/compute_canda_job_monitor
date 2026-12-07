@@ -46,13 +46,12 @@ extension Desktop {
     button(4, "Edit automation", "automation") {
       self.form(
         "Automation",
-        "Automatic debugging can edit remote scripts. Automatic resubmission can transfer repositories, submit jobs and cancel the job that remains queued.",
+        "When enabled, automatic debugging starts immediately and can edit remote scripts. Automatic resubmission can transfer repositories, submit jobs and cancel the job that remains queued.",
         [
           Field("Automatic debugging", flag(s.autoDebugEnabled), choices: ["yes", "no"]),
           Field(
             "Default agent", s.defaultCodingAgent.rawValue,
             choices: CodingAgentKind.allCases.map(\.rawValue)),
-          Field("Start delay in seconds", String(s.autoStartDelaySeconds)),
           Field("Maximum debug rounds (1–3)", String(s.maxAutoDebugRounds)),
           Field("Share session per script", flag(s.shareSessionPerScript), choices: ["yes", "no"]),
           Field("Allow unsandboxed Codex", flag(s.allowUnsandboxedCodex), choices: ["yes", "no"]),
@@ -66,22 +65,20 @@ extension Desktop {
         ]
       ) { v in
         var next = self.env.settings
-        guard let agent = CodingAgentKind(rawValue: v[1]), let hours = Int(v[7]),
-          let wait = ResubmitWaitInterval(rawValue: hours),
-          let delay = Int(v[2]), delay >= 0
+        guard let agent = CodingAgentKind(rawValue: v[1]), let hours = Int(v[6]),
+          let wait = ResubmitWaitInterval(rawValue: hours)
         else {
           throw DesktopError(
-            "Choose a listed agent and wait interval and a nonnegative start delay.")
+            "Choose a listed agent and wait interval.")
         }
         next.autoDebugEnabled = try Self.yes(v[0])
         next.defaultCodingAgent = agent
-        next.autoStartDelaySeconds = delay
-        next.maxAutoDebugRounds = try self.number(v[3], 1...3, "Debug rounds")
-        next.shareSessionPerScript = try Self.yes(v[4])
-        next.allowUnsandboxedCodex = try Self.yes(v[5])
-        next.autoResubmitEnabled = try Self.yes(v[6])
+        next.maxAutoDebugRounds = try self.number(v[2], 1...3, "Debug rounds")
+        next.shareSessionPerScript = try Self.yes(v[3])
+        next.allowUnsandboxedCodex = try Self.yes(v[4])
+        next.autoResubmitEnabled = try Self.yes(v[5])
         next.autoResubmitWaitInterval = wait
-        next.emailResubmitFailuresEnabled = try Self.yes(v[8])
+        next.emailResubmitFailuresEnabled = try Self.yes(v[7])
         self.env.settings = next
       }
     }

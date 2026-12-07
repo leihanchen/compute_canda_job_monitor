@@ -60,6 +60,7 @@ final class Desktop {
   var pages = Array(repeating: [DesktopRow](), count: 5)
   var handlers: [String: Handler] = [:]
   var formHandler: (id: String, action: FormHandler)?
+  var selectedIdentity: URL?
   var loginKey: String?
   var answeredLoginKey: String?
   private var deferredForms: [() -> Void] = []
@@ -82,16 +83,14 @@ final class Desktop {
       fixture = url
       let paths = AppPaths(root: url, userSSHConfig: url.appendingPathComponent("ssh/config"))
       let script = url.appendingPathComponent("fake-login")
-      try "#!/bin/sh\nprintf 'Password: '\nread answer\n".write(
+      try "#!/bin/sh\nstty -echo\nprintf 'Password: '\nread answer\nprintf '\nPassword: '\nread answer\n".write(
         to: script, atomically: true, encoding: .utf8)
       try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
       env = AppEnvironment(
         paths: paths, runner: SmokeRunner(),
         userDefaults: UserDefaults(suiteName: UUID().uuidString)!,
         loginExecutable: script.path, autoDebugNotifier: notify, autoStart: false)
-      try env.model.setClusters([
-        ClusterConfig(name: "Smoke fixture", host: "fixture.invalid", username: "fixture")
-      ])
+
     } else {
       fixture = nil
       env = AppEnvironment(autoDebugNotifier: notify, autoStart: false)
@@ -113,9 +112,21 @@ final class Desktop {
         instance = desktop
         if desktop.fixture == nil { desktop.env.bootstrap() }
         desktop.render()
-        if desktop.fixture != nil {
-          await Task.yield()
-          desktop.env.login(desktop.configs.map(\.id))
+        if let fixture = desktop.fixture {
+          let identity = fixture.appendingPathComponent("fixture-key")
+          try Data().write(to: identity)
+          desktop.selectedIdentity = identity
+          let saved = ClusterConfig(name: "Save only", host: "save.invalid", username: "fixture", requiresKey: true)
+          try await desktop.add([saved], login: false)
+          guard desktop.env.activeLoginState == nil, desktop.env.loginQueue.isEmpty,
+            desktop.configs.first(where: { $0.id == saved.id })?.identityFile == identity.path
+          else { throw DesktopError("Save-only fixture started login or lost its identity.") }
+          let custom = ClusterConfig(name: "Smoke fixture", host: "fixture.invalid", username: "fixture",
+                                     identityFile: fixture.appendingPathComponent("override").path, requiresKey: true)
+          try await desktop.add([custom], login: true)
+          guard desktop.env.loginQueue == [custom.id],
+            desktop.configs.first(where: { $0.id == custom.id })?.identityFile == custom.identityFile
+          else { throw DesktopError("Opt-in login or explicit identity fixture failed.") }
         }
       } catch {
         print(error)

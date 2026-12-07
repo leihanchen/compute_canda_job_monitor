@@ -174,6 +174,15 @@ extension Desktop {
           try await run()
         }
       }
+      let cluster = env.model.clusters.first(where: { $0.config.id == s.key.clusterID })?.config
+      func checkConfirmation() throws {
+        guard self.env.autoDebug.sessions.first(where: { $0.id == s.id }) == s,
+          !s.isArchived, !self.env.isAutoDebugSessionBusy(s.id),
+          cluster?.enabled == true, self.env.model.clusters.first(where: { $0.config.id == s.key.clusterID })?.config == cluster,
+          self.env.isClusterLive(s.key.clusterID)
+        else { throw DesktopError("The session or cluster changed. Review the current round before continuing.") }
+      }
+      let script = "Round \(s.currentRound) · \(s.key.canonicalScriptPath)"
       switch s.phase {
       case .awaitingUserChoice, .agentUnavailable:
         for agent in CodingAgentKind.allCases {
@@ -209,7 +218,8 @@ extension Desktop {
       case .awaitingBatchApproval:
         if live {
           add("Approve resubmission", "approve") {
-            self.confirm("Approve resubmission", "Submit the repaired batch jobs?") {
+            self.confirm("Approve resubmission", "\(script)\nSubmit the repaired batch jobs?") {
+              try checkConfirmation()
               self.env.approveAutoDebugBatchResubmit(s.id)
             }
           }
@@ -218,16 +228,17 @@ extension Desktop {
         add("Dismiss", "dismiss") { self.env.dismissAutoDebug(s.id) }
       case .watchingResubmitted: break
       }
-      let hasBackup = s.rounds.contains { !($0.remoteRoundDir ?? "").isEmpty }
-      let revertible: Bool
+      let backup: String?
       switch s.phase {
-      case .awaitingBatchApproval(_, _, let dir, _): revertible = !dir.isEmpty || hasBackup
-      case .watchingResubmitted, .needsHumanAttention, .completed: revertible = hasBackup
-      default: revertible = false
+      case .awaitingBatchApproval(_, _, let dir, _): backup = dir
+      case .watchingResubmitted, .needsHumanAttention, .completed:
+        backup = s.rounds.last(where: { $0.remoteRoundDir?.isEmpty == false })?.remoteRoundDir
+      default: backup = nil
       }
-      if revertible && live {
+      if let backup, !backup.isEmpty, live {
         add("Revert fix", "revert") {
-          self.confirm("Revert fix", "Restore the saved version of this job script?") {
+          self.confirm("Revert fix", "\(script)\nRestore the saved script from \(backup)?") {
+            try checkConfirmation()
             self.env.revertAutoDebugFix(s.id)
           }
         }

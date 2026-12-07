@@ -31,6 +31,7 @@ final class LoginSessionController: ObservableObject {
         case failed(ClusterError, detail: String?)
     }
 
+    private(set) var promptGeneration = 0
     let attemptID = UUID()
     let cluster: ClusterConfig
     let position: Int
@@ -171,6 +172,7 @@ final class LoginSessionController: ObservableObject {
                 terminalError = err
                 phase = .failed(err, detail: nil)
             } else {
+                promptGeneration += 1
                 phase = .prompt(prompt)
             }
 

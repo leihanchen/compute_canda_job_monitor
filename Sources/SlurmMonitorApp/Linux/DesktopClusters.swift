@@ -31,12 +31,14 @@ extension Desktop {
       let dir = self.env.paths.sshDirectory
       let keys = KeyManager.existingKeys(sshDir: dir)
       let loaded = await KeyManager.agentHasKeys(runner: self.env.runner)
+      let standard = dir.appendingPathComponent("id_ed25519")
+      let occupied = [standard.path, standard.path + ".pub"].contains(where: FileManager.default.fileExists(atPath:))
       self.form(
         "SSH keys",
         "Files: " + keys.map(\.path).joined(separator: ", ")
           + "\nSSH agent has identities: \(loaded). Generate a new Ed25519 key at the path below, then register its public key with your cluster.",
         [
-          Field("New key path", dir.appendingPathComponent("id_ed25519_slurm_monitor").path),
+          Field("New key path", occupied ? dir.appendingPathComponent("id_ed25519_slurm_monitor").path : standard.path),
           Field("New passphrase", secret: true),
         ], submit: "Generate key"
       ) { input in
@@ -48,7 +50,20 @@ extension Desktop {
         }
         let publicKey = try await KeyManager.generate(
           at: path, passphrase: input[1], runner: self.env.runner)
+        self.selectedIdentity = path
         self.confirm("Copy public key", publicKey) { onGTK { sm_copy(publicKey) } }
+      }
+    }
+    let keys = KeyManager.existingKeys(sshDir: env.paths.sshDirectory)
+    if !keys.isEmpty {
+      button(1, "Select SSH identity", "selectIdentity") {
+        let selected = self.selectedIdentity?.path ?? keys[0].path
+        let choices = Array(Set(keys.map(\.path) + [selected])).sorted()
+        self.form("Select SSH identity", "Use this key for new clusters that require an identity.",
+          [Field("Identity file", selected, choices: choices)]
+        ) { input in
+          self.selectedIdentity = URL(fileURLWithPath: input[0])
+        }
       }
     }
     for view in env.model.clusters {
@@ -92,14 +107,15 @@ extension Desktop {
     }
     form(
       title, "Select one or more hosts to add.",
-      [Field("SSH username")] + names.map { Field($0, "no", choices: ["yes", "no"]) },
-      submit: "Add and log in"
+      [Field("SSH username")] + names.map { Field($0, "no", choices: ["yes", "no"]) }
+        + [Field("Add and log in", "no", choices: ["no", "yes"])],
+      submit: "Add"
     ) { input in
       let selected = Set(
         zip(names, input.dropFirst()).compactMap { name, value in value == "yes" ? name : nil })
       guard !selected.isEmpty else { throw DesktopError("Select one or more listed hosts.") }
       let added = create(selected, input[0].trimmingCharacters(in: .whitespaces))
-      try await self.add(added)
+      try await self.add(added, login: try Self.yes(input[names.count + 1]))
     }
   }
   func edit(_ existing: ClusterConfig?) {
@@ -112,7 +128,7 @@ extension Desktop {
         Field("Identity file (optional)", existing?.identityFile ?? ""),
         Field(
           "Requires a key", existing?.requiresKey == true ? "yes" : "no", choices: ["yes", "no"]),
-      ]
+      ] + (existing == nil ? [Field("Add and log in", "no", choices: ["no", "yes"])] : [])
     ) { input in
       let v = input.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
       guard v.prefix(3).allSatisfy({ !$0.isEmpty }) else {
@@ -133,7 +149,7 @@ extension Desktop {
         try await self.env.saveClusters(
           self.configs.map { $0.id == c.id ? c : $0 }, refreshTargetID: c.id)
       } else {
-        try await self.add([c])
+        try await self.add([c], login: try Self.yes(v[6]))
       }
     }
   }
@@ -148,7 +164,13 @@ extension Desktop {
       throw DesktopError("Enter a valid host, SSH username and alias.")
     }
   }
-  func add(_ added: [ClusterConfig]) async throws {
+  func add(_ proposed: [ClusterConfig], login: Bool) async throws {
+    let identity = selectedIdentity ?? KeyManager.existingKeys(sshDir: env.paths.sshDirectory).first
+    let added = proposed.map { config in
+      var c = config
+      if c.requiresKey && c.identityFile == nil { c.identityFile = identity?.path }
+      return c
+    }
     try added.forEach(Self.validate)
     let existing = Set(configs.map(\.generatedAlias))
     guard existing.isDisjoint(with: added.map(\.generatedAlias)),
@@ -156,7 +178,7 @@ extension Desktop {
     else {
       throw DesktopError("A cluster with this name already exists.")
     }
-    try await env.completeAddClusters(configs + added, loginIDs: added.map(\.id), isSheet: true)
+    try await env.completeAddClusters(configs + added, loginIDs: login ? added.map(\.id) : [], isSheet: true)
     env.handleSheetDismissed()
   }
 
@@ -185,7 +207,8 @@ extension Desktop {
         session.transcript)
       button(1, "Skip cluster", "skip/" + prefix) { session.skip() }
       button(1, "Stop login", "stop/" + prefix) { self.env.cancelLogin() }
-      let key = prefix + String(describing: session.phase)
+      let generation = session.promptGeneration
+      let key = prefix + "/\(generation)/" + String(describing: session.phase)
       if case .prompt = session.phase, let open = formHandler, !open.id.hasPrefix("login/") {
         row(1, "SSH is waiting for a response", "Close the open editor to continue login.")
         return
@@ -224,7 +247,7 @@ extension Desktop {
           login: true
         ) { values in
           guard case .session(let current) = self.env.activeLoginState, current === session,
-            current.phase == .prompt(prompt)
+            current.promptGeneration == generation, current.phase == .prompt(prompt)
           else { return }
           switch prompt {
           case .hostKey: session.answerHostKeyTrust()

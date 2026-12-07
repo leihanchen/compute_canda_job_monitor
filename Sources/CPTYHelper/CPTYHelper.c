@@ -34,7 +34,7 @@ static void cpty_child_fail(int err_fd, int fallback_err) {
     _exit(127);
 }
 
-CPTYSpawnResult cpty_spawn(const char *executable, char * const argv[]) {
+CPTYSpawnResult cpty_spawn(const char *executable, char * const argv[], int private_environment) {
     if (executable == NULL || argv == NULL || argv[0] == NULL) {
         return (CPTYSpawnResult){ -1, -1, EINVAL };
     }
@@ -132,7 +132,12 @@ CPTYSpawnResult cpty_spawn(const char *executable, char * const argv[]) {
         (void)close_range(error_fd + 1, UINT_MAX, 0);
         #endif
 
-        execvp(executable, argv);
+        if (private_environment) {
+            char *env[] = { "LC_ALL=C", "SSH_ASKPASS_REQUIRE=never", NULL };
+            execve(executable, argv, env);
+        } else {
+            execvp(executable, argv);
+        }
         cpty_child_fail(errpipe[1], ENOENT);
     }
 

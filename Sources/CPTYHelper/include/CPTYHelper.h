@@ -16,7 +16,7 @@ typedef struct {
 /// Spawns `executable` with `argv` in a new session with a controlling pseudo-terminal.
 /// On success: `pid > 0`, `master_fd >= 0`, `error_number == 0`.
 /// On failure: `pid == -1`, `master_fd == -1`, `error_number` holds `errno`.
-CPTYSpawnResult cpty_spawn(const char *executable, char * const argv[]);
+CPTYSpawnResult cpty_spawn(const char *executable, char * const argv[], int private_environment);
 
 /// Waits for `pid` to exit without reaping it (`WNOWAIT`), retrying on `EINTR`.
 /// Returns 0 on success or -1 on error (preserving `errno`).

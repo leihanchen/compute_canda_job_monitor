@@ -170,7 +170,13 @@ int sm_smoke_prompt(int verify) {
     GtkEditable *input = GTK_EDITABLE(g_ptr_array_index(entries,0));
     if (verify) {
         if (!g_str_equal(gtk_editable_get_text(input),"fixture-only")) return 0;
-        skip_login(NULL,NULL);
+        static gboolean answered_first;
+        if (answered_first) {
+            skip_login(NULL,NULL);
+        } else {
+            answered_first = TRUE;
+            submit(NULL,NULL);
+        }
     } else {
         gtk_editable_set_text(input,"fixture-only");
         emit("smoke-refresh",NULL,0);
@@ -241,6 +247,7 @@ static void activate(GApplication *application,gpointer unused) {
 }
 int sm_run(int background,int smoke,SMEvent callback) {
     hidden = background; testing = smoke; emit = callback;
+    g_set_prgname("org.slurmmonitor.SlurmMonitor");
     app = adw_application_new("org.slurmmonitor.SlurmMonitor",
         smoke ? G_APPLICATION_NON_UNIQUE : G_APPLICATION_DEFAULT_FLAGS);
     GActionEntry actions[] = {{.name="open",.activate=action},{.name="dispatch",.activate=action,.parameter_type="s"}};
