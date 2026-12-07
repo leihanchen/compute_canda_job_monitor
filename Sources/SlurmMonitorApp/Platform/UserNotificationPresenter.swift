@@ -3,13 +3,6 @@ import Foundation
 import SlurmMonitorCore
 import UserNotifications
 
-/// User response actions forwarded from macOS notification banners.
-enum NotificationUserAction: Sendable {
-    case chooseAgent(UUID, CodingAgentKind)
-    case skip(UUID)
-    case openApp
-}
-
 /// Delivers macOS local notifications for failed jobs and auto-debug prompts when running inside a `.app` bundle.
 enum UserNotificationPresenter {
     private static let choiceCategoryID = "AUTO_DEBUG_CHOICE"

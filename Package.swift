@@ -32,9 +32,34 @@ targets.append(
     .executableTarget(
         name: "SlurmMonitorApp",
         dependencies: ["SlurmMonitorCore"],
+        exclude: ["Linux", "Platform/Linux"],
         linkerSettings: [.linkedFramework("IOKit", .when(platforms: [.macOS]))]
     )
 )
+#elseif os(Linux)
+products.append(.executable(name: "SlurmMonitorLinux", targets: ["SlurmMonitorLinux"]))
+targets += [
+    .systemLibrary(
+        name: "CGIO",
+        pkgConfig: "gio-unix-2.0",
+        providers: [.apt(["libglib2.0-dev"])]
+    ),
+    .target(name: "CLinuxSystemEvents", dependencies: ["CGIO"]),
+    .executableTarget(
+        name: "SlurmMonitorLinux",
+        dependencies: [
+            "SlurmMonitorCore",
+            "CLinuxSystemEvents",
+            .product(name: "OpenCombine", package: "OpenCombine")
+        ],
+        path: "Sources/SlurmMonitorApp",
+        exclude: [
+            "SlurmMonitorApp.swift", "Views",
+            "Platform/DockPresence.swift", "Platform/StayAwakeController.swift",
+            "Platform/SystemEventsMonitor.swift", "Platform/UserNotificationPresenter.swift"
+        ]
+    )
+]
 #endif
 
 let package = Package(

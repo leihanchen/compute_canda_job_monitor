@@ -1,8 +1,31 @@
+#if os(macOS)
 import AppKit
 import Combine
-import Foundation
 import os
+#elseif os(Linux)
+import OpenCombine
+#endif
+import Foundation
 import SlurmMonitorCore
+
+#if os(macOS)
+private typealias SessionLock<Value> = OSAllocatedUnfairLock<Value>
+#elseif os(Linux)
+private final class SessionLock<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Value
+
+    init(initialState: Value) {
+        value = initialState
+    }
+
+    func withLock<Result>(_ body: (inout Value) -> Result) -> Result {
+        lock.withLock { body(&value) }
+    }
+}
+#endif
+
+#if os(macOS)
 
 private struct SendableNotificationToken: @unchecked Sendable {
     let value: NSObjectProtocol
@@ -42,6 +65,8 @@ private final class NotificationObserverToken: @unchecked Sendable {
     }
 }
 
+#endif
+
 /// Standard filesystem locations used by Slurm Monitor under `~/.slurm-monitor`.
 struct AppPaths: Sendable {
     let root: URL
@@ -58,11 +83,20 @@ struct AppPaths: Sendable {
 
     static let `default`: AppPaths = AppPaths()
 
+    static var userHome: URL {
+        #if os(Linux)
+        if let home = ProcessInfo.processInfo.environment["HOME"], home.hasPrefix("/") {
+            return URL(fileURLWithPath: home, isDirectory: true)
+        }
+        #endif
+        return FileManager.default.homeDirectoryForCurrentUser
+    }
+
     init(
-        root: URL = FileManager.default.homeDirectoryForCurrentUser
+        root: URL = AppPaths.userHome
             .appendingPathComponent(".slurm-monitor", isDirectory: true),
         sshDirectory: URL? = nil,
-        userSSHConfig: URL = FileManager.default.homeDirectoryForCurrentUser
+        userSSHConfig: URL = AppPaths.userHome
             .appendingPathComponent(".ssh", isDirectory: true)
             .appendingPathComponent("config", isDirectory: false),
         socketTemplate: String = "~/.slurm-monitor/cm-%C"
@@ -106,12 +140,14 @@ final class AppEnvironment: ObservableObject {
             if settings.stayAwakeWhilePluggedIn != oldValue.stayAwakeWhilePluggedIn {
                 notifyStateChanged()
             }
+            #if os(macOS)
             if settings.showInDock != oldValue.showInDock {
                 DockPresence.apply(showInDock: settings.showInDock)
             }
+            #endif
             if settings.autoDebugEnabled != oldValue.autoDebugEnabled {
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
+                    guard let self, !self.isShuttingDown else { return }
                     await self.autoDebug.reconcile(clusters: self.model.clusters, settings: self.settings)
                     self.countdownNow = Date()
                     self.updateAutoDebugLoop()
@@ -143,12 +179,20 @@ final class AppEnvironment: ObservableObject {
 
     private let userDefaults: UserDefaults
     private let loginExecutable: String
+    #if os(macOS)
     private let stayAwake: StayAwakeController
-    private let systemEventsLock = OSAllocatedUnfairLock<SystemEventsMonitor?>(initialState: nil)
-    private let timerTaskLock = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
-    private let autoDebugTaskLock = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
-    private let resubmitTaskLock = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
+    private let systemEventsLock = SessionLock<SystemEventsMonitor?>(initialState: nil)
     private let terminationObserver: NotificationObserverToken
+    #elseif os(Linux)
+    @Published private(set) var launchAtLoginEnabled: Bool
+    var onActivateApp: (@MainActor () -> Void)?
+    private let autostart = LinuxAutostart()
+    private let systemEventsLock = SessionLock<LinuxSystemEventsMonitor?>(initialState: nil)
+    #endif
+    private let timerTaskLock = SessionLock<Task<Void, Never>?>(initialState: nil)
+    private let autoDebugTaskLock = SessionLock<Task<Void, Never>?>(initialState: nil)
+    private let resubmitTaskLock = SessionLock<Task<Void, Never>?>(initialState: nil)
+    private let bootstrapTaskLock = SessionLock<Task<Void, Never>?>(initialState: nil)
     private var cancellables: Set<AnyCancellable> = []
     private var loginTask: Task<Void, Never>?
     private var loginGeneration: UInt64 = 0
@@ -159,6 +203,7 @@ final class AppEnvironment: ObservableObject {
     private var lastUserSSHConfigMTime: Date?
     private var activeRefreshCount = 0
     private var didBootstrap = false
+    private var isShuttingDown = false
     private var autoDebugLoopMode: AutoDebugLoopMode?
     private var isResubmitLoopRunning = false
     private var pendingLoginAfterAddSheet: [UUID] = []
@@ -195,8 +240,8 @@ final class AppEnvironment: ObservableObject {
         let secretStore = SMTPSecretStore(fileURL: paths.smtpSecret)
         self.smtpSecretStore = secretStore
         let mailer = autoDebugMailer ?? SMTPMailer(runner: runner, secretStore: secretStore)
-        let notifier = autoDebugNotifier ?? { notification in
-            UserNotificationPresenter.post(notification)
+        let notifier: @Sendable (AutoDebugNotification) -> Void = autoDebugNotifier ?? { notification in
+            Self.postDefaultNotification(notification)
         }
         self.autoDebug = AutoDebugCoordinator(
             store: debugStore,
@@ -217,6 +262,7 @@ final class AppEnvironment: ObservableObject {
             waitOverride: waitOverride
         )
 
+        #if os(macOS)
         let stayAwake = StayAwakeController(observePowerSource: false)
         self.stayAwake = stayAwake
 
@@ -232,6 +278,10 @@ final class AppEnvironment: ObservableObject {
             }
             monitor?.stop()
         }
+
+        #elseif os(Linux)
+        self.launchAtLoginEnabled = autostart.isEnabled
+        #endif
 
         self.model.objectWillChange
             .sink { [weak self] _ in
@@ -273,28 +323,12 @@ final class AppEnvironment: ObservableObject {
     }
 
     deinit {
-        let timerTask = timerTaskLock.withLock { current -> Task<Void, Never>? in
-            let existing = current
-            current = nil
-            return existing
-        }
-        timerTask?.cancel()
+        stopSystemEvents()
+        cancelBackgroundTasks()
+    }
 
-        let autoDebugTask = autoDebugTaskLock.withLock { current -> Task<Void, Never>? in
-            let existing = current
-            current = nil
-            return existing
-        }
-        autoDebugTask?.cancel()
-
-        let resubmitTask = resubmitTaskLock.withLock { current -> Task<Void, Never>? in
-            let existing = current
-            current = nil
-            return existing
-        }
-        resubmitTask?.cancel()
-
-        let monitor = systemEventsLock.withLock { current -> SystemEventsMonitor? in
+    private nonisolated func stopSystemEvents() {
+        let monitor = systemEventsLock.withLock { current in
             let existing = current
             current = nil
             return existing
@@ -302,33 +336,102 @@ final class AppEnvironment: ObservableObject {
         monitor?.stop()
     }
 
+    @discardableResult
+    private nonisolated func cancelBackgroundTasks() -> [Task<Void, Never>] {
+        let tasks = [bootstrapTaskLock, timerTaskLock, autoDebugTaskLock, resubmitTaskLock].compactMap { lock in
+            lock.withLock { current in
+                let existing = current
+                current = nil
+                return existing
+            }
+        }
+        tasks.forEach { $0.cancel() }
+        return tasks
+    }
+
+    private nonisolated static func postDefaultNotification(_ notification: AutoDebugNotification) {
+        #if os(macOS)
+        UserNotificationPresenter.post(notification)
+        #endif
+    }
+
+    #if os(Linux)
+    /// Updates the user-owned XDG autostart entry. Callers can present filesystem failures.
+    func setLaunchAtLogin(_ enabled: Bool) throws {
+        defer { launchAtLoginEnabled = autostart.isEnabled }
+        try autostart.setEnabled(enabled)
+    }
+
+    /// Stops periodic work, releases the sleep inhibitor, and closes any active login PTY.
+    func shutdown() async {
+        guard !isShuttingDown else { return }
+        isShuttingDown = true
+        stopSystemEvents()
+        let loginTask = self.loginTask
+        cancelLogin()
+        let configTask = activeSSHConfigTask
+        configTask?.cancel()
+        let tasks = cancelBackgroundTasks() + [loginTask, configTask].compactMap { $0 }
+        cancellables.removeAll()
+        onStateChange = nil
+        onActivateApp = nil
+        for task in tasks {
+            await task.value
+        }
+    }
+
+    /// Waits for the initial refresh when a command-line entry point needs deterministic startup.
+    func waitForBootstrap() async {
+        await bootstrapTaskLock.withLock { $0 }?.value
+    }
+    #endif
+
+    func handleNotificationAction(_ action: NotificationUserAction) {
+        guard !isShuttingDown else { return }
+        switch action {
+        case .chooseAgent(let sessionID, let agent):
+            activateApp()
+            chooseAutoDebugAgent(sessionID, agent: agent)
+        case .skip(let sessionID):
+            skipAutoDebug(sessionID)
+        case .openApp:
+            activateApp()
+        }
+    }
+
+    private func activateApp() {
+        #if os(macOS)
+        NSApp.activate(ignoringOtherApps: true)
+        #elseif os(Linux)
+        onActivateApp?()
+        #endif
+    }
+
     /// Runs initial SSH config generation, background check-in, and starts the periodic refresh timer and platform monitors.
     func bootstrap() {
-        guard !didBootstrap else { return }
+        guard !didBootstrap, !isShuttingDown else { return }
         didBootstrap = true
+        #if os(macOS)
         stayAwake.startObservingPowerSource()
         UserNotificationPresenter.configure { [weak self] action in
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                switch action {
-                case .chooseAgent(let sessionID, let agent):
-                    NSApp.activate(ignoringOtherApps: true)
-                    self.chooseAutoDebugAgent(sessionID, agent: agent)
-                case .skip(let sessionID):
-                    self.skipAutoDebug(sessionID)
-                case .openApp:
-                    NSApp.activate(ignoringOtherApps: true)
-                }
+                self?.handleNotificationAction(action)
             }
         }
         UserNotificationPresenter.requestAuthorizationIfBundled()
+        #endif
 
-        let monitor = SystemEventsMonitor(autoStart: true) { [weak self] in
+        let onSystemChange: @Sendable () -> Void = { [weak self] in
             Task { @MainActor [weak self] in
                 await self?.refreshAll(.wakeOrNetwork)
             }
         }
-        let previousMonitor = systemEventsLock.withLock { current -> SystemEventsMonitor? in
+        #if os(macOS)
+        let monitor = SystemEventsMonitor(autoStart: true, onChange: onSystemChange)
+        #elseif os(Linux)
+        let monitor = LinuxSystemEventsMonitor(onChange: onSystemChange)
+        #endif
+        let previousMonitor = systemEventsLock.withLock { current in
             let old = current
             current = monitor
             return old
@@ -336,23 +439,26 @@ final class AppEnvironment: ObservableObject {
         previousMonitor?.stop()
 
         startTimers()
-        Task { [weak self] in
+        let bootstrapTask = Task { [weak self] in
             guard let self else { return }
             // Reconcile cached snapshots immediately to seed baseline IDs and resume persisted timers.
             await self.autoDebug.reconcile(clusters: self.model.clusters, settings: self.settings)
+            guard !Task.isCancelled else { return }
             self.countdownNow = Date()
             self.updateAutoDebugLoop()
             await self.regenerateSSHConfig()
             await self.refreshAll(.background)
         }
+        bootstrapTaskLock.withLock { $0 = bootstrapTask }
     }
 
     /// Reads `~/.ssh/config` safely, resolves `ControlPath` per enabled cluster, and writes `~/.slurm-monitor/ssh_config`.
     func regenerateSSHConfig() async {
+        guard !isShuttingDown else { return }
         requestedSSHConfigGeneration &+= 1
         let targetGeneration = requestedSSHConfigGeneration
 
-        while attemptedSSHConfigGeneration < targetGeneration {
+        while attemptedSSHConfigGeneration < targetGeneration, !isShuttingDown {
             if let existing = activeSSHConfigTask {
                 await existing.value
             } else {
@@ -373,6 +479,7 @@ final class AppEnvironment: ObservableObject {
 
     /// Starts (or restarts) the periodic background refresh and §5.4a keep-alive check-in timer.
     func startTimers() {
+        guard !isShuttingDown else { return }
         let intervalMinutes = Self.clampedIntervalMinutes(settings.refreshIntervalMinutes)
         let nextTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -391,6 +498,7 @@ final class AppEnvironment: ObservableObject {
 
     /// Regenerates SSH config if `~/.ssh/config` changed on disk, then refreshes monitored clusters.
     func refreshAll(_ reason: RefreshReason) async {
+        guard !isShuttingDown else { return }
         activeRefreshCount += 1
         isRefreshing = true
         defer {
@@ -400,7 +508,9 @@ final class AppEnvironment: ObservableObject {
         }
 
         await regenerateSSHConfigIfUserConfigChanged()
+        guard !isShuttingDown else { return }
         await model.refreshAll(reason)
+        guard !isShuttingDown else { return }
         clearResolvedLoginErrors()
         await reconcileAutoDebugAndUpdateLoop()
         // Not awaited: picking a destination can take minutes and must not hold the refresh spinner.
@@ -737,6 +847,7 @@ final class AppEnvironment: ObservableObject {
 
     /// Walks `ids` sequentially, probing existing shared connections and presenting `LoginSheet` only when login is required.
     func login(_ ids: [UUID]) {
+        guard !isShuttingDown else { return }
         var seen = Set<UUID>()
         let validIDs = Set(model.clusters.filter(\.config.enabled).map(\.config.id))
         let filtered = ids.filter { validIDs.contains($0) && seen.insert($0).inserted }
@@ -1047,13 +1158,14 @@ final class AppEnvironment: ObservableObject {
     }
 
     private func reconcileResubmit() async {
+        guard !isShuttingDown else { return }
         await resubmit.reconcile(clusters: model.clusters, settings: settings)
         updateResubmitLoop()
     }
 
     /// Runs a 30 s loop only while a Globus transfer is polling or a losing-side `scancel` is being retried.
     private func updateResubmitLoop() {
-        guard didBootstrap else { return }
+        guard didBootstrap, !isShuttingDown else { return }
         let shouldRun = resubmit.hasActiveWork
         guard shouldRun != isResubmitLoopRunning else { return }
         isResubmitLoopRunning = shouldRun
@@ -1076,7 +1188,7 @@ final class AppEnvironment: ObservableObject {
     }
 
     private func updateAutoDebugLoop() {
-        guard didBootstrap else { return }
+        guard didBootstrap, !isShuttingDown else { return }
 
         let desiredMode: AutoDebugLoopMode?
         if autoDebug.hasPendingCountdowns {
@@ -1137,10 +1249,17 @@ final class AppEnvironment: ObservableObject {
     }
 
     private func notifyStateChanged() {
+        guard !isShuttingDown else { return }
+        #if os(macOS)
         stayAwake.update(
             enabled: settings.stayAwakeWhilePluggedIn,
             liveConnections: model.liveCount()
         )
+        #elseif os(Linux)
+        systemEventsLock.withLock { $0 }?.setInhibitionRequested(
+            settings.stayAwakeWhilePluggedIn && model.liveCount() > 0
+        )
+        #endif
         onStateChange?()
     }
 
@@ -1204,6 +1323,7 @@ final class AppEnvironment: ObservableObject {
             }
         }
 
+        guard !isShuttingDown else { return }
         results.sort { $0.index < $1.index }
         let orderedBlocks = results.map(\.block)
         var pathsByID: [UUID: String] = [:]
