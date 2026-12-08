@@ -390,7 +390,7 @@ public enum ResubmitRemote {
     public static func submitScript(workDir: String, command: String, commentTag: String) -> String {
         #"""
         cd \#(q(workDir)) || { echo '@@ERR cd failed'; echo '@@END'; exit 0; }
-        EXISTING=$(squeue -u "$USER" -h -o '%i|%k' 2>/dev/null | awk -F'|' -v t=\#(q(commentTag)) '$2==t {print $1; exit}')
+        EXISTING=$(squeue -u "$USER" -h -o '%F|%k' 2>/dev/null | awk -F'|' -v t=\#(q(commentTag)) '$2==t {print $1; exit}')
         if [ -n "$EXISTING" ]; then echo "@@JOB $EXISTING"; echo '@@END'; exit 0; fi
         OUT=$(\#(command) 2>&1)
         RC=$?
@@ -441,7 +441,7 @@ public enum ResubmitRemote {
     /// Looks up a copy already accepted under `commentTag` without submitting again.
     public static func lookupTaggedJobScript(commentTag: String) -> String {
         #"""
-        EXISTING=$(squeue -u "$USER" -h -o '%i|%k' 2>/dev/null | awk -F'|' -v t=\#(q(commentTag)) '$2==t {print $1; exit}')
+        EXISTING=$(squeue -u "$USER" -h -o '%F|%k' 2>/dev/null | awk -F'|' -v t=\#(q(commentTag)) '$2==t {print $1; exit}')
         if [ -n "$EXISTING" ]; then echo "@@JOB $EXISTING"; else echo '@@ERR no tagged job'; fi
         echo '@@END'
         """#
