@@ -35,7 +35,7 @@ struct SettingsView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Toggle("Stay awake while plugged in", isOn: $env.settings.stayAwakeWhilePluggedIn)
                     Text(
-                        "Prevents idle sleep on AC power while ≥1 connection is live. Long sleep, closed lid, and Wi-Fi/VPN changes still drop shared connections; only the future robot path survives those."
+                        "Prevents idle sleep on AC power while ≥1 connection is live. Long sleep, closing the lid, and Wi-Fi or VPN changes can still drop shared connections."
                     )
                     .font(.caption)
                     .foregroundStyle(.secondary)

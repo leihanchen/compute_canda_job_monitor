@@ -54,5 +54,4 @@ git tag v0.1.0 && git push origin v0.1.0     # tags with a hyphen (v0.2.0-beta.1
 
 ## Roadmap
 
-- **Robot (automation) node connections:** MFA-free access via Alliance automation nodes, using a restricted CCDB key tied to a fixed source IP. The settings and UI already reserve a slot for it.
 - Developer ID signing and notarization, so downloads open without the quarantine step.

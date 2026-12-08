@@ -9,16 +9,14 @@ private func makeTempDirectory() -> URL {
 private func makeCluster(
     id: UUID = UUID(),
     name: String,
-    enabled: Bool = true,
-    methods: [ConnectionMethodKind] = [.sharedSSH]
+    enabled: Bool = true
 ) -> ClusterConfig {
     ClusterConfig(
         id: id,
         name: name,
         host: "\(name).alliancecan.ca",
         username: "leihan",
-        enabled: enabled,
-        methods: methods
+        enabled: enabled
     )
 }
 
@@ -701,22 +699,22 @@ private actor AsyncGate {
     let store = ClusterStore(fileURL: dir.appendingPathComponent("clusters.json"))
     let cache = SnapshotCache(directory: dir.appendingPathComponent("cache"))
 
-    let c1 = makeCluster(name: "nibi", methods: [.robot, .sharedSSH])
+    let c1 = makeCluster(name: "nibi")
     try store.save([c1])
 
-    let robot = FakeTransport(kind: .robot, probeResult: .unavailable(.unreachable))
+    let unavailable = FakeTransport(probeResult: .unavailable(.unreachable))
     let shared = FakeTransport(kind: .sharedSSH, probeResult: .usable, runResult: .success(cannedSlurmOutput))
 
     let model = MonitorModel(
         store: store,
         cache: cache,
-        transports: { _ in [robot, shared] },
+        transports: { _ in [unavailable, shared] },
         now: { now }
     )
 
     await model.refresh(c1.id, .manual)
-    #expect(robot.probeCount == 1)
-    #expect(robot.runCount == 0)
+    #expect(unavailable.probeCount == 1)
+    #expect(unavailable.runCount == 0)
     #expect(shared.probeCount == 1)
     #expect(shared.runCount == 1)
     #expect(model.clusters[0].status == .live)
