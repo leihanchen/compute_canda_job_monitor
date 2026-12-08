@@ -2,7 +2,8 @@
 
 [Back to the README](../README.md)
 
-- [Requirements and installation](#requirements)
+- [Requirements](#requirements)
+- [Installation](#install)
 - [First-time setup](#first-time-setup)
 - [Daily use](#daily-use)
 - [Dashboard modules](#dashboard-modules)
