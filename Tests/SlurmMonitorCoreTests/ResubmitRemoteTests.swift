@@ -200,6 +200,33 @@ private func pendingMove() -> ResubmitMove {
     #expect(!output.contains("SHOULD-NOT-RUN"))
 }
 
+@Test(arguments: ["999_3", "999_[0-7%2]"])
+func taggedArrayLookupsRecoverTheBaseIDWithoutResubmitting(arrayQueueID: String) throws {
+    let workDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: workDir) }
+
+    let tag = "smon-move:abc"
+    let stubs = [
+        "squeue": #"""
+        printf '%s\n' '1000|other'
+        case "$*" in
+            *'%F|%k'*) printf '%s\n' '999|\#(tag)' ;;
+            *'%i|%k'*) printf '%s\n' '\#(arrayQueueID)|\#(tag)' ;;
+        esac
+        """#,
+        "sbatch": "touch sbatch-called; echo 4242"
+    ]
+    let submit = ResubmitRemote.submitScript(workDir: workDir.path, command: "sbatch --parsable x.sh", commentTag: tag)
+    let lookup = ResubmitRemote.lookupTaggedJobScript(commentTag: tag)
+
+    let submitOutput = try runBash(submit, stubs: stubs)
+    let lookupOutput = try runBash(lookup, stubs: stubs)
+    #expect(ResubmitRemote.parseSubmit(submitOutput) == .job("999"))
+    #expect(ResubmitRemote.parseSubmit(lookupOutput) == .job("999"))
+    #expect(!FileManager.default.fileExists(atPath: workDir.appendingPathComponent("sbatch-called").path))
+}
+
 @Test func submitScriptSubmitsWhenNoTaggedJobExists() throws {
     let workDir = FileManager.default.temporaryDirectory.path
     let script = ResubmitRemote.submitScript(workDir: workDir, command: "'sbatch' '--parsable' 'x.sh'", commentTag: "smon-move:abc")
