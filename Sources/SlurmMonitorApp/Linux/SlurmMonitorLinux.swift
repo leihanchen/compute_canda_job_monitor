@@ -9,7 +9,12 @@ enum SlurmMonitorLinux {
   static func main() async {
     let args = Array(CommandLine.arguments.dropFirst())
     if args == ["--session-smoke-test"] {
-      await sessionSmoke()
+      do {
+        try await sessionSmoke()
+      } catch {
+        print("Slurm Monitor session smoke failed: \(error.localizedDescription)")
+        exit(EXIT_FAILURE)
+      }
       return
     }
     guard args.isEmpty || args == ["--background"] || args == ["--smoke-test"] else {
@@ -56,12 +61,21 @@ enum SlurmMonitorLinux {
   }
 
   @MainActor
-  static func sessionSmoke() async {
-    let environment = AppEnvironment(autoStart: false)
-    guard environment.model.clusters.isEmpty else {
-      print("The session smoke test requires an empty cluster configuration.")
-      exit(EXIT_FAILURE)
-    }
+  static func sessionSmoke() async throws {
+    let id = "slurm-session-smoke-" + UUID().uuidString
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(id, isDirectory: true)
+    try FileManager.default.createDirectory(
+      at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let paths = AppPaths(
+      root: root,
+      userSSHConfig: root.appendingPathComponent("ssh/config"),
+      socketTemplate: root.appendingPathComponent("cm-%C").path
+    )
+    guard let defaults = UserDefaults(suiteName: id) else { throw SessionSmokeError.isolation }
+    defer { defaults.removePersistentDomain(forName: id) }
+    let environment = AppEnvironment(paths: paths, userDefaults: defaults, autoStart: false)
 
     var activated = false
     environment.onActivateApp = { activated = true }
@@ -73,9 +87,20 @@ enum SlurmMonitorLinux {
     guard activated, environment.loginQueue.isEmpty, environment.activeLoginState == nil,
       FileManager.default.fileExists(atPath: environment.paths.sshConfig.path)
     else {
-      print("Slurm Monitor session smoke failed")
-      exit(EXIT_FAILURE)
+      throw SessionSmokeError.expectations
     }
     print("Slurm Monitor session smoke passed")
+  }
+
+  private enum SessionSmokeError: LocalizedError {
+    case isolation
+    case expectations
+
+    var errorDescription: String? {
+      switch self {
+      case .isolation: "Could not create isolated preferences."
+      case .expectations: "Expected app activation, an empty login queue, and a generated SSH config."
+      }
+    }
   }
 }
