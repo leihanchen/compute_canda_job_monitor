@@ -103,12 +103,8 @@ struct ClustersTab: View {
                     }
                 }
 
-                HStack(spacing: 6) {
-                    if view.config.methods.contains(.sharedSSH) || view.methodInUse == .sharedSSH {
-                        methodBadge("via shared connection", disabled: false)
-                    }
-                    methodBadge("via robot (coming soon)", disabled: true)
-                    Spacer(minLength: 4)
+                if view.config.methods.contains(.sharedSSH) || view.methodInUse == .sharedSSH {
+                    sharedConnectionBadge
                 }
 
                 HStack(spacing: 8) {
@@ -137,15 +133,15 @@ struct ClustersTab: View {
         }
     }
 
-    private func methodBadge(_ title: String, disabled: Bool) -> some View {
-        Text(title)
+    private var sharedConnectionBadge: some View {
+        Text("via shared connection")
             .font(.caption2)
-            .foregroundStyle(disabled ? .tertiary : .secondary)
+            .foregroundStyle(.secondary)
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
             .background(
                 RoundedRectangle(cornerRadius: 4, style: .continuous)
-                    .fill(Color.primary.opacity(disabled ? 0.03 : 0.06))
+                    .fill(Color.primary.opacity(0.06))
             )
     }
 
