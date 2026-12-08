@@ -31,7 +31,7 @@ public enum GlobusError: Error, Equatable, Sendable {
     }
 }
 
-/// Whether the Mac `globus` CLI is installed and signed in.
+/// Whether the local `globus` CLI is installed and signed in.
 public enum GlobusSessionStatus: Equatable, Sendable {
     case signedIn
     case signedOut
@@ -61,12 +61,16 @@ public struct GlobusEndpointPath: Equatable, Sendable {
 
 /// Cluster name → Globus collection ID, filled by the user in `~/.slurm-monitor/globus-collections.json`.
 public struct GlobusCollections: Equatable, Sendable {
-    private var byCluster: [String: String]
+    public let byCluster: [String: String]
 
     public init(_ byCluster: [String: String] = [:]) {
-        self.byCluster = Dictionary(
-            uniqueKeysWithValues: byCluster.map { ($0.key.lowercased(), $0.value) }
-        )
+        // Prefer an explicitly lowercase key; for other case collisions use the first sorted spelling.
+        var normalized: [String: String] = [:]
+        for (name, value) in byCluster.sorted(by: { $0.key < $1.key }) {
+            let key = name.lowercased()
+            if normalized[key] == nil || name == key { normalized[key] = value }
+        }
+        self.byCluster = normalized
     }
 
     public func collectionID(forCluster name: String) -> String? {
@@ -178,11 +182,24 @@ public protocol GlobusTransferring: Sendable {
 
 /// `globus` CLI wrapper; runs through `CommandRunner` and never touches SSH.
 public struct GlobusTransfer: GlobusTransferring {
+    #if os(Linux)
+    public static let candidatePaths: [String] = {
+        let searchPath = ProcessInfo.processInfo.environment["PATH"] ?? ""
+        let directories = searchPath.split(separator: ":")
+            .filter { $0.hasPrefix("/") }
+            .map(String.init) + ["\(NSHomeDirectory())/.local/bin", "/usr/local/bin", "/usr/bin"]
+        var seen = Set<String>()
+        return directories
+            .map { URL(fileURLWithPath: $0, isDirectory: true).appendingPathComponent("globus").path }
+            .filter { seen.insert($0).inserted }
+    }()
+    #else
     public static let candidatePaths = [
         "/opt/homebrew/bin/globus",
         "/usr/local/bin/globus",
         "\(NSHomeDirectory())/.local/bin/globus"
     ]
+    #endif
     public static let commandTimeout: TimeInterval = 30
     public static let loginTimeout: TimeInterval = 300
 

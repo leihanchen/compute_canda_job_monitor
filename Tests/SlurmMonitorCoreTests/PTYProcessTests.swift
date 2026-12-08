@@ -18,6 +18,7 @@ import Testing
                 break
             }
         }
+        #expect(seen.contains("got:s3cret"))
         #expect(await p.waitForExit() == 0)
     }
 
@@ -76,10 +77,10 @@ import Testing
             if [ "$host_answer" != "yes" ]; then
                 exit 91
             fi
-            stty -f /dev/tty -echo
+            stty -echo < /dev/tty
             printf "leihan@nibi.alliancecan.ca's password: " > /dev/tty
             IFS= read -r pw_answer < /dev/tty
-            stty -f /dev/tty echo
+            stty echo < /dev/tty
             printf '\n' > /dev/tty
             if [ "$pw_answer" != "hunter2" ]; then
                 exit 92
@@ -95,12 +96,11 @@ import Testing
         )
         defer { try? FileManager.default.removeItem(at: scriptURL.deletingLastPathComponent()) }
 
-        let session = LoginSession(
+        let session = try await startMockLogin(
             alias: "smon-nibi",
             configPath: "/tmp/test_ssh_config",
-            executable: scriptURL.path
+            executable: scriptURL
         )
-        try session.start()
 
         var prompts: [LoginPrompt] = []
         var transcript = ""
@@ -149,8 +149,7 @@ import Testing
         )
         defer { try? FileManager.default.removeItem(at: keyDeniedScript.deletingLastPathComponent()) }
 
-        let s1 = LoginSession(alias: "smon-trillium", configPath: "/tmp/c", executable: keyDeniedScript.path)
-        try s1.start()
+        let s1 = try await startMockLogin(alias: "smon-trillium", configPath: "/tmp/c", executable: keyDeniedScript)
         var events1: [LoginEvent] = []
         for await event in s1.events {
             if case .transcript = event { continue }
@@ -169,8 +168,7 @@ import Testing
         )
         defer { try? FileManager.default.removeItem(at: mfaTimeoutScript.deletingLastPathComponent()) }
 
-        let s2 = LoginSession(alias: "smon-nibi", configPath: "/tmp/c", executable: mfaTimeoutScript.path)
-        try s2.start()
+        let s2 = try await startMockLogin(alias: "smon-nibi", configPath: "/tmp/c", executable: mfaTimeoutScript)
         var events2: [LoginEvent] = []
         for await event in s2.events {
             if case .transcript = event { continue }
@@ -194,8 +192,7 @@ import Testing
         )
         defer { try? FileManager.default.removeItem(at: unreachableScript.deletingLastPathComponent()) }
 
-        let s3 = LoginSession(alias: "smon-bad", configPath: "/tmp/c", executable: unreachableScript.path)
-        try s3.start()
+        let s3 = try await startMockLogin(alias: "smon-bad", configPath: "/tmp/c", executable: unreachableScript)
         var events3: [LoginEvent] = []
         for await event in s3.events {
             if case .transcript = event { continue }
@@ -215,8 +212,7 @@ import Testing
         )
         defer { try? FileManager.default.removeItem(at: hangingScript.deletingLastPathComponent()) }
 
-        let session = LoginSession(alias: "smon-nibi", configPath: "/tmp/c", executable: hangingScript.path)
-        try session.start()
+        let session = try await startMockLogin(alias: "smon-nibi", configPath: "/tmp/c", executable: hangingScript)
 
         var sawPassword = false
         var terminalEvents: [LoginEvent] = []
@@ -246,10 +242,10 @@ import Testing
             IFS= read -r host_answer < /dev/tty
             if [ "$host_answer" != "yes" ]; then exit 91; fi
 
-            stty -f /dev/tty -echo
+            stty -echo < /dev/tty
             printf "Enter passphrase for key '/Users/a/.ssh/id_ed25519': " > /dev/tty
             IFS= read -r pass_answer < /dev/tty
-            stty -f /dev/tty echo
+            stty echo < /dev/tty
             printf '\n' > /dev/tty
             if [ "$pass_answer" != "passphrase123" ]; then exit 92; fi
 
@@ -263,12 +259,11 @@ import Testing
         )
         defer { try? FileManager.default.removeItem(at: scriptURL.deletingLastPathComponent()) }
 
-        let session = LoginSession(
+        let session = try await startMockLogin(
             alias: "smon-fir",
             configPath: "/tmp/cfg",
-            executable: scriptURL.path
+            executable: scriptURL
         )
-        try session.start()
 
         var prompts: [LoginPrompt] = []
         var transcript = ""
@@ -331,8 +326,7 @@ import Testing
         )
         defer { try? FileManager.default.removeItem(at: scriptURL.deletingLastPathComponent()) }
 
-        let session = LoginSession(alias: "smon-nibi", configPath: "/tmp/c", executable: scriptURL.path)
-        try session.start()
+        let session = try await startMockLogin(alias: "smon-nibi", configPath: "/tmp/c", executable: scriptURL)
 
         var sawPassword = false
         var terminalEvents: [LoginEvent] = []
@@ -349,6 +343,22 @@ import Testing
         }
         #expect(sawPassword)
         #expect(terminalEvents == [.failed(.unreachable)])
+    }
+
+    private func startMockLogin(alias: String, configPath: String, executable: URL) async throws -> LoginSession {
+        var retries = 5
+        while true {
+            let session = LoginSession(alias: alias, configPath: configPath, executable: executable.path)
+            do {
+                try session.start()
+                return session
+            } catch let error as NSError where error.domain == NSPOSIXErrorDomain
+                && error.code == Int(ETXTBSY) && retries > 0 {
+                // A concurrent fork can briefly inherit the freshly written fixture's descriptor.
+                retries -= 1
+                try await Task.sleep(for: .milliseconds(100))
+            }
+        }
     }
 
     private func writeMockSSHScript(body: String) throws -> URL {

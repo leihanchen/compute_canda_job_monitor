@@ -30,7 +30,11 @@ private func makeTempDir() throws -> URL {
     let dir = try makeTempDir()
     defer { try? FileManager.default.removeItem(at: dir) }
 
+    #if os(Linux)
+    #expect(KeyManager.candidateNames == ["id_ed25519", "id_ed25519_slurm_monitor", "id_ecdsa", "id_rsa"])
+    #else
     #expect(KeyManager.candidateNames == ["id_ed25519", "id_ecdsa", "id_rsa"])
+    #endif
 
     // Create in reverse order plus an unlisted key and a directory masquerading as a key.
     try "k".write(to: dir.appendingPathComponent("id_rsa"), atomically: true, encoding: .utf8)
@@ -107,6 +111,7 @@ private func makeTempDir() throws -> URL {
     #expect(runner2.calls.isEmpty)
 }
 
+#if os(macOS)
 @Test func generateCreatesParentDir0700AndDoesNotLeakPassphraseOnFailure() async throws {
     let root = try makeTempDir()
     defer { try? FileManager.default.removeItem(at: root) }
@@ -150,6 +155,8 @@ private func makeTempDir() throws -> URL {
     }
 }
 
+#endif
+
 @Test func generatesRealKey() async throws {
     let dir = try makeTempDir()
     defer { try? FileManager.default.removeItem(at: dir) }
@@ -159,3 +166,45 @@ private func makeTempDir() throws -> URL {
     #expect(pub.hasPrefix("ssh-ed25519 ") && pub.contains("slurm-monitor"))
     #expect(KeyManager.existingKeys(sshDir: dir) == [path])
 }
+
+#if os(Linux)
+@Test func linuxGeneratedMonitorIdentityIsDiscoverable() async throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let key = dir.appendingPathComponent("id_ed25519_slurm_monitor")
+    let runner = FakeRunner()
+    let publicKey = try await KeyManager.generate(at: key, passphrase: "local-test-fixture", runner: runner)
+    #expect(publicKey.hasPrefix("ssh-ed25519 "))
+    #expect(KeyManager.existingKeys(sshDir: dir) == [key])
+    #expect(runner.calls.isEmpty)
+    let config = ClusterConfig(name: "fixture", host: "fixture.invalid", username: "fixture",
+                               identityFile: key.path, requiresKey: true)
+    let configURL = dir.appendingPathComponent("config")
+    try GeneratedSSHConfig.write(blocks: [
+        GeneratedSSHConfig.block(for: config, sshG: [:], controlPath: dir.appendingPathComponent("cm").path)
+    ], to: configURL)
+    let sshG = await ProcessCommandRunner().run("/usr/bin/ssh", ["-G", "-F", configURL.path, config.generatedAlias],
+                                               stdin: nil, timeout: 5)
+    #expect(sshG.exitCode == 0)
+    #expect(sshG.stdout.split(separator: "\n").contains("identityfile " + key.path))
+
+    // Unlock the resulting key through a second local PTY and compare its public identity.
+    let reader = try PTYProcess(executable: "/usr/bin/ssh-keygen", args: ["-y", "-f", key.path],
+                                privateEnvironment: true)
+    let timer = Task {
+        try await Task.sleep(for: .seconds(5))
+        reader.terminate()
+    }
+    defer { timer.cancel() }
+    var output = ""
+    for await chunk in reader.output {
+        output += chunk
+        if output.hasSuffix(": ") {
+            output = ""
+            reader.write("local-test-fixture\n")
+        }
+    }
+    #expect(await reader.waitForExit() == 0)
+    #expect(output.trimmingCharacters(in: .whitespacesAndNewlines) == publicKey)
+}
+#endif

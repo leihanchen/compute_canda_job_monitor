@@ -1,5 +1,9 @@
 import CPTYHelper
+#if os(Linux)
+import Glibc
+#else
 import Darwin
+#endif
 import Foundation
 
 /// Runs a subprocess attached to a pseudo-terminal with a controlling TTY (`/dev/tty`).
@@ -25,7 +29,7 @@ public final class PTYProcess: @unchecked Sendable {
     private var waitContinuations: [CheckedContinuation<Int32, Never>] = []
     private var retainedSelf: PTYProcess?
 
-    public init(executable: String, args: [String]) throws {
+    public init(executable: String, args: [String], privateEnvironment: Bool = false) throws {
         let allArgs = [executable] + args
         var cStrings: [UnsafeMutablePointer<CChar>?] = allArgs.map { strdup($0) }
         cStrings.append(nil)
@@ -41,7 +45,7 @@ public final class PTYProcess: @unchecked Sendable {
 
         let spawnResult = executable.withCString { execPtr in
             cStrings.withUnsafeMutableBufferPointer { buffer in
-                cpty_spawn(execPtr, buffer.baseAddress!)
+                cpty_spawn(execPtr, buffer.baseAddress!, privateEnvironment ? 1 : 0)
             }
         }
 
@@ -57,7 +61,9 @@ public final class PTYProcess: @unchecked Sendable {
         if flags >= 0 {
             _ = fcntl(spawnResult.master_fd, F_SETFL, flags | O_NONBLOCK)
         }
+        #if os(macOS)
         _ = fcntl(spawnResult.master_fd, F_SETNOSIGPIPE, 1)
+        #endif
 
         var capturedContinuation: AsyncStream<String>.Continuation!
         self.output = AsyncStream<String> { continuation in
@@ -68,7 +74,7 @@ public final class PTYProcess: @unchecked Sendable {
 
         let queue = self.queue
         self.outputContinuation.onTermination = { [weak self] _ in
-            queue.async {
+            queue.async { [weak self] in
                 self?.streamConsumerCancelled = true
             }
         }
@@ -79,7 +85,7 @@ public final class PTYProcess: @unchecked Sendable {
             self?.drainMasterFD()
         }
         source.setCancelHandler {
-            Darwin.close(fd)
+            _ = close(fd)
         }
         self.readSource = source
         source.resume()
@@ -87,7 +93,7 @@ public final class PTYProcess: @unchecked Sendable {
         let spawnedPID = spawnResult.pid
         Thread.detachNewThread { [weak self] in
             _ = cpty_wait_no_reap(spawnedPID)
-            queue.async {
+            queue.async { [weak self] in
                 self?.handleChildReadyToReap()
             }
         }
@@ -109,7 +115,11 @@ public final class PTYProcess: @unchecked Sendable {
             while offset < bytes.count {
                 let written = bytes.withUnsafeBytes { rawBuffer -> ssize_t in
                     guard let base = rawBuffer.baseAddress else { return 0 }
+                    #if os(Linux)
+                    return Glibc.write(fd, base.advanced(by: offset), bytes.count - offset)
+                    #else
                     return Darwin.write(fd, base.advanced(by: offset), bytes.count - offset)
+                    #endif
                 }
                 if written > 0 {
                     offset += written
@@ -141,7 +151,7 @@ public final class PTYProcess: @unchecked Sendable {
 
     /// Terminates the PTY process group (`SIGTERM`, escalating to `SIGKILL` after 200ms) and closes output.
     public func terminate() {
-        queue.async {
+        queue.async { [self] in
             if self.terminated {
                 return
             }
@@ -166,12 +176,19 @@ public final class PTYProcess: @unchecked Sendable {
     }
 
     private func sendSignal(_ sig: Int32) {
-        if Darwin.kill(-pid, sig) != 0 && errno == ESRCH {
-            _ = Darwin.kill(pid, sig)
+        if kill(-pid, sig) != 0 && errno == ESRCH {
+            _ = kill(pid, sig)
         }
     }
 
     private func handleChildReadyToReap() {
+        #if os(Linux)
+        // If the leader exited first, its unreaped PID still identifies the cancelled
+        // group. Kill remaining members before giving up that identity.
+        if terminated {
+            _ = kill(-pid, SIGKILL)
+        }
+        #endif
         var code: Int32 = -1
         _ = cpty_reap_exit_status(pid, &code)
 
@@ -205,7 +222,7 @@ public final class PTYProcess: @unchecked Sendable {
 
         var buffer = [UInt8](repeating: 0, count: 16_384)
         while true {
-            let count = Darwin.read(fd, &buffer, buffer.count)
+            let count = read(fd, &buffer, buffer.count)
             if count > 0 {
                 if !streamConsumerCancelled && !streamFinished {
                     let text = decodeUTF8Chunk(Array(buffer[..<count]))
@@ -224,7 +241,7 @@ public final class PTYProcess: @unchecked Sendable {
                 if err == EAGAIN || err == EWOULDBLOCK {
                     return
                 }
-                // On macOS PTYs, slave closure may report EIO / ENXIO.
+                // PTYs may report EIO or ENXIO when the slave closes.
                 markReadEOF()
                 return
             }

@@ -1,4 +1,8 @@
+#if os(Linux)
+import Glibc
+#else
 import Darwin
+#endif
 import Foundation
 
 /// Renders and persists the app-managed SSH configuration (`~/.slurm-monitor/ssh_config`).
@@ -98,7 +102,7 @@ public enum GeneratedSSHConfig {
         }
 
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tmpURL.path)
-        if Darwin.rename(tmpURL.path, url.path) != 0 {
+        if rename(tmpURL.path, url.path) != 0 {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
         renamed = true

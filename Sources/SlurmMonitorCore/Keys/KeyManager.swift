@@ -23,7 +23,11 @@ public enum KeyManagerError: Error, Sendable, Equatable, LocalizedError {
 
 /// Discovers, inspects, and generates SSH key pairs without modifying user configuration.
 public enum KeyManager: Sendable {
+    #if os(Linux)
+    public static let candidateNames = ["id_ed25519", "id_ed25519_slurm_monitor", "id_ecdsa", "id_rsa"]
+    #else
     public static let candidateNames = ["id_ed25519", "id_ecdsa", "id_rsa"]
+    #endif
 
     private static let sshAddTimeout: TimeInterval = 5
     private static let sshKeygenTimeout: TimeInterval = 10
@@ -76,6 +80,9 @@ public enum KeyManager: Sendable {
             )
         }
 
+        #if os(Linux)
+        try await generatePrivately(at: keyURL, passphrase: passphrase)
+        #else
         let result = await runner.run(
             "/usr/bin/ssh-keygen",
             ["-t", "ed25519", "-f", keyURL.path, "-N", passphrase, "-C", "slurm-monitor"],
@@ -90,10 +97,66 @@ public enum KeyManager: Sendable {
                 message: sanitizeErrorOutput(result.stderr, passphrase: passphrase)
             )
         }
+        #endif
 
         let publicKey = try String(contentsOf: pubURL, encoding: .utf8)
         return publicKey.trimmingCharacters(in: .whitespacesAndNewlines)
     }
+
+    #if os(Linux)
+    private static func generatePrivately(at url: URL, passphrase: String) async throws {
+        // OpenSSH reads a bounded line from its controlling terminal.
+        guard passphrase.utf8.count < 1024,
+              passphrase.rangeOfCharacter(from: .controlCharacters) == nil else {
+            throw KeyManagerError.generationFailed(exitCode: 1, timedOut: false,
+                message: "Use a passphrase under 1024 bytes without control characters.")
+        }
+        let staging = url.deletingLastPathComponent().appendingPathComponent(".slurm-key-" + UUID().uuidString)
+        let fm = FileManager.default
+        try fm.createDirectory(at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? fm.removeItem(at: staging) }
+        let privateKey = staging.appendingPathComponent("identity")
+        let process = try PTYProcess(executable: "/usr/bin/ssh-keygen",
+            args: ["-q", "-t", "ed25519", "-f", privateKey.path, "-C", "slurm-monitor"],
+            privateEnvironment: true)
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(sshKeygenTimeout))
+        let timeout = Task {
+            try await clock.sleep(until: deadline)
+            process.terminate()
+        }
+        defer { timeout.cancel() }
+        try await withTaskCancellationHandler {
+            var pending = ""
+            var responses = 0
+            for await chunk in process.output {
+                pending = String((pending + chunk).suffix(512))
+                let prompt = responses == 0 ? "(empty for no passphrase): "
+                                           : "Enter same passphrase again: "
+                if responses < 2 && pending.hasSuffix(prompt) {
+                    responses += 1
+                    pending = ""
+                    process.write(passphrase + "\n")
+                }
+            }
+            let code = await process.waitForExit()
+            try Task.checkCancellation()
+            guard code == 0, responses == 2 else {
+                throw KeyManagerError.generationFailed(exitCode: code, timedOut: clock.now >= deadline, message: "")
+            }
+        } onCancel: {
+            process.terminate()
+        }
+        // Hard links publish complete files without replacing an existing path.
+        try fm.linkItem(at: privateKey, to: url)
+        do {
+            try fm.linkItem(atPath: privateKey.path + ".pub", toPath: url.path + ".pub")
+        } catch {
+            try? fm.removeItem(at: url)
+            throw error
+        }
+    }
+    #endif
 
     private static func isRegularFile(_ url: URL) -> Bool {
         var isDirectory: ObjCBool = false

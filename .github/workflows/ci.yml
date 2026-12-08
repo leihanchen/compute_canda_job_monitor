@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_call:
+    inputs:
+      release_tag:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    if: inputs.release_tag == ''
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - run: swift test
+      - run: ./scripts/build-app.sh
+
+  linux:
+    runs-on: ubuntu-26.04
+    env:
+      # Official Swift 6.4.3 image for Ubuntu 26.04 (Resolute).
+      SWIFT_IMAGE: swift:6.4.3-resolute@sha256:10df901a5bd38aaffcf9e321bf7370b7cba12dc1d7c4e878bc79f3b074b79ca7
+      PACKAGE_VERSION: ${{ inputs.release_tag || '0.0.0' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Test and package on Ubuntu 26.04
+        run: |
+          docker run --rm --init --tmpfs /tmp:exec,mode=1777 -v "$GITHUB_WORKSPACE:/src" -w /src -e PACKAGE_VERSION "$SWIFT_IMAGE" bash -euc '
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update
+            apt-get install -y --no-install-recommends \
+              libgtk-4-dev libadwaita-1-dev libdbusmenu-glib-dev openssh-client openssl pkg-config python3
+            swift --version
+            swift test --disable-automatic-resolution
+            ./scripts/package-linux.sh "$PACKAGE_VERSION"
+          '
+
+      - name: Install and smoke-test in a clean Ubuntu 26.04 container
+        run: |
+          docker run --rm --init --tmpfs /tmp:exec,mode=1777 -v "$GITHUB_WORKSPACE:/src:ro" ubuntu:26.04 \
+            bash -euc '/src/scripts/verify-linux-package.sh /src/build/linux/*.deb'
+
+      - name: Upload verified Debian package
+        uses: actions/upload-artifact@v4
+        with:
+          name: ubuntu-amd64
+          path: build/linux/*.deb
+          if-no-files-found: error

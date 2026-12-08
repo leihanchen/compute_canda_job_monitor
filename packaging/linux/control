@@ -1,0 +1,11 @@
+Package: slurm-monitor
+Version: @VERSION@
+Architecture: amd64
+Maintainer: Slurm Monitor Contributors
+Section: utils
+Priority: optional
+Depends: libc6, libgcc-s1, libstdc++6, libglib2.0-0t64, libgtk-4-1, libadwaita-1-0, libdbusmenu-glib4, ca-certificates, curl, openssh-client
+Suggests: gnome-shell-extension-appindicator
+Description: Desktop monitor for Slurm clusters
+ View jobs across SSH-connected Slurm clusters in a GTK dashboard, with
+ a desktop status indicator, notifications and optional job resubmission.

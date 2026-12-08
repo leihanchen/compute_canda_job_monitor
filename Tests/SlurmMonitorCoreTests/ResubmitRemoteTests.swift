@@ -9,33 +9,16 @@ private func realPath(_ url: URL) -> String {
     return String(cString: resolved)
 }
 
-private func runBash(_ script: String, stubs: [String: String] = [:]) throws -> String {
-    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-    defer { try? FileManager.default.removeItem(at: dir) }
-    for (name, body) in stubs {
-        let url = dir.appendingPathComponent(name)
-        try Data("#!/bin/bash\n\(body)\n".utf8).write(to: url)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+private func runBash(_ script: String, stubs: [String: String] = [:]) async throws -> String {
+    let definitions = ["squeue", "sbatch"].map { name in
+        "\(name)() {\n\(stubs[name] ?? "return 127")\n}"
     }
-
-    let process = Process()
-    process.executableURL = URL(fileURLWithPath: "/bin/bash")
-    process.arguments = ["-s"]
-    var environment = ProcessInfo.processInfo.environment
-    environment["PATH"] = dir.path + ":" + (environment["PATH"] ?? "/usr/bin:/bin")
-    process.environment = environment
-    let input = Pipe()
-    let output = Pipe()
-    process.standardInput = input
-    process.standardOutput = output
-    process.standardError = FileHandle.nullDevice
-    try process.run()
-    input.fileHandleForWriting.write(Data(script.utf8))
-    try input.fileHandleForWriting.close()
-    let data = output.fileHandleForReading.readDataToEndOfFile()
-    process.waitUntilExit()
-    return String(decoding: data, as: UTF8.self)
+    let localScript = (definitions + [script]).joined(separator: "\n")
+    let result = await ProcessCommandRunner().run(
+        "/bin/bash", ["-s"], stdin: localScript, timeout: 10
+    )
+    try #require(!result.timedOut)
+    return result.stdout
 }
 
 private func pendingMove() -> ResubmitMove {
@@ -140,7 +123,7 @@ private func pendingMove() -> ResubmitMove {
     #expect(try #require(ResubmitRemote.parseRepoProbe(output)).logicalRoot == nil)
 }
 
-@Test func repoProbeFindsTheLogicalRootThroughASymlinkedWorkDir() throws {
+@Test func repoProbeFindsTheLogicalRootThroughASymlinkedWorkDir() async throws {
     let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     let physical = base.appendingPathComponent("physical/repo")
     let run = physical.appendingPathComponent("run")
@@ -154,7 +137,7 @@ private func pendingMove() -> ResubmitMove {
 
     let physicalRoot = realPath(physical)
     let logicalWork = base.appendingPathComponent("logical/repo/run").path
-    let output = try runBash(
+    let output = try await runBash(
         ResubmitRemote.repoProbeScript(editRoot: physicalRoot, workDir: logicalWork, scriptPath: physicalRoot + "/train.slurm")
     )
 
@@ -184,11 +167,11 @@ private func pendingMove() -> ResubmitMove {
     )
 }
 
-@Test func submitScriptReusesAnAlreadyTaggedJobInsteadOfSubmittingTwice() throws {
+@Test func submitScriptReusesAnAlreadyTaggedJobInsteadOfSubmittingTwice() async throws {
     let workDir = FileManager.default.temporaryDirectory.path
     let script = ResubmitRemote.submitScript(workDir: workDir, command: "'sbatch' '--parsable' 'x.sh'", commentTag: "smon-move:abc")
 
-    let output = try runBash(
+    let output = try await runBash(
         script,
         stubs: [
             "squeue": "echo '999|smon-move:abc'; echo '1000|other'",
@@ -201,7 +184,7 @@ private func pendingMove() -> ResubmitMove {
 }
 
 @Test(arguments: ["999_3", "999_[0-7%2]"])
-func taggedArrayLookupsRecoverTheBaseIDWithoutResubmitting(arrayQueueID: String) throws {
+func taggedArrayLookupsRecoverTheBaseIDWithoutResubmitting(arrayQueueID: String) async throws {
     let workDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: workDir) }
@@ -220,34 +203,34 @@ func taggedArrayLookupsRecoverTheBaseIDWithoutResubmitting(arrayQueueID: String)
     let submit = ResubmitRemote.submitScript(workDir: workDir.path, command: "sbatch --parsable x.sh", commentTag: tag)
     let lookup = ResubmitRemote.lookupTaggedJobScript(commentTag: tag)
 
-    let submitOutput = try runBash(submit, stubs: stubs)
-    let lookupOutput = try runBash(lookup, stubs: stubs)
+    let submitOutput = try await runBash(submit, stubs: stubs)
+    let lookupOutput = try await runBash(lookup, stubs: stubs)
     #expect(ResubmitRemote.parseSubmit(submitOutput) == .job("999"))
     #expect(ResubmitRemote.parseSubmit(lookupOutput) == .job("999"))
     #expect(!FileManager.default.fileExists(atPath: workDir.appendingPathComponent("sbatch-called").path))
 }
 
-@Test func submitScriptSubmitsWhenNoTaggedJobExists() throws {
+@Test func submitScriptSubmitsWhenNoTaggedJobExists() async throws {
     let workDir = FileManager.default.temporaryDirectory.path
     let script = ResubmitRemote.submitScript(workDir: workDir, command: "'sbatch' '--parsable' 'x.sh'", commentTag: "smon-move:abc")
 
-    let accepted = try runBash(script, stubs: ["squeue": "echo '1000|other'", "sbatch": "echo 4242"])
-    let rejected = try runBash(script, stubs: ["squeue": "true", "sbatch": "echo 'sbatch: error: no' >&2; exit 1"])
+    let accepted = try await runBash(script, stubs: ["squeue": "echo '1000|other'", "sbatch": "echo 4242"])
+    let rejected = try await runBash(script, stubs: ["squeue": "true", "sbatch": "echo 'sbatch: error: no' >&2; exit 1"])
 
     #expect(ResubmitRemote.parseSubmit(accepted) == .job("4242"))
     #expect(ResubmitRemote.parseSubmit(rejected) == .error("sbatch: error: no"))
 }
 
-@Test func submitScriptExtractsTheJobIdWhenSbatchPrintsAMemoryNoteFirst() throws {
+@Test func submitScriptExtractsTheJobIdWhenSbatchPrintsAMemoryNoteFirst() async throws {
     let workDir = FileManager.default.temporaryDirectory.path
     let script = ResubmitRemote.submitScript(workDir: workDir, command: "'sbatch' '--parsable' 'x.sh'", commentTag: "smon-move:abc")
     let note = "sbatch: NOTE: Your memory request of 1024M was likely submitted as 1G. Please note that Slurm interprets memory requests denominated in G as multiples of 1024M, not 1000M."
 
-    let parsable = try runBash(
+    let parsable = try await runBash(
         script,
         stubs: ["squeue": "true", "sbatch": "echo '\(note)' >&2; echo 914562"]
     )
-    let verbose = try runBash(
+    let verbose = try await runBash(
         script,
         stubs: ["squeue": "true", "sbatch": "echo '\(note)' >&2; echo 'Submitted batch job 914562'"]
     )
@@ -258,11 +241,11 @@ func taggedArrayLookupsRecoverTheBaseIDWithoutResubmitting(arrayQueueID: String)
     #expect(ResubmitRemote.parseSubmit(verbose) == .job("914562"))
 }
 
-@Test func lookupScriptFindsATaggedJobWithoutSubmitting() throws {
+@Test func lookupScriptFindsATaggedJobWithoutSubmitting() async throws {
     let script = ResubmitRemote.lookupTaggedJobScript(commentTag: "smon-move:abc")
 
-    let found = try runBash(script, stubs: ["squeue": "echo '914562|smon-move:abc'", "sbatch": "echo SHOULD-NOT-RUN"])
-    let missing = try runBash(script, stubs: ["squeue": "echo '1000|other'", "sbatch": "echo SHOULD-NOT-RUN"])
+    let found = try await runBash(script, stubs: ["squeue": "echo '914562|smon-move:abc'", "sbatch": "echo SHOULD-NOT-RUN"])
+    let missing = try await runBash(script, stubs: ["squeue": "echo '1000|other'", "sbatch": "echo SHOULD-NOT-RUN"])
 
     #expect(ResubmitRemote.parseSubmit(found) == .job("914562"))
     #expect(ResubmitRemote.parseSubmit(missing) == .error("no tagged job"))
@@ -434,7 +417,7 @@ private func mapped(_ path: String, from source: StorageRoots = nibiRoots, to de
     return mapping.apply(path)
 }
 
-@Test func storageRootsScriptListsHomeScratchAndNamedProjectDirectories() throws {
+@Test func storageRootsScriptListsHomeScratchAndNamedProjectDirectories() async throws {
     let base = URL(fileURLWithPath: realPath(FileManager.default.temporaryDirectory)).appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: base) }
     let home = base.appendingPathComponent("home/tester").path
@@ -446,7 +429,7 @@ private func mapped(_ path: String, from source: StorageRoots = nibiRoots, to de
     try FileManager.default.createSymbolicLink(atPath: home + "/projects/6000000", withDestinationPath: base.path + "/lustre/project/6000000")
     try FileManager.default.createSymbolicLink(atPath: home + "/scratch", withDestinationPath: base.path + "/lustre/scratch/tester")
 
-    let output = try runBash("HOME='\(home)'\nSCRATCH=''\nUSER=nobody\n" + ResubmitRemote.storageRootsScript())
+    let output = try await runBash("HOME='\(home)'\nSCRATCH=''\nUSER=nobody\n" + ResubmitRemote.storageRootsScript())
     let roots = try #require(ResubmitRemote.parseStorageRoots(output))
 
     #expect(roots.root(forKey: "home") == StorageRoot(key: "home", path: home, aliases: []))

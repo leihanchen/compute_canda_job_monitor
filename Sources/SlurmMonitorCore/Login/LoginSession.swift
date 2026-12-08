@@ -56,7 +56,6 @@ public final class LoginSession: @unchecked Sendable {
             return
         }
         started = true
-        lock.unlock()
 
         let args = [
             "-F", configPath,
@@ -71,19 +70,12 @@ public final class LoginSession: @unchecked Sendable {
         do {
             pty = try PTYProcess(executable: executable, args: args)
         } catch {
-            lock.lock()
             finished = true
             lock.unlock()
             continuation.finish()
             throw error
         }
 
-        lock.lock()
-        if cancelled || finished {
-            lock.unlock()
-            pty.terminate()
-            return
-        }
         self.process = pty
         let task = Task {
             await self.drive(pty: pty)
@@ -112,11 +104,22 @@ public final class LoginSession: @unchecked Sendable {
 
     /// Cancels the login session, terminates the child PTY process, and finishes `events`.
     public func cancel() {
+        cancelAndReturnDriver()
+    }
+
+    /// Cancels the session and suspends until the local PTY child has exited and been reaped.
+    public func cancelAndWait() async {
+        await cancelAndReturnDriver()?.value
+    }
+
+    @discardableResult
+    private func cancelAndReturnDriver() -> Task<Void, Never>? {
         let pty: PTYProcess?
         lock.lock()
+        let driver = driverTask
         guard !finished else {
             lock.unlock()
-            return
+            return driver
         }
         cancelled = true
         finished = true
@@ -125,11 +128,11 @@ public final class LoginSession: @unchecked Sendable {
         lastDeniedError = nil
         pty = process
         process = nil
-        driverTask = nil
         lock.unlock()
 
         pty?.terminate()
         continuation.finish()
+        return driver
     }
 
     private func drive(pty: PTYProcess) async {

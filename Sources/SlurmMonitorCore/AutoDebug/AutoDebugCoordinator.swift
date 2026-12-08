@@ -1,4 +1,8 @@
+#if os(Linux)
+import OpenCombine
+#else
 import Combine
+#endif
 import Foundation
 
 /// User-facing notification payload emitted by `AutoDebugCoordinator` for macOS alert presentation.
