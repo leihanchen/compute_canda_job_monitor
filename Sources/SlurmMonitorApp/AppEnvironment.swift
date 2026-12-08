@@ -1437,16 +1437,14 @@ final class AppEnvironment: ObservableObject {
     ) -> @Sendable (ClusterConfig) -> [ClusterTransport] {
         let sshConfigPath = paths.sshConfig.path
         return { cluster in
-            cluster.methods.compactMap { method in
+            cluster.methods.map { method in
                 switch method {
                 case .sharedSSH:
-                    return SharedSSHTransport(
+                    SharedSSHTransport(
                         alias: cluster.generatedAlias,
                         configPath: sshConfigPath,
                         runner: runner
                     )
-                case .robot:
-                    return nil
                 }
             }
         }

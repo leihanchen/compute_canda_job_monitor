@@ -19,7 +19,7 @@ import Testing
     let url = root.appendingPathComponent("nested/config/clusters.json")
     let store = ClusterStore(fileURL: url)
 
-    let first = ClusterConfig(name: "narval", host: "narval.alliancecan.ca", username: "leihan", methods: [.sharedSSH, .robot])
+    let first = ClusterConfig(name: "narval", host: "narval.alliancecan.ca", username: "leihan")
     let second = ClusterConfig(name: "fir", host: "fir.alliancecan.ca", username: "leihan", identityFile: "~/.ssh/id_ed25519", enabled: false)
 
     try store.save([first])
@@ -27,6 +27,33 @@ import Testing
 
     try store.save([second])
     #expect(try store.load() == [second])
+}
+
+@Test(arguments: [["robot", "sharedSSH"], ["robot"], []])
+func storeIgnoresRetiredRobotMethod(legacyMethods: [String]) throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let url = dir.appendingPathComponent("clusters.json")
+    let store = ClusterStore(fileURL: url)
+    let cluster = ClusterConfig(
+        name: "nibi",
+        host: "nibi.alliancecan.ca",
+        username: "testuser",
+        sshAlias: "nibi-alias",
+        identityFile: "~/.ssh/test-key",
+        methods: legacyMethods.contains("sharedSSH") ? [.sharedSSH] : [],
+        requiresKey: true
+    )
+    let encoded = try JSONEncoder().encode(cluster)
+    var record = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+    record["methods"] = legacyMethods
+    try JSONSerialization.data(withJSONObject: [record]).write(to: url)
+
+    let loaded = try store.load()
+    #expect(loaded == [cluster])
+    try store.save(loaded)
+    #expect(!(try String(contentsOf: url, encoding: .utf8)).contains(#""robot""#))
 }
 
 @Test func storeThrowsOnCorruptJSON() throws {

@@ -84,32 +84,32 @@ import Testing
 }
 
 @Test func chainSkipsUnusable() async {
-    let robot = FakeTransport(kind: .robot, probeResult: .unavailable(.unreachable))
-    let shared = FakeTransport(kind: .sharedSSH, probeResult: .usable)
-    let r = await ConnectionChain([robot, shared]).firstUsable()
-    #expect((try? r.get())?.kind == .sharedSSH)
-    #expect(robot.probeCount == 1)
+    let unavailable = FakeTransport(probeResult: .unavailable(.unreachable))
+    let shared = FakeTransport(probeResult: .usable)
+    let result = await ConnectionChain([unavailable, shared]).firstUsable()
+    #expect(((try? result.get()) as? FakeTransport) === shared)
+    #expect(unavailable.probeCount == 1)
     #expect(shared.probeCount == 1)
 
-    let none = await ConnectionChain([robot]).firstUsable()
+    let none = await ConnectionChain([unavailable]).firstUsable()
     #expect(none.failureValue == .unreachable)
 }
 
 @Test func chainShortCircuitsAndHandlesMultiFailureAndEmptyChain() async throws {
-    let first = FakeTransport(kind: .robot, probeResult: .usable, runResult: .success("ROBOT_OUT"))
+    let first = FakeTransport(runResult: .success("FIRST_OUT"))
     let second = FakeTransport(kind: .sharedSSH, probeResult: .usable)
     let chain = ConnectionChain([first, second])
     let selected = try await chain.firstUsable().get()
-    #expect(selected.kind == .robot)
+    #expect((selected as? FakeTransport) === first)
     #expect(first.probeCount == 1)
     #expect(second.probeCount == 0)
 
     let out = try await selected.run("SCRIPT_1", timeout: 10)
-    #expect(out == "ROBOT_OUT")
+    #expect(out == "FIRST_OUT")
     #expect(first.runCount == 1)
     #expect(first.scripts == ["SCRIPT_1"])
 
-    let t1 = FakeTransport(kind: .robot, probeResult: .unavailable(.unreachable))
+    let t1 = FakeTransport(probeResult: .unavailable(.unreachable))
     let t2 = FakeTransport(kind: .sharedSSH, probeResult: .unavailable(.noAccess))
     let allFailed = await ConnectionChain([t1, t2]).firstUsable()
     #expect(allFailed.failureValue == .noAccess)
