@@ -10,8 +10,10 @@ import Testing
     #expect(b.contains("  hostname nibi.alliancecan.ca") && b.contains("  ControlPath \"/tmp/cm-x\""))
     #expect(b.contains("  ServerAliveInterval 30") && b.contains("  ServerAliveCountMax 20") && b.contains("  ControlPersist yes"))
     #expect(b.contains("  ConnectTimeout 10"))
+    #if os(macOS)
     #expect(b.contains("  IgnoreUnknown UseKeychain"))
     #expect(b.contains("  UseKeychain yes"))
+    #endif
     #expect(!b.contains("proxyjump") && !b.contains("controlmaster"))
 }
 
@@ -152,3 +154,33 @@ import Testing
     #expect(b.contains("  proxycommand ssh -W %h:%p bastion.example.org\n"))
     #expect(b.contains("  userknownhostsfile ~/.ssh/known_hosts ~/.ssh/known_hosts2\n"))
 }
+
+
+#if os(Linux)
+@Test func linuxGeneratedConfigParsesForSecondHost() async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let fileURL = directory.appendingPathComponent("ssh_config")
+    let clusters = [
+        ClusterConfig(name: "first", host: "first.example.org", username: "testuser"),
+        ClusterConfig(name: "second", host: "second.example.org", username: "testuser")
+    ]
+    let blocks = clusters.map {
+        GeneratedSSHConfig.block(for: $0, sshG: [:], controlPath: directory.appendingPathComponent($0.name).path)
+    }
+    try GeneratedSSHConfig.write(blocks: blocks, to: fileURL)
+    let config = try String(contentsOf: fileURL, encoding: .utf8)
+    #expect(!config.localizedCaseInsensitiveContains("UseKeychain"))
+
+    if FileManager.default.isExecutableFile(atPath: "/usr/bin/ssh") {
+        let result = await ProcessCommandRunner().run(
+            "/usr/bin/ssh",
+            ["-F", fileURL.path, "-G", clusters[1].generatedAlias],
+            stdin: nil,
+            timeout: 5
+        )
+        #expect(result.exitCode == 0, Comment(rawValue: result.stderr))
+        #expect(result.stdout.contains("hostname second.example.org"))
+    }
+}
+#endif

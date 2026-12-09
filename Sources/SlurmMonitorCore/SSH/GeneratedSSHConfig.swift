@@ -50,8 +50,10 @@ public enum GeneratedSSHConfig {
         lines.append("  ServerAliveInterval 30")
         lines.append("  ServerAliveCountMax 20")
         lines.append("  ConnectTimeout 10")
+        #if os(macOS)
         lines.append("  IgnoreUnknown UseKeychain")
         lines.append("  UseKeychain yes")
+        #endif
 
         return lines.joined(separator: "\n") + "\n"
     }
