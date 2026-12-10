@@ -67,6 +67,9 @@ struct StatusDot: View {
                 case .stale:
                     Image(systemName: "circle.lefthalf.filled")
                         .foregroundStyle(.orange)
+                case .needsLogin:
+                    Image(systemName: "circle")
+                        .foregroundStyle(.secondary)
                 case .loggingIn:
                     ProgressView()
                         .controlSize(.mini)
@@ -99,10 +102,12 @@ struct StatusDot: View {
             return "Live"
         case .stale:
             return "Stale"
+        case .needsLogin:
+            return ClusterError.needsLogin.shortLabel
         case .loggingIn:
             return "Logging in"
         case .error(let error):
-            return SlurmDisplayFormatter.errorShortLabel(for: error)
+            return error.shortLabel
         }
     }
 }
@@ -265,44 +270,6 @@ enum SlurmDisplayFormatter {
             return ("✗", "Cancelled", .secondary)
         case .running, .pending, .completing, .other:
             return ("•", job.state.displayLabel, .secondary)
-        }
-    }
-
-    static func errorShortLabel(for error: ClusterError) -> String {
-        switch error {
-        case .needsLogin:
-            return "needs login"
-        case .needsSSHKey:
-            return "needs SSH key"
-        case .noAccess:
-            return "no access"
-        case .unreachable:
-            return "unreachable"
-        case .mfaFailed:
-            return "MFA failed"
-        case .slurmFailed:
-            return "Slurm failed"
-        }
-    }
-
-    static func statusSummary(
-        for view: ClusterView,
-        effectiveStatus: ClusterStatus? = nil,
-        now: Date
-    ) -> String {
-        guard view.config.enabled else { return "disabled" }
-        switch effectiveStatus ?? view.status {
-        case .live:
-            return "live"
-        case .stale:
-            if let fetchedAt = view.snapshot?.fetchedAt {
-                return "stale · \(Dashboard.ageText(now.timeIntervalSince(fetchedAt)))"
-            }
-            return "stale"
-        case .loggingIn:
-            return "logging in…"
-        case .error(let error):
-            return errorShortLabel(for: error)
         }
     }
 

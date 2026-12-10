@@ -196,7 +196,7 @@ private actor AsyncGate {
     #expect(model.clusters[1].status == .stale)
     #expect(model.clusters[1].snapshot == narvalSnap)
 
-    #expect(model.clusters[2].status == .error(.needsLogin))
+    #expect(model.clusters[2].status == .needsLogin)
     #expect(model.clusters[2].snapshot == nil)
 
     #expect(model.clusters[3].status == .stale)
@@ -213,6 +213,35 @@ private actor AsyncGate {
     #expect(dashboard.gpusInUse == 7)
     #expect(dashboard.menuBarText == "▶ 3  ⏸ 1")
     #expect(dashboard.recentlyEnded.map(\.job.id) == ["e1", "e2"])
+}
+
+@MainActor
+@Test func missingSharedSessionIsNormalAndHasReadableLoginGuidance() async throws {
+    let dir = makeTempDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = ClusterStore(fileURL: dir.appendingPathComponent("clusters.json"))
+    let cluster = makeCluster(name: "fir")
+    try store.save([cluster])
+    let transport = FakeTransport(probeResult: .unavailable(.needsLogin))
+    let model = MonitorModel(
+        store: store,
+        cache: SnapshotCache(directory: dir.appendingPathComponent("cache")),
+        transports: { _ in [transport] }
+    )
+
+    await model.refresh(cluster.id, .manual)
+
+    let view = try #require(model.clusters.first)
+    #expect(view.status == .needsLogin)
+    #expect(view.statusSummary(now: Date()) == "Not logged in")
+    let message = ClusterError.needsLogin.localizedDescription
+    #expect(message == "Not logged in — use Log in to authenticate with MFA")
+    #expect(!message.contains("ClusterError") && !message.contains("error 1"))
+    #expect(model.lastError[cluster.id] == nil)
+    #expect(model.dashboard.enabledCount == 1)
+    #expect(model.dashboard.liveCount == 0)
+    #expect(!model.dashboard.hasStale)
+    #expect(transport.runCount == 0)
 }
 
 @MainActor
@@ -239,7 +268,7 @@ private actor AsyncGate {
         now: { now }
     )
 
-    #expect(model.clusters[0].status == .error(.needsLogin))
+    #expect(model.clusters[0].status == .needsLogin)
 
     await model.refresh(nibi.id, .manual)
 
@@ -536,7 +565,7 @@ private actor AsyncGate {
     #expect(await tracker.maxConcurrent() == 2)
     #expect(model.clusters[0].status == .live)
     #expect(model.clusters[1].status == .live)
-    #expect(model.clusters[2].status == .error(.needsLogin))
+    #expect(model.clusters[2].status == .needsLogin)
     #expect(t3.probeCount == 0)
     #expect(model.liveCount() == 2)
 }
@@ -670,7 +699,7 @@ private actor AsyncGate {
     #expect(try store.load() == [c1, c2])
     #expect(model.clusters.map(\.config) == [c1, c2])
     #expect(model.clusters[0].status == .live)
-    #expect(model.clusters[1].status == .error(.needsLogin))
+    #expect(model.clusters[1].status == .needsLogin)
 
     await model.refresh(c2.id, .manual)
     #expect(model.lastError[c2.id] == .noAccess)
@@ -853,12 +882,12 @@ private actor AsyncGate {
     var renamedUncached = uncached
     renamedUncached.name = "fir-renamed"
     try gatedModel.setClusters([renamedUncached])
-    #expect(gatedModel.clusters[0].status == .error(.needsLogin))
+    #expect(gatedModel.clusters[0].status == .needsLogin)
 
     await gate.release()
     await refreshTask.value
 
-    #expect(gatedModel.clusters[0].status == .error(.needsLogin))
+    #expect(gatedModel.clusters[0].status == .needsLogin)
     #expect(gatedModel.clusters[0].methodInUse == nil)
     #expect(gatedModel.clusters[0].snapshot == nil)
 }
@@ -892,7 +921,7 @@ private actor AsyncGate {
     try model.setClusters([disabled])
     #expect(model.lastError[nibi.id] == nil)
     #expect(model.clusters[0].methodInUse == nil)
-    #expect(model.clusters[0].status == .error(.needsLogin))
+    #expect(model.clusters[0].status == .needsLogin)
 
     // Also verify live cluster with snapshot clears methodInUse, resets to .stale, and clears lastError on disable.
     var reenabled = disabled
@@ -948,5 +977,5 @@ private actor AsyncGate {
     await task.value
 
     #expect(model.lastError[nibi.id] == nil)
-    #expect(model.clusters[0].status == .error(.needsLogin))
+    #expect(model.clusters[0].status == .needsLogin)
 }

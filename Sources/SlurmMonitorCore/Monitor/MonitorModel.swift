@@ -125,7 +125,7 @@ public final class MonitorModel: ObservableObject {
         } else {
             let previous = preLoginStatus.removeValue(forKey: id)
             if clusters[index].status == .loggingIn {
-                let fallback: ClusterStatus = clusters[index].snapshot != nil ? .stale : .error(.needsLogin)
+                let fallback: ClusterStatus = clusters[index].snapshot != nil ? .stale : .needsLogin
                 clusters[index].status = previous ?? fallback
             }
         }
@@ -157,7 +157,7 @@ public final class MonitorModel: ObservableObject {
                     lastError.removeValue(forKey: config.id)
                     _ = bumpEpoch(for: config.id)
                     existing.methodInUse = nil
-                    let resetStatus: ClusterStatus = existing.snapshot != nil ? .stale : .error(.needsLogin)
+                    let resetStatus: ClusterStatus = existing.snapshot != nil ? .stale : .needsLogin
                     if existing.status == .loggingIn {
                         preLoginStatus[config.id] = resetStatus
                     } else {
@@ -169,7 +169,7 @@ public final class MonitorModel: ObservableObject {
                 return existing
             } else {
                 let cached = cache.load(config.id)
-                let initialStatus: ClusterStatus = cached != nil ? .stale : .error(.needsLogin)
+                let initialStatus: ClusterStatus = cached != nil ? .stale : .needsLogin
                 return ClusterView(
                     config: config,
                     status: initialStatus,
@@ -222,9 +222,17 @@ public final class MonitorModel: ObservableObject {
         error: ClusterError
     ) {
         guard let index = canCommit(id: id, epoch: epoch) else { return }
-        lastError[id] = error
         clusters[index].methodInUse = nil
-        clusters[index].status = clusters[index].snapshot != nil ? .stale : .error(error)
+        if clusters[index].snapshot != nil {
+            lastError[id] = error
+            clusters[index].status = .stale
+        } else if error == .needsLogin {
+            lastError.removeValue(forKey: id)
+            clusters[index].status = .needsLogin
+        } else {
+            lastError[id] = error
+            clusters[index].status = .error(error)
+        }
     }
 
     private func mapQueryError(_ error: Error) -> ClusterError {

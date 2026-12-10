@@ -132,7 +132,7 @@ private func makeEndedJob(
         clusters: [
             ClusterView(config: disabled, status: .stale, snapshot: disabledSnap),
             ClusterView(config: loggingIn, status: .loggingIn, snapshot: loggingInSnap),
-            ClusterView(config: errorNoSnap, status: .error(.needsLogin), snapshot: nil),
+            ClusterView(config: errorNoSnap, status: .needsLogin, snapshot: nil),
         ],
         now: now
     )
