@@ -1,102 +1,262 @@
+import CGTKDesktop
 import Foundation
 import SlurmMonitorCore
 
-extension Desktop {
-  func jobs() {
-    var count = 0
-    for view in env.model.clusters where view.config.enabled {
-      let c = view.config
-      let freshness = view.status == .live ? "live" : "cached"
-      for job in view.snapshot?.active ?? [] {
-        count += 1
-        let id = "\(c.id)/\(job.id)"
-        let badge =
-          env.resubmit.move(forClusterID: c.id, jobID: job.id).map {
-            " · " + $0.move.badgeText(side: $0.side)
-          } ?? ""
-        row(
-          2, "\(job.id) · \(job.name)",
-          "\(c.name) · \(freshness) · \(job.state.rawValue)\(badge) · \(duration(job.elapsed))\n\(job.reasonOrNodes)"
-        )
-        if env.canCancelJob(job, on: view) {
-          button(2, "Cancel job", "cancel/" + id) {
-            self.confirm("Cancel job", "Cancel job \(job.id) on \(c.name)?") {
-              guard let current = self.env.model.clusters.first(where: { $0.config.id == c.id && $0.config.enabled && $0.status == .live }),
-                let active = current.snapshot?.active.first(where: { $0.id == job.id }),
-                self.env.canCancelJob(active, on: current)
-              else { throw DesktopError("This job is no longer active on a live cluster. Refresh and select it again.") }
-              if let error = await self.env.cancelJob(active, on: current.config) { throw DesktopError(error) }
-              self.feedback = "Cancelled \(active.id) on \(current.config.name)"
-            }
-          }
+struct DesktopJobGroup: Equatable {
+  struct Job: Equatable {
+    struct Action: Equatable {
+      var title: String
+      var key: String? = nil
+    }
+
+    enum MoveMenu: Equatable {
+      case waiting(String)
+      case destinations([Action])
+    }
+
+    var key: String
+    var name: String
+    var summary: String
+    var state: JobState
+    var progress: Double?
+    var details: String
+    var actions: [Action] = []
+    var menu: MoveMenu?
+
+    private var tone: String {
+      switch state {
+      case .running, .completed: return "success"
+      case .completing: return "accent"
+      case .pending, .timeout: return "warning"
+      case .failed, .outOfMemory: return "error"
+      case .cancelled, .other: return "dim-label"
+      }
+    }
+
+    func render(in group: UnsafeMutableRawPointer) {
+      let row = sm_jobs_row(group, key, name, summary, state.shortBadgeLabel, tone, progress ?? -1, details)
+      for action in actions {
+        if let key = action.key {
+          sm_jobs_action(row, action.title, key)
+        } else {
+          sm_jobs_action(row, action.title, nil)
         }
-        if env.canOfferManualMove(job, on: view) {
-          if let hint = env.manualMoveWaitHint(job, on: view) {
-            row(2, "Move availability", hint)
+      }
+      switch menu {
+      case .waiting(let hint):
+        _ = sm_jobs_move_menu(row, hint)
+      case .destinations(let choices):
+        let popover = sm_jobs_move_menu(row, "")
+        for choice in choices {
+          if let key = choice.key {
+            sm_jobs_destination(popover, choice.title, key)
           } else {
-            for dest in env.manualMoveDestinations(from: c) {
-              if let why = dest.unavailableReason {
-                row(2, "\(dest.cluster.name) unavailable", why)
-                continue
-              }
-              button(
-                2, "Move to \(dest.cluster.name)", "move/" + id + "/" + dest.cluster.id.uuidString
-              ) {
-                self.confirm(
-                  "Move and submit",
-                  "Copy job \(job.id)'s repository to \(dest.cluster.name) with Globus and submit a job there? The original stays queued. Whichever starts first wins and the other is cancelled."
-                ) {
-                  if let error = await self.env.startManualResubmit(
-                    job: job, source: c, destination: dest.cluster)
-                  {
-                    throw DesktopError(error)
-                  }
-                  self.feedback = "Started move for job \(job.id)"
-                }
-              }
-            }
+            sm_jobs_destination(popover, choice.title, nil)
           }
         }
+      case nil:
+        break
       }
+    }
+  }
+
+  var title: String
+  var description: String
+  var jobs: [Job]
+
+  func render() {
+    guard let group = sm_jobs_group(title, description) else { return }
+    for job in jobs { job.render(in: group) }
+  }
+}
+
+extension Desktop {
+  func jobs(now: Date = Date()) -> [DesktopJobGroup] {
+    let clusters = env.model.clusters
+    var pendingMoveIDs = Set<UUID>()
+    let groups = SlurmDisplayFormatter.activeJobGroups(clusters).map { group in
+      let view = group.cluster
+      let jobs = group.jobs.map { job in
+        jobRow(job, on: view, now: now, pendingMoveIDs: &pendingMoveIDs)
+      }
+      return DesktopJobGroup(
+        title: view.config.name, description: group.headerSummary(now: now), jobs: jobs)
+    }
+    if groups.isEmpty {
+      row(2, "No running or pending jobs", SlurmDisplayFormatter.emptyJobsHint(clusters))
+    }
+    endedJobs(clusters)
+    moveHistory(pendingMoveIDs: pendingMoveIDs)
+    return groups
+  }
+
+  private func jobRow(
+    _ job: ActiveJob, on view: ClusterView, now: Date, pendingMoveIDs: inout Set<UUID>
+  ) -> DesktopJobGroup.Job {
+    let cluster = view.config
+    let key = SlurmDisplayFormatter.jobKey(clusterID: cluster.id, jobID: job.id)
+    let pending = job.state == .pending
+    let timeSummary = pending
+      ? "\(SlurmDisplayFormatter.pendingReason(for: job)) · \(SlurmDisplayFormatter.estimatedStartText(job.estimatedStart, now: now))"
+      : SlurmDisplayFormatter.timeText(elapsed: job.elapsed, limit: job.timeLimit)
+    let details = [
+      "Partition  \(job.partition.isEmpty ? "—" : job.partition)",
+      "Account  \(job.account.isEmpty ? "—" : job.account)",
+      "Nodes  \(SlurmDisplayFormatter.nodesText(for: job))",
+      "Submitted  \(SlurmDisplayFormatter.timestamp(job.submitTime))",
+      "Work dir  \(job.workDir ?? "—")",
+    ].joined(separator: "\n")
+    var summary = [
+      job.id,
+      [timeSummary, SlurmDisplayFormatter.resources(for: job)].compactMap { $0 }.joined(separator: " · "),
+    ]
+    var result = DesktopJobGroup.Job(
+      key: key, name: job.name, summary: "", state: job.state,
+      progress: pending ? nil : SlurmDisplayFormatter.progressRatio(elapsed: job.elapsed, limit: job.timeLimit),
+      details: details)
+    if let link = env.resubmit.move(forClusterID: cluster.id, jobID: job.id) {
+      let move = link.move
+      summary.append(move.badgeText(side: link.side))
+      if pending { pendingMoveIDs.insert(move.id) }
+      if ResubmitEligibility.canCancelMove(step: move.step, jobState: job.state) {
+        result.actions.append(jobAction("Cancel move", key: "cancelMove/\(key)") {
+          self.confirmCancelMove(move.id)
+        })
+      } else if move.step == .failed {
+        if env.canDismissFailedResubmitMove(move.id) {
+          result.actions.append(jobAction("Dismiss", key: "dismissMove/\(key)") {
+            self.env.dismissFailedResubmitMove(move.id)
+          })
+        } else {
+          summary.append("Can't dismiss: the copy is still queued")
+        }
+      }
+      if let warning = move.warning { summary.append(warning) }
+    }
+    if !job.state.isTerminal {
+      if env.canCancelJob(job, on: view) {
+        result.actions.append(cancelAction(job, on: cluster, key: key))
+      } else {
+        result.actions.append(.init(title: "Cancel job"))
+        if let hint = env.cancelJobHint(on: view) { summary.append("Cancel job \(hint)") }
+      }
+    }
+    if env.canOfferManualMove(job, on: view) {
+      if let hint = env.manualMoveWaitHint(job, on: view) {
+        result.menu = .waiting(hint)
+        summary.append(hint)
+      } else {
+        let choices = env.manualMoveDestinations(from: cluster).map {
+          moveDestination($0, job: job, source: cluster, key: key)
+        }
+        result.menu = .destinations(choices.isEmpty ? [.init(title: "No other clusters")] : choices)
+      }
+    }
+    result.summary = summary.joined(separator: "\n")
+    return result
+  }
+
+  private func jobAction(
+    _ title: String, key: String, _ run: @escaping Handler
+  ) -> DesktopJobGroup.Job.Action {
+    handlers[key] = run
+    return .init(title: title, key: key)
+  }
+
+  private func cancelAction(
+    _ job: ActiveJob, on cluster: ClusterConfig, key: String
+  ) -> DesktopJobGroup.Job.Action {
+    jobAction("Cancel job", key: "cancel/\(key)") {
+      self.confirm("Cancel job", "Cancel job \(job.id) on \(cluster.name)?") {
+        guard let current = self.env.model.clusters.first(where: {
+          $0.config.id == cluster.id && $0.config.enabled && $0.status == .live
+        }),
+          let active = current.snapshot?.active.first(where: { $0.id == job.id }),
+          self.env.canCancelJob(active, on: current)
+        else {
+          throw DesktopError("This job is no longer active on a live cluster. Refresh and select it again.")
+        }
+        if let error = await self.env.cancelJob(active, on: current.config) { throw DesktopError(error) }
+        self.feedback = "Cancelled \(active.id) on \(current.config.name)"
+      }
+    }
+  }
+
+  private func moveDestination(
+    _ destination: MoveDestination, job: ActiveJob, source: ClusterConfig, key: String
+  ) -> DesktopJobGroup.Job.Action {
+    guard destination.unavailableReason == nil else {
+      return .init(title: destination.displayLabel)
+    }
+    let cluster = destination.cluster
+    return jobAction(destination.displayLabel, key: "move/\(key)/\(cluster.id.uuidString)") {
+      self.confirm(
+        "Move and submit",
+        "Copy job \(job.id)'s repository to \(cluster.name) with Globus and submit a job there? The original stays queued. Whichever starts first wins and the other is cancelled."
+      ) {
+        if let error = await self.env.startManualResubmit(job: job, source: source, destination: cluster) {
+          throw DesktopError(error)
+        }
+        self.feedback = "Started move for job \(job.id)"
+      }
+    }
+  }
+
+  private func endedJobs(_ clusters: [ClusterView]) {
+    let views = clusters.filter { $0.config.enabled && $0.snapshot?.ended.isEmpty == false }
+    guard !views.isEmpty else { return }
+    row(2, "Recently ended jobs")
+    for view in views {
+      let cluster = view.config
+      let freshness = view.status == .live ? "live" : "cached"
       for job in view.snapshot?.ended ?? [] {
-        count += 1
-        let badge =
-          env.resubmit.move(forClusterID: c.id, jobID: job.id).map {
-            " · " + $0.move.badgeText(side: $0.side)
-          } ?? ""
+        let badge = env.resubmit.move(forClusterID: cluster.id, jobID: job.id).map {
+          " · " + $0.move.badgeText(side: $0.side)
+        } ?? ""
         row(
           2, "\(job.id) · \(job.name)",
-          "\(c.name) · \(freshness) · Ended · \(job.rawState ?? job.state.rawValue)\(badge) · \(duration(job.elapsed)) · Exit \(job.exitCode)"
+          "\(cluster.name) · \(freshness) · \(job.rawState ?? job.state.rawValue)\(badge) · \(duration(job.elapsed)) · Exit \(job.exitCode)"
         )
       }
     }
-    if count == 0 { row(2, "No jobs", "Job records appear after a cluster refresh.") }
-    for m in env.resubmit.moves {
-      row(
-        2, "Move \(m.originalJobID) · \(m.step.displayName)",
-        [
-          m.sourceClusterName + " → " + (m.destinationClusterName ?? "Selecting destination"),
-          m.copyJobID.map { "Copy job " + $0 }, m.lastError, m.warning, m.emailStatus,
-        ].compactMap { $0 }.joined(separator: "\n"))
-      if m.step.isCancellable {
-        button(2, "Cancel move", "cancelMove/" + m.id.uuidString) {
-          self.confirm("Cancel move", "Stop this move and clean up any queued copy?") {
-            self.env.cancelResubmitMove(m.id)
-          }
-        }
-      }
-      if env.canDismissFailedResubmitMove(m.id) {
-        button(2, "Dismiss failed move", "dismissMove/" + m.id.uuidString) {
-          self.env.dismissFailedResubmitMove(m.id)
-        }
-      }
+  }
+
+  private func confirmCancelMove(_ id: UUID) {
+    confirm("Cancel move", "Stop this move and clean up any queued copy?") {
+      self.env.cancelResubmitMove(id)
     }
+  }
+
+  private func moveHistory(pendingMoveIDs: Set<UUID>) {
+    guard !env.resubmit.moves.isEmpty else { return }
+    row(2, "Resubmission history")
     if env.hasFinishedResubmitMoves {
       button(2, "Clear finished move history", "clearMoves") {
         self.env.clearFinishedResubmitMoves()
       }
     }
+    for move in env.resubmit.moves {
+      row(
+        2, "Move \(move.originalJobID) · \(move.step.displayName)",
+        [
+          move.sourceClusterName + " → " + (move.destinationClusterName ?? "Selecting destination"),
+          move.copyJobID.map { "Copy job " + $0 }, move.lastError, move.warning, move.emailStatus,
+        ].compactMap { $0 }.joined(separator: "\n"))
+      if ResubmitEligibility.canCancelMove(
+        step: move.step, jobState: pendingMoveIDs.contains(move.id) ? .pending : nil
+      ) {
+        button(2, "Cancel move", "cancelMove/" + move.id.uuidString) {
+          self.confirmCancelMove(move.id)
+        }
+      }
+      if env.canDismissFailedResubmitMove(move.id) {
+        button(2, "Dismiss failed move", "dismissMove/" + move.id.uuidString) {
+          self.env.dismissFailedResubmitMove(move.id)
+        }
+      }
+    }
   }
+
   private func duration(_ seconds: TimeInterval?) -> String {
     guard let seconds, seconds.isFinite, seconds >= 0, seconds < Double(Int.max) else {
       return "Duration unknown"

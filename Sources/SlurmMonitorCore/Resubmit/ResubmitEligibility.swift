@@ -13,6 +13,10 @@ public struct EligibleJob: Equatable, Sendable {
 public struct MoveDestination: Equatable, Sendable {
     public var cluster: ClusterConfig
     public var unavailableReason: String?
+
+    public var displayLabel: String {
+        unavailableReason.map { "\(cluster.name) — \($0)" } ?? cluster.name
+    }
 }
 
 /// Decides which pending jobs may start a cross-cluster move.
@@ -60,6 +64,10 @@ public enum ResubmitEligibility {
     /// `true` when the Jobs-tab **Cancel job** control may run `scancel` (cluster live, job not finished).
     public static func canCancelJob(state: JobState, clusterStatus: ClusterStatus) -> Bool {
         !state.isTerminal && clusterStatus == .live
+    }
+
+    public static func canCancelMove(step: ResubmitStep, jobState: JobState?) -> Bool {
+        step.isCancellable && (step != .racing || jobState == .pending)
     }
 
     /// `true` when a job is held for a cluster-local predecessor (`squeue` reason, `--dependency`/`-d`, or scontrol).

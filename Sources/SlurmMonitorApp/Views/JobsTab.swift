@@ -21,7 +21,7 @@ struct JobsTab: View {
     }
 
     var body: some View {
-        let clusterGroups = enabledClustersWithJobs()
+        let clusterGroups = SlurmDisplayFormatter.activeJobGroups(env.model.clusters)
 
         VStack(alignment: .leading, spacing: 10) {
             if env.hasFinishedResubmitMoves {
@@ -34,38 +34,28 @@ struct JobsTab: View {
                 emptyStateCard
             } else {
                 ForEach(clusterGroups, id: \.cluster.config.id) { group in
-                    clusterGroupCard(view: group.cluster, jobs: group.jobs)
+                    clusterGroupCard(group)
                 }
             }
         }
     }
 
     private var emptyStateCard: some View {
-        let nonLiveCount = env.staleOrErrorEnabledClusterIDs.count
-        return Card {
+        Card {
             VStack(alignment: .leading, spacing: 4) {
                 Text("No running or pending jobs")
                     .font(.callout.weight(.medium))
-                if nonLiveCount > 0 {
-                    Text("\(nonLiveCount) cluster(s) are not live yet — check Clusters to log in.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
-                    Text("Active and queued Slurm jobs will appear here after refresh.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+                Text(SlurmDisplayFormatter.emptyJobsHint(env.model.clusters))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
     }
 
-    private func clusterGroupCard(view: ClusterView, jobs: [ActiveJob]) -> some View {
-        let trailing: String = {
-            if view.status == .stale, let fetchedAt = view.snapshot?.fetchedAt {
-                return "\(jobs.count) · cached \(Dashboard.ageText(now.timeIntervalSince(fetchedAt)))"
-            }
-            return "\(jobs.count) job\(jobs.count == 1 ? "" : "s")"
-        }()
+    private func clusterGroupCard(_ group: SlurmDisplayFormatter.JobGroup) -> some View {
+        let view = group.cluster
+        let jobs = group.jobs
+        let trailing = group.headerSummary(now: now)
 
         return Card(nil, trailing: nil) {
             VStack(alignment: .leading, spacing: 8) {
@@ -94,7 +84,7 @@ struct JobsTab: View {
 
     private func jobRow(view: ClusterView, job: ActiveJob) -> some View {
         let cluster = view.config
-        let key = "\(cluster.id.uuidString)-\(job.id)"
+        let key = SlurmDisplayFormatter.jobKey(clusterID: cluster.id, jobID: job.id)
         let isExpanded = expandedJobKeys.contains(key)
 
         return VStack(alignment: .leading, spacing: 6) {
@@ -184,7 +174,7 @@ struct JobsTab: View {
     }
 
     private func resubmitRow(_ move: ResubmitMove, side: ResubmitSide, jobState: JobState) -> some View {
-        let canCancel = move.step.isCancellable && (move.step != .racing || jobState == .pending)
+        let canCancel = ResubmitEligibility.canCancelMove(step: move.step, jobState: jobState)
         return VStack(alignment: .leading, spacing: 2) {
             resubmitLine(move.badgeText(side: side), color: move.step == .failed ? .red : .secondary) {
                 if canCancel {
@@ -253,7 +243,7 @@ struct JobsTab: View {
             } else {
                 Menu {
                     ForEach(destinations, id: \.cluster.id) { destination in
-                        Button(destination.unavailableReason.map { "\(destination.cluster.name) — \($0)" } ?? destination.cluster.name) {
+                        Button(destination.displayLabel) {
                             moveErrors[key] = nil
                             confirmingMove = ManualMoveChoice(key: key, destination: destination.cluster)
                         }
@@ -336,9 +326,8 @@ struct JobsTab: View {
     }
 
     private func pendingMeta(for job: ActiveJob) -> some View {
-        let reason = job.reasonOrNodes.trimmingCharacters(in: .whitespacesAndNewlines)
-        return HStack(spacing: 6) {
-            Text(reason.isEmpty ? "Pending" : reason)
+        HStack(spacing: 6) {
+            Text(SlurmDisplayFormatter.pendingReason(for: job))
                 .font(.caption2)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
@@ -353,7 +342,7 @@ struct JobsTab: View {
         VStack(alignment: .leading, spacing: 4) {
             detailRow("Partition", job.partition.isEmpty ? "—" : job.partition)
             detailRow("Account", job.account.isEmpty ? "—" : job.account)
-            detailRow("Nodes", nodesText(for: job))
+            detailRow("Nodes", SlurmDisplayFormatter.nodesText(for: job))
             detailRow("Submitted", SlurmDisplayFormatter.timestamp(job.submitTime))
             detailRow("Work dir", job.workDir ?? "—", selectable: true)
         }
@@ -384,51 +373,6 @@ struct JobsTab: View {
                     .lineLimit(2)
             }
             Spacer(minLength: 0)
-        }
-    }
-
-    private func nodesText(for job: ActiveJob) -> String {
-        let countText = job.nodes.map(String.init)
-        let nodeList = job.reasonOrNodes.trimmingCharacters(in: .whitespacesAndNewlines)
-        if job.state != .pending, !nodeList.isEmpty {
-            if let countText {
-                return "\(countText) (\(nodeList))"
-            }
-            return nodeList
-        }
-        return countText ?? "—"
-    }
-
-    private func enabledClustersWithJobs() -> [(cluster: ClusterView, jobs: [ActiveJob])] {
-        env.model.clusters
-            .filter(\.config.enabled)
-            .compactMap { view in
-                guard let active = view.snapshot?.active, !active.isEmpty else {
-                    return nil
-                }
-                return (view, sortedJobs(active))
-            }
-    }
-
-    private func sortedJobs(_ jobs: [ActiveJob]) -> [ActiveJob] {
-        jobs.sorted { lhs, rhs in
-            let lhsRank = stateSortRank(lhs.state)
-            let rhsRank = stateSortRank(rhs.state)
-            if lhsRank != rhsRank {
-                return lhsRank < rhsRank
-            }
-            return lhs.id.localizedStandardCompare(rhs.id) == .orderedAscending
-        }
-    }
-
-    private func stateSortRank(_ state: JobState) -> Int {
-        switch state {
-        case .running, .completing:
-            return 0
-        case .pending:
-            return 1
-        default:
-            return 2
         }
     }
 }
