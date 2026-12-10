@@ -1169,7 +1169,7 @@ final class AppEnvironment: ObservableObject {
             )
         }
 
-        await transport.stopStaleMaster()
+        await transport.removeStaleControlSocket()
         guard !Task.isCancelled, loginGeneration == generation else { return false }
 
         let controller = LoginSessionController(
