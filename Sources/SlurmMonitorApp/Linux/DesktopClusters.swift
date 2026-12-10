@@ -69,11 +69,13 @@ extension Desktop {
     for view in env.model.clusters {
       let c = view.config
       let id = c.id.uuidString
-      let status = c.enabled ? String(describing: env.effectiveStatus(for: view)) : "Disabled"
-      row(
-        1, c.name,
-        "\(c.username)@\(c.host) · \(status)\n"
-          + (env.effectiveError(for: view)?.localizedDescription ?? ""))
+      let status = env.effectiveStatus(for: view)
+      let summary = status == .needsLogin && c.enabled
+        ? ClusterError.needsLogin.localizedDescription
+        : view.statusSummary(effectiveStatus: status, now: Date())
+      let hint = status == .needsLogin ? nil : env.effectiveError(for: view)?.hint
+      let detail = ["\(c.username)@\(c.host) · \(summary)", hint].compactMap { $0 }.joined(separator: "\n")
+      row(1, c.name, detail)
       button(1, "Edit", "edit/" + id) { self.edit(c) }
       button(1, c.enabled ? "Disable" : "Enable", "toggle/" + id) {
         var list = self.configs

@@ -47,7 +47,7 @@ import Testing
 }
 
 @Test func clusterErrorHintsAndCodable() throws {
-    #expect(ClusterError.needsLogin.hint == "Log in to refresh")
+    #expect(ClusterError.needsLogin.hint == "use Log in to authenticate with MFA")
     #expect(ClusterError.needsSSHKey.hint == "Upload an SSH key in CCDB")
     #expect(ClusterError.noAccess.hint == "Request access to this cluster in CCDB")
     #expect(ClusterError.unreachable.hint == "Cluster unreachable")

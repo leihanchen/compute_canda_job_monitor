@@ -240,13 +240,15 @@ struct PanelView: View {
     }
 
     private func liveCountColor(dashboard: Dashboard) -> Color {
-        if dashboard.enabledCount == 0 || dashboard.liveCount == 0 {
-            return dashboard.hasStale ? .orange : .secondary
-        }
-        if dashboard.liveCount == dashboard.enabledCount {
+        if dashboard.enabledCount > 0 && dashboard.liveCount == dashboard.enabledCount {
             return .green
         }
-        return .orange
+        let hasWarning = dashboard.hasStale || env.model.clusters.contains { view in
+            guard view.config.enabled else { return false }
+            if case .error = env.effectiveStatus(for: view) { return true }
+            return false
+        }
+        return hasWarning ? .orange : .secondary
     }
 
     private func updatedStatusText(now: Date) -> String {

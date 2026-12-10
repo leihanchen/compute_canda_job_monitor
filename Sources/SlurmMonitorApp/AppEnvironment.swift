@@ -1076,6 +1076,9 @@ final class AppEnvironment: ObservableObject {
     /// Resolves the effective display status for `view`, surfacing failed interactive login errors instead of `.needsLogin`.
     func effectiveStatus(for view: ClusterView) -> ClusterStatus {
         guard view.config.enabled else { return view.status }
+        if view.status == .needsLogin, let error = effectiveError(for: view), error != .needsLogin {
+            return .error(error)
+        }
         if case .error = view.status, let error = effectiveError(for: view) {
             return .error(error)
         }

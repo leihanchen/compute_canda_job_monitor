@@ -1,7 +1,7 @@
 import Foundation
 
 /// Classified failure modes for cluster SSH and Slurm operations.
-public enum ClusterError: Codable, Hashable, Sendable, Error {
+public enum ClusterError: Codable, Hashable, Sendable, LocalizedError {
     case needsLogin
     case needsSSHKey
     case noAccess
@@ -9,11 +9,32 @@ public enum ClusterError: Codable, Hashable, Sendable, Error {
     case mfaFailed
     case slurmFailed(String)
 
+    public var shortLabel: String {
+        switch self {
+        case .needsLogin:
+            return "Not logged in"
+        case .needsSSHKey:
+            return "needs SSH key"
+        case .noAccess:
+            return "no access"
+        case .unreachable:
+            return "unreachable"
+        case .mfaFailed:
+            return "MFA failed"
+        case .slurmFailed:
+            return "Slurm failed"
+        }
+    }
+
+    public var errorDescription: String? {
+        self == .needsLogin ? "\(shortLabel) — \(hint)" : hint
+    }
+
     /// Short user-facing remediation hint shown in the cluster list and status banner.
     public var hint: String {
         switch self {
         case .needsLogin:
-            return "Log in to refresh"
+            return "use Log in to authenticate with MFA"
         case .needsSSHKey:
             return "Upload an SSH key in CCDB"
         case .noAccess:

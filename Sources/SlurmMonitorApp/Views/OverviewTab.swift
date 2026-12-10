@@ -264,10 +264,12 @@ struct OverviewTab: View {
             return "\(running)▶ \(pending)⏸"
         case .stale:
             return SlurmDisplayFormatter.ageText(view.snapshot?.fetchedAt, now: now)
+        case .needsLogin:
+            return ClusterError.needsLogin.shortLabel
         case .loggingIn:
             return "logging in"
         case .error(let error):
-            return SlurmDisplayFormatter.errorShortLabel(for: error)
+            return error.shortLabel
         }
     }
 }

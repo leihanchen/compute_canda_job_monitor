@@ -4,6 +4,7 @@ import Foundation
 public enum ClusterStatus: Hashable, Sendable {
     case live
     case stale
+    case needsLogin
     case loggingIn
     case error(ClusterError)
 }
@@ -25,6 +26,28 @@ public struct ClusterView: Equatable, Hashable, Sendable {
         self.status = status
         self.snapshot = snapshot
         self.methodInUse = methodInUse
+    }
+
+    public func statusSummary(
+        effectiveStatus: ClusterStatus? = nil,
+        now: Date
+    ) -> String {
+        guard config.enabled else { return "disabled" }
+        switch effectiveStatus ?? status {
+        case .live:
+            return "live"
+        case .stale:
+            if let fetchedAt = snapshot?.fetchedAt {
+                return "stale · \(Dashboard.ageText(now.timeIntervalSince(fetchedAt)))"
+            }
+            return "stale"
+        case .needsLogin:
+            return ClusterError.needsLogin.shortLabel
+        case .loggingIn:
+            return "logging in…"
+        case .error(let error):
+            return error.shortLabel
+        }
     }
 }
 

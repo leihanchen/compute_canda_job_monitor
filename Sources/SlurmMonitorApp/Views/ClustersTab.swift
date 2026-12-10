@@ -77,12 +77,16 @@ struct ClustersTab: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Spacer(minLength: 4)
-                    Text(SlurmDisplayFormatter.statusSummary(for: view, effectiveStatus: effectiveStatus, now: now))
+                    Text(view.statusSummary(effectiveStatus: effectiveStatus, now: now))
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(statusTextColor(for: effectiveStatus, enabled: view.config.enabled))
                 }
 
-                if let activeError {
+                if view.config.enabled, effectiveStatus == .needsLogin {
+                    Text("Use Log in to authenticate with MFA")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else if let activeError {
                     Label(activeError.hint, systemImage: "exclamationmark.triangle")
                         .font(.caption)
                         .foregroundStyle(.orange)
@@ -152,7 +156,7 @@ struct ClustersTab: View {
             return .green
         case .stale, .loggingIn:
             return .orange
-        case .error:
+        case .needsLogin, .error:
             return .secondary
         }
     }
