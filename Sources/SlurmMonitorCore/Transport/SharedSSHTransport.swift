@@ -1,4 +1,9 @@
 import Foundation
+#if os(Linux)
+import Glibc
+#else
+import Darwin
+#endif
 
 /// Transport that reuses an existing OpenSSH `ControlMaster` socket via the app-generated SSH config.
 public struct SharedSSHTransport: ClusterTransport {
@@ -22,12 +27,7 @@ public struct SharedSSHTransport: ClusterTransport {
 
     /// Checks whether an authenticated `ControlMaster` socket is currently alive for `alias`.
     public func probe() async -> TransportState {
-        let result = await runner.run(
-            Self.sshExecutable,
-            ["-F", configPath, "-O", "check", alias],
-            stdin: nil,
-            timeout: Self.controlTimeout
-        )
+        let result = await checkMaster()
         if !result.timedOut && result.exitCode == 0 {
             return .usable
         }
@@ -48,13 +48,77 @@ public struct SharedSSHTransport: ClusterTransport {
         throw ClusterErrorClassifier.classify(result)
     }
 
-    /// Frees a stale master socket with `-O stop` (never `-O exit`, preserving existing Terminal sessions).
-    public func stopStaleMaster() async {
-        _ = await runner.run(
+    /// Clears an orphaned socket before starting an interactive master.
+    public func removeStaleControlSocket() async {
+        let config = await runner.run(
             Self.sshExecutable,
-            ["-F", configPath, "-O", "stop", alias],
+            ["-F", configPath, "-G", alias],
             stdin: nil,
             timeout: Self.controlTimeout
         )
+        let key = "controlpath "
+        guard !Task.isCancelled, !config.timedOut, config.exitCode == 0,
+              let line = config.stdout.split(whereSeparator: \.isNewline).first(where: { $0.hasPrefix(key) })
+        else { return }
+        let path = String(line.dropFirst(key.count))
+        guard path.hasPrefix("/"), let original = Self.fileStatus(path, type: mode_t(S_IFSOCK)) else {
+            return
+        }
+
+        let result = await checkMaster()
+        // A failed check can also mean a busy master, a config error, or denied access.
+        let refused = "Control socket connect(\(path)): \(String(cString: strerror(ECONNREFUSED)))"
+        guard !Task.isCancelled, !result.timedOut, result.exitCode != 0,
+              result.stderr.split(whereSeparator: \.isNewline).contains(where: { $0 == refused }),
+              Self.unlinkIfSameFile(path, original: original, type: mode_t(S_IFSOCK))
+        else { return }
+
+        NSLog("Removed stale SSH control socket: %@", path)
+        Self.removeDeadHolder(path + ".holder")
+    }
+
+    private func checkMaster() async -> CommandResult {
+        await runner.run(
+            Self.sshExecutable,
+            ["-F", configPath, "-O", "check", alias],
+            stdin: nil,
+            timeout: Self.controlTimeout
+        )
+    }
+
+    private static func fileStatus(_ path: String, type: mode_t) -> stat? {
+        var status = stat()
+        guard lstat(path, &status) == 0, status.st_mode & mode_t(S_IFMT) == type else {
+            return nil
+        }
+        return status
+    }
+
+    private static func unlinkIfSameFile(_ path: String, original: stat, type: mode_t) -> Bool {
+        guard let current = fileStatus(path, type: type),
+              current.st_dev == original.st_dev, current.st_ino == original.st_ino else {
+            return false
+        }
+        return unlink(path) == 0
+    }
+
+    private static func removeDeadHolder(_ path: String) {
+        let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return }
+        defer { close(fd) }
+        var status = stat()
+        guard fstat(fd, &status) == 0, status.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else {
+            return
+        }
+
+        var buffer = [UInt8](repeating: 0, count: 64)
+        let count = buffer.withUnsafeMutableBytes { read(fd, $0.baseAddress, $0.count) }
+        guard count > 0, count < buffer.count, count == status.st_size,
+              let text = String(bytes: buffer.prefix(count), encoding: .utf8),
+              let pid = pid_t(text.trimmingCharacters(in: .whitespacesAndNewlines)), pid > 0,
+              kill(pid, 0) == -1, errno == ESRCH,
+              unlinkIfSameFile(path, original: status, type: mode_t(S_IFREG))
+        else { return }
+        NSLog("Removed stale SSH control socket holder: %@", path)
     }
 }
