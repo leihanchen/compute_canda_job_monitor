@@ -151,7 +151,7 @@ struct TimeBar: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            if let ratio = progressRatio {
+            if let ratio = SlurmDisplayFormatter.progressRatio(elapsed: elapsed, limit: limit) {
                 GeometryReader { proxy in
                     ZStack(alignment: .leading) {
                         Capsule(style: .continuous)
@@ -164,28 +164,10 @@ struct TimeBar: View {
                 .frame(width: 58, height: 5)
             }
 
-            Text(timeText)
+            Text(SlurmDisplayFormatter.timeText(elapsed: elapsed, limit: limit))
                 .font(.caption2.monospacedDigit())
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
-        }
-    }
-
-    private var progressRatio: Double? {
-        guard let elapsed, let limit, limit > 0 else { return nil }
-        return min(1.0, max(0.0, elapsed / limit))
-    }
-
-    private var timeText: String {
-        switch (elapsed, limit) {
-        case let (e?, l?):
-            return "\(SlurmDisplayFormatter.compactDuration(e))/\(SlurmDisplayFormatter.compactDuration(l))"
-        case let (e?, nil):
-            return "\(SlurmDisplayFormatter.compactDuration(e))/—"
-        case let (nil, l?):
-            return "—/\(SlurmDisplayFormatter.compactDuration(l))"
-        case (nil, nil):
-            return "—"
         }
     }
 
@@ -196,65 +178,7 @@ struct TimeBar: View {
     }
 }
 
-/// Shared formatting helpers for Slurm durations, timestamps, resources, and cluster status text.
-enum SlurmDisplayFormatter {
-    static func compactDuration(_ seconds: TimeInterval) -> String {
-        let clamped = seconds.isFinite ? max(0, Int(seconds)) : 0
-        if clamped < 60 {
-            return "\(clamped)s"
-        }
-        if clamped < 3_600 {
-            return "\(clamped / 60)m"
-        }
-        if clamped <= 86_400 {
-            let hours = clamped / 3_600
-            let mins = (clamped % 3_600) / 60
-            if hours < 10 && mins > 0 {
-                return "\(hours)h\(mins)m"
-            }
-            return "\(hours)h"
-        }
-        let days = clamped / 86_400
-        let remHours = (clamped % 86_400) / 3_600
-        return remHours > 0 ? "\(days)d\(remHours)h" : "\(days)d"
-    }
-
-    static func estimatedStartText(_ date: Date?, now: Date) -> String {
-        guard let date else { return "~starts —" }
-        let delta = date.timeIntervalSince(now)
-        if delta <= 0 {
-            return "~starts soon"
-        }
-        if delta < 60 {
-            return "~starts <1m"
-        }
-        return "~starts \(compactDuration(delta))"
-    }
-
-    static func ageText(_ date: Date?, now: Date) -> String {
-        guard let date else { return "—" }
-        return Dashboard.ageText(now.timeIntervalSince(date))
-    }
-
-    static func timestamp(_ date: Date?) -> String {
-        guard let date else { return "—" }
-        return date.formatted(date: .abbreviated, time: .shortened)
-    }
-
-    static func resources(for job: ActiveJob) -> String? {
-        var parts: [String] = []
-        if let gpus = job.gpus, gpus > 0 {
-            parts.append("\(gpus)×GPU")
-        }
-        if let cpus = job.cpus {
-            parts.append("\(cpus) CPU")
-        }
-        if let memory = job.memory, !memory.isEmpty {
-            parts.append(memory)
-        }
-        return parts.isEmpty ? nil : parts.joined(separator: " · ")
-    }
-
+extension SlurmDisplayFormatter {
     static func endedSummary(for job: EndedJob) -> (symbol: String, label: String, color: Color) {
         switch job.state {
         case .completed:
@@ -305,29 +229,6 @@ extension JobState {
             return "Cancelled"
         case .other:
             return "Other"
-        }
-    }
-
-    var shortBadgeLabel: String {
-        switch self {
-        case .running:
-            return "RUN"
-        case .pending:
-            return "PEND"
-        case .completing:
-            return "FIN"
-        case .completed:
-            return "DONE"
-        case .failed:
-            return "FAIL"
-        case .timeout:
-            return "TIME"
-        case .outOfMemory:
-            return "OOM"
-        case .cancelled:
-            return "CANC"
-        case .other:
-            return "OTHER"
         }
     }
 }

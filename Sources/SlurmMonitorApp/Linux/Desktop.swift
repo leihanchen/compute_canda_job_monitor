@@ -8,7 +8,20 @@ private struct SmokeRunner: CommandRunner {
   func run(_ executable: String, _ args: [String], stdin: String?, timeout: TimeInterval) async
     -> CommandResult
   {
-    CommandResult(exitCode: 1, stdout: "", stderr: "Isolated GTK fixture", timedOut: false)
+    let cluster = args.contains("smon-tamia") ? "tamia" : args.contains("smon-narval") ? "narval" : nil
+    if let cluster {
+      if args.contains("check") {
+        return CommandResult(exitCode: 0, stdout: "", stderr: "", timedOut: false)
+      }
+      if stdin == SlurmQuery.remoteScript {
+        let jobs = cluster == "tamia"
+          ? "815_[1]|Queued training|PENDING|gpu|test|0:00|1:00:00|2|8|32G|gpu:2|(Priority)|2020-01-01T00:00:00|N/A|/fixture/work"
+          : "901|Running training|RUNNING|gpu|test|0:30:00|1:00:00|1|4|16G|gpu:1|node1|2020-01-01T00:00:00|2020-01-01T01:00:00|/fixture/work"
+        let output = "@@ACTIVE\n\(jobs)\n@@START\n@@COMMENT\n@@ENDED\n@@DONE\n"
+        return CommandResult(exitCode: 0, stdout: output, stderr: "", timedOut: false)
+      }
+    }
+    return CommandResult(exitCode: 1, stdout: "", stderr: "Isolated GTK fixture", timedOut: false)
   }
 }
 
@@ -66,6 +79,7 @@ final class Desktop {
   private var deferredForms: [() -> Void] = []
   private var presentedAlertID: UUID?
   private var previous = [[DesktopRow]]()
+  private var previousJobGroups: [DesktopJobGroup] = []
   private var subscriptions = Set<AnyCancellable>()
   private var loginSubscription: AnyCancellable?
   private weak var observedLogin: LoginSessionController?
@@ -113,6 +127,7 @@ final class Desktop {
         if desktop.fixture == nil { desktop.env.bootstrap() }
         desktop.render()
         if let fixture = desktop.fixture {
+          try await desktop.exerciseJobsSmoke()
           let identity = fixture.appendingPathComponent("fixture-key")
           try Data().write(to: identity)
           desktop.selectedIdentity = identity
@@ -173,6 +188,22 @@ final class Desktop {
       self.message("Action failed", self.feedback)
     }
     self.schedule()
+  }
+
+  private func exerciseJobsSmoke() async throws {
+    let tamia = ClusterConfig(name: "tamia", host: "tamia.invalid", username: "fixture")
+    let narval = ClusterConfig(name: "narval", host: "narval.invalid", username: "fixture")
+    try env.model.setClusters([tamia, narval])
+    await env.model.refreshAll(.manual)
+    render()
+    let key = SlurmDisplayFormatter.jobKey(clusterID: tamia.id, jobID: "815_[1]")
+    onGTK { sm_smoke_jobs(key, 0) }
+    // Rebuild the page with the same job identity and different controls, then restore live.
+    env.model.setLoggingIn(tamia.id, true)
+    render()
+    env.model.setLoggingIn(tamia.id, false)
+    render()
+    onGTK { sm_smoke_jobs(key, 1) }
   }
 
   func observe(_ session: LoginSessionController?) {
@@ -255,7 +286,7 @@ final class Desktop {
     if !feedback.isEmpty { row(0, "Activity", feedback) }
     button(0, "Quit Slurm Monitor", "quit") { onGTK { sm_quit() } }
     clusters()
-    jobs()
+    let jobGroups = jobs()
     debug()
     settings()
     login()
@@ -267,10 +298,16 @@ final class Desktop {
       }
     }
     for (index, rows) in pages.enumerated()
-    where previous.indices.contains(index) == false || previous[index] != rows {
+    where previous.indices.contains(index) == false || previous[index] != rows
+      || (index == 2 && previousJobGroups != jobGroups) {
       onGTK {
         let p = Int32(index)
-        sm_reset(p)
+        if index == 2 {
+          sm_jobs_begin()
+          for group in jobGroups { group.render() }
+        } else {
+          sm_reset(p)
+        }
         for row in rows {
           sm_row(p, row.title, row.detail)
           for b in row.buttons { sm_button(p, b.title, b.key) }
@@ -282,6 +319,7 @@ final class Desktop {
       onGTK { sm_smoke_complete() }
     }
     previous = pages
+    previousJobGroups = jobGroups
     onGTK { sm_status(counts + (d.hasStale ? " · cached" : ""), d.hasStale ? 1 : 0) }
   }
 }

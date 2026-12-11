@@ -9,9 +9,10 @@ static GtkWindow *window, *form;
 static GtkStack *dashboard_stack;
 static GtkBox *pages[5], *row_buttons[5], *fields;
 static GPtrArray *entries;
+static GHashTable *job_rows, *expanded_jobs;
 static char *form_action;
 static SMEvent emit;
-static gboolean hidden, testing, smoked;
+static gboolean hidden, testing, smoked, jobs_smoked;
 static const char *titles[] = {"Overview","Clusters","Jobs","Debug","Settings"};
 
 typedef struct { void (*run)(void *); void *context; } Idle;
@@ -69,13 +70,123 @@ void sm_row(int page, const char *heading, const char *detail) {
     gtk_box_append(pages[page], GTK_WIDGET(box));
 }
 static void clicked(GtkButton *b, gpointer data) { emit(data, NULL, 0); }
-void sm_button(int page, const char *text, const char *action) {
-    GtkWidget *b = gtk_button_new_with_label(text);
-    gtk_widget_set_halign(b, GTK_ALIGN_START);
-    g_object_set_data_full(G_OBJECT(b), "action", g_strdup(action), g_free);
-    g_signal_connect(b,"clicked",G_CALLBACK(clicked),g_object_get_data(G_OBJECT(b),"action"));
-    gtk_box_append(row_buttons[page], b);
+static GtkWidget *action_button(const char *text, const char *action) {
+    GtkWidget *button = gtk_button_new_with_label(text);
+    if (action) {
+        g_object_set_data_full(G_OBJECT(button), "action", g_strdup(action), g_free);
+        g_signal_connect(button, "clicked", G_CALLBACK(clicked),
+            g_object_get_data(G_OBJECT(button), "action"));
+    } else {
+        gtk_widget_set_sensitive(button, FALSE);
+    }
+    return button;
 }
+
+void sm_button(int page, const char *text, const char *action) {
+    GtkWidget *button = action_button(text, action);
+    gtk_widget_set_halign(button, GTK_ALIGN_START);
+    gtk_box_append(row_buttons[page], button);
+}
+
+void sm_jobs_begin(void) {
+    g_clear_pointer(&expanded_jobs, g_hash_table_unref);
+    expanded_jobs = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    if (job_rows) {
+        GHashTableIter iter;
+        gpointer key, row;
+        g_hash_table_iter_init(&iter, job_rows);
+        while (g_hash_table_iter_next(&iter, &key, &row)) {
+            if (adw_expander_row_get_expanded(ADW_EXPANDER_ROW(row)))
+                g_hash_table_add(expanded_jobs, g_strdup(key));
+        }
+        g_hash_table_remove_all(job_rows);
+    } else {
+        job_rows = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    }
+    sm_reset(2);
+}
+
+void *sm_jobs_group(const char *title, const char *description) {
+    GtkWidget *group = adw_preferences_group_new();
+    adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(group), title);
+    adw_preferences_group_set_description(ADW_PREFERENCES_GROUP(group), description);
+    gtk_box_append(pages[2], group);
+    return group;
+}
+
+void *sm_jobs_row(void *group, const char *key, const char *title,
+        const char *summary, const char *badge, const char *tone, double progress,
+        const char *details) {
+    GtkWidget *row = adw_expander_row_new();
+    AdwExpanderRow *expander = ADW_EXPANDER_ROW(row);
+    adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(row), FALSE);
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), title);
+    adw_expander_row_set_subtitle(expander, summary);
+    adw_expander_row_set_title_lines(expander, 1);
+    adw_expander_row_set_subtitle_lines(expander, 0);
+
+    GtkWidget *state = label(badge, "job-state-pill");
+    gtk_label_set_selectable(GTK_LABEL(state), FALSE);
+    gtk_widget_add_css_class(state, tone);
+    gtk_widget_set_valign(state, GTK_ALIGN_CENTER);
+    adw_expander_row_add_prefix(expander, state);
+
+    if (progress >= 0) {
+        GtkWidget *bar = gtk_progress_bar_new();
+        gtk_widget_set_size_request(bar, 55, -1);
+        gtk_widget_set_valign(bar, GTK_ALIGN_CENTER);
+        gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(bar), progress);
+        adw_expander_row_add_suffix(expander, bar);
+    }
+
+    GtkWidget *actions = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+    gtk_widget_set_valign(actions, GTK_ALIGN_CENTER);
+    adw_expander_row_add_suffix(expander, actions);
+    g_object_set_data(G_OBJECT(row), "job-actions", actions);
+
+    GtkWidget *detail_row = gtk_list_box_row_new();
+    gtk_list_box_row_set_activatable(GTK_LIST_BOX_ROW(detail_row), FALSE);
+    gtk_list_box_row_set_selectable(GTK_LIST_BOX_ROW(detail_row), FALSE);
+    GtkWidget *detail = label(details, NULL);
+    margins(detail, 12);
+    gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(detail_row), detail);
+    adw_expander_row_add_row(expander, detail_row);
+    adw_expander_row_set_expanded(expander, g_hash_table_contains(expanded_jobs, key));
+    adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), row);
+    g_hash_table_insert(job_rows, g_strdup(key), row);
+    return row;
+}
+
+void sm_jobs_action(void *row, const char *title, const char *action) {
+    GtkBox *actions = g_object_get_data(G_OBJECT(row), "job-actions");
+    gtk_box_append(actions, action_button(title, action));
+}
+
+void *sm_jobs_move_menu(void *row, const char *hint) {
+    GtkWidget *button = gtk_menu_button_new();
+    gtk_menu_button_set_label(GTK_MENU_BUTTON(button), "Move to…");
+    GtkBox *actions = g_object_get_data(G_OBJECT(row), "job-actions");
+    gtk_box_append(actions, button);
+    if (*hint) {
+        gtk_widget_set_sensitive(button, FALSE);
+        gtk_widget_set_tooltip_text(button, hint);
+        return NULL;
+    }
+    GtkWidget *popover = gtk_popover_new();
+    GtkWidget *choices = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+    margins(choices, 6);
+    gtk_popover_set_child(GTK_POPOVER(popover), choices);
+    gtk_menu_button_set_popover(GTK_MENU_BUTTON(button), popover);
+    return popover;
+}
+
+void sm_jobs_destination(void *menu, const char *title, const char *action) {
+    GtkWidget *button = action_button(title, action);
+    if (action)
+        g_signal_connect_swapped(button, "clicked", G_CALLBACK(gtk_popover_popdown), menu);
+    gtk_box_append(GTK_BOX(gtk_popover_get_child(GTK_POPOVER(menu))), button);
+}
+
 void sm_close_form(void) {
     if (form) gtk_window_destroy(form);
     form = NULL;
@@ -206,10 +317,34 @@ void sm_notify(const char *title,const char *body,const char *session,int prompt
     g_application_send_notification(G_APPLICATION(app), *session ? session : NULL,n);
     g_object_unref(n);
 }
+void sm_smoke_jobs(const char *key, int verify) {
+    GtkWidget *first = gtk_widget_get_first_child(GTK_WIDGET(pages[2]));
+    if (!first || !ADW_IS_PREFERENCES_GROUP(first) || g_hash_table_size(job_rows) != 2) return;
+    AdwExpanderRow *row = g_hash_table_lookup(job_rows, key);
+    if (!row) return;
+    if (!verify) {
+        adw_expander_row_set_expanded(row, TRUE);
+        return;
+    }
+    if (!adw_expander_row_get_expanded(row)) return;
+    GtkWidget *actions = g_object_get_data(G_OBJECT(row), "job-actions");
+    for (GtkWidget *action = gtk_widget_get_first_child(actions); action;
+            action = gtk_widget_get_next_sibling(action)) {
+        if (!GTK_IS_MENU_BUTTON(action)) continue;
+        GtkPopover *popover = gtk_menu_button_get_popover(GTK_MENU_BUTTON(action));
+        if (!popover) continue;
+        GtkWidget *choices = gtk_popover_get_child(popover);
+        GtkWidget *choice = gtk_widget_get_first_child(choices);
+        jobs_smoked = GTK_IS_BUTTON(choice) && !gtk_widget_get_sensitive(choice) &&
+            g_strcmp0(gtk_button_get_label(GTK_BUTTON(choice)),
+                "narval — no Globus collection configured") == 0;
+    }
+}
+
 static gboolean timeout_smoke(gpointer unused) { sm_quit(); return G_SOURCE_REMOVE; }
 void sm_smoke_complete(void) {
     // The unrelated result queued during login is presented after the credential prompt closes.
-    smoked = form && g_strcmp0(gtk_window_get_title(form),"Synthetic async result") == 0 &&
+    smoked = jobs_smoked && form && g_strcmp0(gtk_window_get_title(form),"Synthetic async result") == 0 &&
         window && gtk_widget_get_realized(GTK_WIDGET(window)) &&
         gtk_widget_get_first_child(GTK_WIDGET(pages[0])) != NULL;
     for (int i=1;i<5;i++) smoked = smoked && gtk_widget_get_first_child(GTK_WIDGET(pages[i])) != NULL;
@@ -222,6 +357,13 @@ static void activate(GApplication *application,gpointer unused) {
     gtk_window_set_default_size(window,800,600);
     gtk_window_set_hide_on_close(window,TRUE);
     g_application_hold(application);
+    GtkCssProvider *job_style = gtk_css_provider_new();
+    gtk_css_provider_load_from_string(job_style,
+        ".job-state-pill { border-radius: 999px; padding: 3px 7px; "
+        "font-weight: bold; background-color: alpha(currentColor, 0.13); }");
+    gtk_style_context_add_provider_for_display(gtk_widget_get_display(GTK_WIDGET(window)),
+        GTK_STYLE_PROVIDER(job_style), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    g_object_unref(job_style);
     GtkWidget *layout = gtk_box_new(GTK_ORIENTATION_VERTICAL,0);
     adw_application_window_set_content(ADW_APPLICATION_WINDOW(window),layout);
     GtkWidget *header = adw_header_bar_new();
@@ -258,5 +400,7 @@ int sm_run(int background,int smoke,SMEvent callback) {
     sm_close_form();
     window = NULL;
     g_clear_object(&app);
+    g_clear_pointer(&job_rows, g_hash_table_unref);
+    g_clear_pointer(&expanded_jobs, g_hash_table_unref);
     return testing && !smoked ? 1 : rc;
 }
