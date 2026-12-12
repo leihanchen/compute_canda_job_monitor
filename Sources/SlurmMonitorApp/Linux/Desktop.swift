@@ -197,13 +197,14 @@ final class Desktop {
     await env.model.refreshAll(.manual)
     render()
     let key = SlurmDisplayFormatter.jobKey(clusterID: tamia.id, jobID: "815_[1]")
-    onGTK { sm_smoke_jobs(key, 0) }
+    let runningKey = SlurmDisplayFormatter.jobKey(clusterID: narval.id, jobID: "901")
+    onGTK { sm_smoke_jobs(key, runningKey, 0) }
     // Rebuild the page with the same job identity and different controls, then restore live.
     env.model.setLoggingIn(tamia.id, true)
     render()
     env.model.setLoggingIn(tamia.id, false)
     render()
-    onGTK { sm_smoke_jobs(key, 1) }
+    onGTK { sm_smoke_jobs(key, runningKey, 1) }
   }
 
   func observe(_ session: LoginSessionController?) {

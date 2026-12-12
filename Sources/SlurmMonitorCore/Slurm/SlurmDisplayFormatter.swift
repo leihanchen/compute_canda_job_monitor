@@ -77,6 +77,31 @@ public enum SlurmDisplayFormatter {
         }
     }
 
+    public struct RunningTiming {
+        public let startTime: String
+        public let summary: String
+    }
+
+    /// Timing from the latest Slurm snapshot. Pending start estimates are displayed separately.
+    public static func runningTiming(for job: ActiveJob) -> RunningTiming? {
+        guard job.state == .running else { return nil }
+
+        let running = job.elapsed.flatMap(timingSeconds)
+        let limit = job.timeLimit.flatMap(timingSeconds)
+        let remaining = running.flatMap { elapsed in limit.map { max(0, $0 - elapsed) } }
+        let runningText = running.map(compactDuration) ?? "—"
+        let remainingText = remaining.map(compactDuration) ?? "—"
+        return RunningTiming(
+            startTime: timestamp(job.startTime),
+            summary: "Running time: \(runningText) · Remaining time: \(remainingText)"
+        )
+    }
+
+    private static func timingSeconds(_ seconds: TimeInterval) -> TimeInterval? {
+        guard seconds >= 0, seconds < Double(Int.max) else { return nil }
+        return seconds
+    }
+
     public static func nodesText(for job: ActiveJob) -> String {
         let countText = job.nodes.map(String.init)
         let nodeList = job.reasonOrNodes.trimmingCharacters(in: .whitespacesAndNewlines)

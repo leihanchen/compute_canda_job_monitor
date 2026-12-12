@@ -86,6 +86,7 @@ struct JobsTab: View {
         let cluster = view.config
         let key = SlurmDisplayFormatter.jobKey(clusterID: cluster.id, jobID: job.id)
         let isExpanded = expandedJobKeys.contains(key)
+        let timing = SlurmDisplayFormatter.runningTiming(for: job)
 
         return VStack(alignment: .leading, spacing: 6) {
             Button {
@@ -117,7 +118,8 @@ struct JobsTab: View {
                         if job.state == .pending {
                             pendingMeta(for: job)
                         } else {
-                            TimeBar(elapsed: job.elapsed, limit: job.timeLimit)
+                            TimeBar(elapsed: job.elapsed, limit: job.timeLimit, summary: timing?.summary)
+                                .layoutPriority(timing == nil ? 0 : 1)
                         }
 
                         Spacer(minLength: 4)
@@ -147,7 +149,7 @@ struct JobsTab: View {
             }
 
             if isExpanded {
-                expandedDetails(for: job)
+                expandedDetails(for: job, timing: timing)
             }
         }
     }
@@ -338,12 +340,17 @@ struct JobsTab: View {
         }
     }
 
-    private func expandedDetails(for job: ActiveJob) -> some View {
+    private func expandedDetails(
+        for job: ActiveJob, timing: SlurmDisplayFormatter.RunningTiming?
+    ) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             detailRow("Partition", job.partition.isEmpty ? "—" : job.partition)
             detailRow("Account", job.account.isEmpty ? "—" : job.account)
             detailRow("Nodes", SlurmDisplayFormatter.nodesText(for: job))
             detailRow("Submitted", SlurmDisplayFormatter.timestamp(job.submitTime))
+            if let timing {
+                detailRow("Start time", timing.startTime)
+            }
             detailRow("Work dir", job.workDir ?? "—", selectable: true)
         }
         .padding(8)

@@ -24,5 +24,5 @@ void sm_close_form(void);
 void sm_copy(const char *text);
 void sm_notify(const char *title, const char *body, const char *session, int prompt);
 void sm_smoke_complete(void);
-void sm_smoke_jobs(const char *key, int verify);
+void sm_smoke_jobs(const char *key, const char *running_key, int verify);
 int sm_smoke_prompt(int verify);
