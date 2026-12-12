@@ -40,26 +40,30 @@ Slurm Monitor logs in **once per cluster**, keeps that authenticated SSH connect
 ### Install the latest release with one command
 
 Run on Ubuntu 26.04 amd64 or macOS. The installer downloads the matching
-asset, checks its SHA-256 against the release manifest, and installs it.
+asset from the latest full GitHub release, checks its SHA-256 against the
+release manifest, and installs it. If that release has no Ubuntu package, choose
+a published tag with a `.deb` or [build from source](#build-the-ubuntu-package-from-source).
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/leihanchen/compute_canda_job_monitor/main/install.sh | bash
 ```
 
-From a checkout, run `./install.sh`. To select a release, pass its tag to
-`./install.sh` or use `bash -s -- TAG` in the pipeline above.
+Re-run the command to upgrade. From a checkout, run `./install.sh`. To select a
+specific release, including a prerelease, pass its tag to `./install.sh` or use
+`bash -s -- TAG` in the pipeline above.
 
 ### macOS
 
 #### Option A: download a release
 
-1. Open the repository's **Releases** page and download `SlurmMonitor-<version>-macOS.dmg`.
+1. Download `SlurmMonitor-<version>-macOS.dmg` from
+   [Releases](https://github.com/leihanchen/compute_canda_job_monitor/releases)
+   and compare its SHA-256 with `SHA256SUMS.txt` from the same release.
 2. Open the disk image and drag **Slurm Monitor.app** onto the **Applications** shortcut.
-3. The app is ad-hoc signed (not notarized by Apple), so macOS blocks the first launch. Either right-click the app → **Open** → **Open**, or run:
-
-   ```bash
-   xattr -dr com.apple.quarantine "/Applications/Slurm Monitor.app"
-   ```
+3. The app is ad-hoc signed and has no Apple notarization. If Gatekeeper blocks
+   the verified release, try opening it once, then choose **System Settings →
+   Privacy & Security → Open Anyway** and confirm.
+   [Apple’s first-launch instructions](https://support.apple.com/en-us/102445)
 
 4. Open it. Look for `▶ 0  ⏸ 0` in the menu bar (top right). The icon also appears in the Dock; clicking it opens the panel.
 
@@ -77,12 +81,17 @@ open "/Applications/Slurm Monitor.app"
 
 ### Ubuntu 26.04 LTS Desktop (amd64)
 
-Download `SlurmMonitor-<version>-ubuntu26.04-amd64.deb` from **Releases**.
+Download `SlurmMonitor-<version>-ubuntu26.04-amd64.deb` from
+[Releases](https://github.com/leihanchen/compute_canda_job_monitor/releases).
 From the download directory, replace `<version>` with the downloaded version and run:
 
 ```bash
 sudo apt install "./SlurmMonitor-<version>-ubuntu26.04-amd64.deb"
 ```
+
+To upgrade a preview build or an older release, quit Slurm Monitor from the
+tray, download the newer `.deb`, and run the same command with its filename.
+Your settings and cached jobs stay in `~/.slurm-monitor`.
 
 Open **Slurm Monitor** from the app launcher. APT installs the GTK4,
 libadwaita, D-Bus menu and OpenSSH dependencies. The package includes the
@@ -113,8 +122,9 @@ On Ubuntu 26.04 amd64 with Swift 6.4.3 available:
 
 ```bash
 sudo apt install libgtk-4-dev libadwaita-1-dev libdbusmenu-glib-dev pkg-config binutils
-./scripts/package-linux.sh 0.0.0
-sudo apt install ./build/linux/SlurmMonitor-0.0.0-ubuntu26.04-amd64.deb
+version=0.0.3-local.1
+./scripts/package-linux.sh "$version"
+sudo apt install "./build/linux/SlurmMonitor-${version}-ubuntu26.04-amd64.deb"
 ```
 
 ## First-time setup
@@ -127,9 +137,10 @@ your clusters. When importing, select host aliases from `~/.ssh/config` and
 enter a fallback SSH username for entries without a user. For a custom cluster,
 enter its name, host and SSH username.
 
-Saving the new clusters starts login. Follow the host key, password or key
-passphrase, and MFA prompts. Use **Skip cluster** or **Stop login** as needed.
-You can start another session with **Log in** on the cluster's row. Use
+Select **Add and log in → yes** to start login as soon as you save. Otherwise,
+save the clusters and click **Log in** on a cluster's row when ready. Follow the
+host key, password or key passphrase, and MFA prompts. Use **Skip cluster** or
+**Stop login** as needed. Use
 **Manage SSH keys** to check or generate a key and **Copy SSH configuration**
 to get a snippet for sharing the connection with Terminal.
 
@@ -172,7 +183,7 @@ Use **Skip this cluster** or **Stop** at any time. Clusters you skip show *needs
 ## Daily use
 
 - Open the panel any time; data older than 60 s refreshes automatically, and **⟳** refreshes now.
-- After a long sleep, a closed lid or a Wi-Fi/VPN change, connections can't survive (a new MFA login is required). Affected clusters turn **◐ stale**, keep showing their last jobs, and wait for you to click **Log in** (or **Log in to stale clusters**).
+- If sleep or a network change drops the shared SSH connection, cached jobs remain visible. Click **Log in** in Clusters to reconnect and complete MFA if prompted.
 - Status dots: **●** live · **◐** stale (with age) · **○** needs login, needs SSH key, no access, unreachable or MFA failed.
 
 ## Dashboard modules
@@ -183,11 +194,18 @@ totals and GPUs in use, *Ending soon*, *Waiting* (reason + estimated start), *Re
 
 ### Jobs
 
-every queued/running job grouped by cluster, with time bars, resources and expandable details, plus **Cancel job** and (when automatic resubmission is off) **Move to…**.
+Active jobs are grouped by cluster on macOS and Ubuntu. Each group shows its
+job count and the cache age when stale. Running and completing jobs appear
+before pending jobs. Rows show state, job ID, and resources, plus pending
+reason and estimated start or elapsed time and time limit. Expand a job to
+see its partition, account, nodes, submission time, and working directory.
+
+Use **Cancel job** or, on eligible pending jobs, **Move to…**. Ubuntu lists
+recently ended jobs and resubmission history in separate sections.
 
 #### Cancel job
 
-Every unfinished job card (pending, running, or completing) in the **Jobs** tab has **Cancel job**, in the same compact caption style as the move line. It is enabled only while that cluster is live; otherwise it is greyed with "— not logged in". Clicking asks `Cancel <jobid> on <cluster>?`, with destructive **Cancel job** and **Keep**. Confirming runs `scancel` on exactly the id shown on the card (an array subset such as `27766987_[3-5]` cancels only those tasks). If the card belongs to an in-flight move, the move is cleaned up first (including a pending copy on the other cluster), then this job is cancelled. Errors show as red text on the row; success triggers a refresh.
+Every unfinished job card (pending, running, or completing) in the **Jobs** tab has **Cancel job**. The control is enabled only while the cluster is live. Check the job ID and cluster in the confirmation before proceeding. Confirming runs `scancel` on exactly the id shown on the card (an array subset such as `27766987_[3-5]` cancels only those tasks). If the card belongs to an in-flight move, the move is cleaned up first (including a pending copy on the other cluster), then this job is cancelled. On success the app refreshes the job list.
 
 ### Debug
 
@@ -281,7 +299,7 @@ On macOS, drag the bottom-right grip to resize the panel. Double-click the grip 
 | `~/.slurm-monitor/ssh_config` | App-generated SSH config (derived from your `~/.ssh/config` via `ssh -G`) |
 | `~/.slurm-monitor/cm-*` | App-owned connection sockets (when you don't already have a `ControlPath`) |
 | `~/.slurm-monitor/debug-sessions.json` | Saved debug sessions, history, and shared per-script agent session IDs |
-| `~/.slurm-monitor/smtp-secret` | Optional SMTP password (`0600` permissions on your Mac; copied ephemerally per round and deleted on the cluster after sending) |
+| `~/.slurm-monitor/smtp-secret` | Optional SMTP password (`0600` permissions on your computer; copied ephemerally per round and deleted on the cluster after sending) |
 | `~/.slurm-monitor/globus-collections.json` | Cluster name → Globus collection ID for cross-cluster moves (you create this file; it is not in git) |
 | `~/.slurm-monitor/resubmit-moves.json` | In-progress and recent cross-cluster move records |
 | `~/.slurm-monitor-agent/` *(on cluster)* | Remote round state, workspace locks, pre-edit backups, diffs, and detached runner logs |
@@ -293,7 +311,8 @@ To reset the app completely: quit it and delete `~/.slurm-monitor`.
 - Jobs come from one SSH round-trip per cluster running plain `squeue` (queued/running), `squeue --start` (estimated starts) and `sacct -S now-7days` (recently ended jobs). `sq` is Alliance-only, so the app doesn't depend on it.
 - Queries run with `BatchMode=yes` and `ControlMaster=no` through the existing shared connection, so they can never trigger a password or MFA prompt.
 - Logins run `ssh` inside a pseudo-terminal in the app's login window, so prompts appear in the app instead of a Terminal popup.
-- A stale connection is released with `ssh -O stop`, never `-O exit`, so Terminal sessions already using it keep working.
+- **Log in** reuses a live OpenSSH control socket when possible. Before starting a new shared login, the app checks the configured socket. If OpenSSH reports that the socket refused the connection and the same socket is still there, the app removes the orphaned socket. It removes a companion `.holder` only when its recorded process is confirmed gone.
+- The app regenerates `~/.slurm-monitor/ssh_config` on startup and before login if needed. Generated Linux configs omit the macOS-only `UseKeychain` option.
 
 ## Cross-cluster resubmission (optional, off by default)
 
@@ -321,7 +340,9 @@ Any move record for a job blocks another automatic move of that job (the one-mov
 
 ### Move to…
 
-Shown on a pending job in the **Jobs** tab only while **Automatic job resubmission** is off, and hidden if the job already has an active or finished move (a failed or cancelled move with no copy can be retried). The menu lists your other enabled clusters; a cluster that is not live is greyed with "not logged in", and one with no collection ID with "no Globus collection configured".
+Shown on a pending job in the **Jobs** tab only while **Automatic job resubmission** is off, and hidden if the job already has an active or finished move (a failed or cancelled move with no copy can be retried). The menu lists your other enabled clusters; a cluster that is not live is greyed with "not logged in", and one with no collection ID with "no Globus collection configured". The
+message applies to that job's move destination. A live cluster can still show
+its jobs without a Globus collection.
 
 The menu stays greyed until the same wait as automatic mode has elapsed, with a caption such as `Move available after 24h pending (≈3h left)`. (`SLURM_MONITOR_RESUBMIT_WAIT_SECONDS` overrides that wait when set; see below. The **Wait before moving** picker itself is only editable while automatic resubmission is on, but the saved value still applies.) If the job has a dependency, the caption is "has a dependency" instead.
 
@@ -355,11 +376,14 @@ Quit other copies of the app first so you can tell which instance picked up the 
 
 | Symptom | Fix |
 |---|---|
+| *Not logged in* | In **Clusters**, click **Log in** and complete MFA if prompted. Refresh reuses an authenticated session. |
+| Login succeeds but the cluster soon needs login again | Choose **Log in** from the current app so it can clear a confirmed dead shared socket before reconnecting. If the problem recurs, check the SSH host and `ControlPath` used by the app and Terminal. |
+| Linux reports `Bad configuration option: usekeychain` in the generated config | Upgrade and restart Slurm Monitor so it regenerates `~/.slurm-monitor/ssh_config`. If the error points to your own `~/.ssh/config`, check that file for macOS-only options. |
 | *needs SSH key* | Upload your public key in CCDB (CCDB → SSH Keys) and wait for it to propagate. |
 | *no access* | Request access to that cluster in CCDB (needed for Trillium). |
 | *MFA failed* | The Duo request was denied or timed out. Click **Log in** again. |
 | *Coding agent unavailable* | Install `codex` or `grok` on the cluster login node and authenticate (`codex login --device-auth` or `grok login --device-auth`), or click **Copy Instructions** / **Switch to …** in the alert. |
 | *Codex sandbox blocked* | Switch to **Grok Build**, or enable **Allow unsandboxed Codex on restricted clusters** in **Settings (⚙)**. |
-| Clusters go stale often | Turn on **Stay awake while plugged in**. Network changes and long sleeps always need a new login. |
-| App won't open after download | Remove the quarantine flag (see [macOS release installation](#option-a-download-a-release)). |
+| Clusters go stale often | If sleep or a network change drops the session, reconnect under **Clusters**. On macOS, **Stay awake while plugged in** can help with idle sleep. |
+| macOS blocks first launch | See [macOS release installation](#option-a-download-a-release) for **Open Anyway**. |
 | Crash | Send `~/Library/Logs/DiagnosticReports/SlurmMonitorApp-*.ips` with your bug report. |

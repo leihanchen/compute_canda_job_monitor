@@ -43,14 +43,13 @@ Project layout:
 
 ### Releasing
 
-Push a version tag to run both platform builds. The release workflow publishes
-the macOS `.dmg`, Ubuntu amd64 `.deb` and their shared `SHA256SUMS.txt`
-after both builds pass. Debian orders a prerelease such as `0.2.0~beta.1-1`
-before its final version `0.2.0-1`. See [the release workflow](.github/workflows/release.yml).
+A pushed `v*` tag runs both platform builds. The release workflow publishes
+the macOS `.dmg`, Ubuntu amd64 `.deb`, and shared `SHA256SUMS.txt` after both
+builds pass. The tag supplies the app and package versions. A tag with a
+hyphen creates a GitHub prerelease. For example, `v0.2.0-beta.1` produces
+Debian version `0.2.0~beta.1-1`, which sorts before `0.2.0-1`.
 
-```bash
-git tag v0.1.0 && git push origin v0.1.0     # tags with a hyphen (v0.2.0-beta.1) become pre-releases
-```
+See [the release workflow](.github/workflows/release.yml).
 
 ## Roadmap
 
