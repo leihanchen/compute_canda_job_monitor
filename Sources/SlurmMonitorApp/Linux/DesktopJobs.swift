@@ -96,16 +96,18 @@ extension Desktop {
     let cluster = view.config
     let key = SlurmDisplayFormatter.jobKey(clusterID: cluster.id, jobID: job.id)
     let pending = job.state == .pending
+    let timing = SlurmDisplayFormatter.runningTiming(for: job)
     let timeSummary = pending
       ? "\(SlurmDisplayFormatter.pendingReason(for: job)) · \(SlurmDisplayFormatter.estimatedStartText(job.estimatedStart, now: now))"
-      : SlurmDisplayFormatter.timeText(elapsed: job.elapsed, limit: job.timeLimit)
+      : timing?.summary ?? SlurmDisplayFormatter.timeText(elapsed: job.elapsed, limit: job.timeLimit)
     let details = [
       "Partition  \(job.partition.isEmpty ? "—" : job.partition)",
       "Account  \(job.account.isEmpty ? "—" : job.account)",
       "Nodes  \(SlurmDisplayFormatter.nodesText(for: job))",
       "Submitted  \(SlurmDisplayFormatter.timestamp(job.submitTime))",
+      timing.map { "Start time  \($0.startTime)" },
       "Work dir  \(job.workDir ?? "—")",
-    ].joined(separator: "\n")
+    ].compactMap { $0 }.joined(separator: "\n")
     var summary = [
       job.id,
       [timeSummary, SlurmDisplayFormatter.resources(for: job)].compactMap { $0 }.joined(separator: " · "),

@@ -148,6 +148,7 @@ struct StatePill: View {
 struct TimeBar: View {
     let elapsed: TimeInterval?
     let limit: TimeInterval?
+    var summary: String? = nil
 
     var body: some View {
         HStack(spacing: 6) {
@@ -164,10 +165,11 @@ struct TimeBar: View {
                 .frame(width: 58, height: 5)
             }
 
-            Text(SlurmDisplayFormatter.timeText(elapsed: elapsed, limit: limit))
+            Text(summary ?? SlurmDisplayFormatter.timeText(elapsed: elapsed, limit: limit))
                 .font(.caption2.monospacedDigit())
                 .foregroundStyle(.secondary)
-                .lineLimit(1)
+                .lineLimit(summary == nil ? 1 : nil)
+                .fixedSize(horizontal: false, vertical: summary != nil)
         }
     }
 

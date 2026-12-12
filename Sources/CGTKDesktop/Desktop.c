@@ -317,7 +317,7 @@ void sm_notify(const char *title,const char *body,const char *session,int prompt
     g_application_send_notification(G_APPLICATION(app), *session ? session : NULL,n);
     g_object_unref(n);
 }
-void sm_smoke_jobs(const char *key, int verify) {
+void sm_smoke_jobs(const char *key, const char *running_key, int verify) {
     GtkWidget *first = gtk_widget_get_first_child(GTK_WIDGET(pages[2]));
     if (!first || !ADW_IS_PREFERENCES_GROUP(first) || g_hash_table_size(job_rows) != 2) return;
     AdwExpanderRow *row = g_hash_table_lookup(job_rows, key);
@@ -327,6 +327,9 @@ void sm_smoke_jobs(const char *key, int verify) {
         return;
     }
     if (!adw_expander_row_get_expanded(row)) return;
+    AdwExpanderRow *running = g_hash_table_lookup(job_rows, running_key);
+    if (!running || !g_strstr_len(adw_expander_row_get_subtitle(running), -1,
+            "Running time: 30m · Remaining time: 30m")) return;
     GtkWidget *actions = g_object_get_data(G_OBJECT(row), "job-actions");
     for (GtkWidget *action = gtk_widget_get_first_child(actions); action;
             action = gtk_widget_get_next_sibling(action)) {

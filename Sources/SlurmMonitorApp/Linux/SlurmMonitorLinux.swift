@@ -54,7 +54,7 @@ enum SlurmMonitorLinux {
     if let smokeHome { try? FileManager.default.removeItem(at: smokeHome) }
     if smoke && rc == 0 {
       print(
-        "GTK smoke passed: five pages, realized window, grouped jobs with persistent expansion and disabled move destination, asynchronous model update, masked fake SSH prompt and skip"
+        "GTK smoke passed: five pages, realized window, grouped jobs with persistent expansion, running job timing and disabled move destination, asynchronous model update, masked fake SSH prompt and skip"
       )
     }
     exit(rc)
